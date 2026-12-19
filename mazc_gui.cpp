@@ -32,11 +32,6 @@
 #include <algorithm>
 #include "maz_portable.h"
 #include <sys/stat.h>
-#if MAZ_WINDOWS
-#  include <windows.h>   /* GetModuleFileNameA */
-#else
-#  include <unistd.h>    /* readlink */
-#endif
 #include <dirent.h>
 
 /* ========== 常量 ========== */
@@ -54,23 +49,10 @@ static constexpr const char *APP_TITLE = "maz 编译器 IDE";
  * 字体从 exe 所在目录出发查找，兼顾「双击运行」与「命令行运行」两种场景。
  */
 static std::string gui_exe_dir() {
+    /* 统一复用跨平台兼容层的实现（Windows: GetModuleFileNameA / Linux: /proc/self/exe） */
     char buf[MAX_PATH_LEN] = {0};
-#if MAZ_WINDOWS
-    /* Windows: GetModuleFileNameA 返回 exe 完整路径 */
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH_LEN - 1);
-#else
-    /* Linux: /proc/self/exe 符号链接 */
-    ssize_t n = readlink("/proc/self/exe", buf, MAX_PATH_LEN - 1);
-#endif
-    if (n > 0) {
-        buf[n] = '\0';
-        char *slash = strrchr(buf, '\\');
-        char *fslash = strrchr(buf, '/');
-        if (fslash && (!slash || fslash > slash)) slash = fslash;
-        if (slash) *slash = '\0';
-        return std::string(buf);
-    }
-    return std::string(".");
+    maz_exe_dir(buf, sizeof(buf));
+    return std::string(buf);
 }
 
 static void load_gui_font(ImGuiIO &io) {

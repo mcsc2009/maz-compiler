@@ -19,15 +19,45 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
-#include <curl/curl.h>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
+
+/* ------------------------------------------------------------------
+ * 网络库可用性开关
+ * Windows / MinGW-w64 通常不附带 libcurl 与 OpenSSL 开发库，
+ * 因此默认关闭 HTTPS(curl) 与 TLS(openssl) 功能，改用桩函数保证
+ * 所有 maz_* 符号存在（链接不失败）。Linux/macOS 保持完整实现。
+ * 如需在 Windows 启用，可 -DMAZ_ENABLE_CURL=1 -DMAZ_ENABLE_OPENSSL=1
+ * 并确保已安装对应开发库与链接参数。
+ * ------------------------------------------------------------------ */
+#ifndef MAZ_ENABLE_CURL
+#  if defined(_WIN32) || defined(__MINGW32__)
+#    define MAZ_ENABLE_CURL 0
+#  else
+#    define MAZ_ENABLE_CURL 1
+#  endif
+#endif
+#ifndef MAZ_ENABLE_OPENSSL
+#  if defined(_WIN32) || defined(__MINGW32__)
+#    define MAZ_ENABLE_OPENSSL 0
+#  else
+#    define MAZ_ENABLE_OPENSSL 1
+#  endif
+#endif
+
+#if MAZ_ENABLE_CURL
+#  include <curl/curl.h>
+#endif
+#if MAZ_ENABLE_OPENSSL
+#  include <openssl/ssl.h>
+#  include <openssl/err.h>
+#endif
 
 #if defined(_WIN32)
-  #include <windows.h>
-  #include <winsock2.h>
+  #include <winsock2.h>   /* 必须早于 windows.h，否则 MinGW 警告 */
   #include <ws2tcpip.h>
-  #pragma comment(lib, "ws2_32.lib")
+  #include <windows.h>
+  #if defined(_MSC_VER)
+    #pragma comment(lib, "ws2_32.lib")
+  #endif
 #else
   #include <sys/types.h>
   #include <sys/socket.h>
@@ -525,6 +555,7 @@ char* maz_https_last_error(void) {
     return g_https_error;
 }
 
+#if MAZ_ENABLE_CURL
 /* libcurl 写回调：将响应数据追加到动态缓冲区 */
 typedef struct {
     char *data;
@@ -605,6 +636,24 @@ char* maz_https_post(const char *url, const char *body) {
 
     return maz_track(chunk.data);
 }
+
+#else /* !MAZ_ENABLE_CURL: 无 libcurl 环境（Windows/MinGW）的桩实现 */
+
+char* maz_https_get(const char *url) {
+    (void)url;
+    snprintf(g_https_error, sizeof(g_https_error),
+             "HTTPS 不可用: 当前构建未启用 libcurl 支持");
+    return maz_track(strdup(""));
+}
+
+char* maz_https_post(const char *url, const char *body) {
+    (void)url; (void)body;
+    snprintf(g_https_error, sizeof(g_https_error),
+             "HTTPS 不可用: 当前构建未启用 libcurl 支持");
+    return maz_track(strdup(""));
+}
+
+#endif /* MAZ_ENABLE_CURL */
 
 /* ========== 输出 ========== */
 
@@ -1006,6 +1055,8 @@ char* maz_inet_ntoa(int ip_int) {
 
 /* ========== TLS 加密传输 (基于 OpenSSL) ========== */
 
+#if MAZ_ENABLE_OPENSSL
+
 /* 单个 TLS 连接 */
 typedef struct {
     SSL    *ssl;
@@ -1268,6 +1319,29 @@ int maz_tls_close(int tls_fd) {
     g_tls_conns[tls_fd].active = 0;
     return 0;
 }
+
+#else /* !MAZ_ENABLE_OPENSSL: 无 OpenSSL 环境（Windows/MinGW）的桩实现 */
+
+int  maz_tls_init(void) { return -1; }
+void maz_tls_cleanup(void) {}
+int  maz_tls_connect(const char *hostname, int port) {
+    (void)hostname; (void)port; return -1;
+}
+int  maz_tls_server_init(const char *cert_path, const char *key_path) {
+    (void)cert_path; (void)key_path; return -1;
+}
+int  maz_tls_server_accept(int ctx_handle, int socket_fd) {
+    (void)ctx_handle; (void)socket_fd; return -1;
+}
+int  maz_tls_send(int tls_fd, const char *data, int len) {
+    (void)tls_fd; (void)data; (void)len; return -1;
+}
+int  maz_tls_recv(int tls_fd, char *buf, int buf_size) {
+    (void)tls_fd; (void)buf; (void)buf_size; return -1;
+}
+int  maz_tls_close(int tls_fd) { (void)tls_fd; return -1; }
+
+#endif /* MAZ_ENABLE_OPENSSL */
 
 /* ========== 内存管理 ========== */
 

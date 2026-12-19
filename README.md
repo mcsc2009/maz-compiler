@@ -47,7 +47,11 @@ Release 页面提供两个平台的压缩包，解压后直接运行：
 - Windows：`build/mazc_gui.exe`（已静态链接运行库，无需额外 DLL）
 - Linux：`build-linux/mazc_gui`
 
-> 两个平台的可执行文件均依赖内置中文字体 `maz_cn.ttf`（已放在 `build/`、`build-linux/` 与 `deps/fonts/` 下）。请保持字体与 exe 的相对位置，否则界面中文会显示为 `?`。
+> **请保持 exe 同目录的配套文件完整**（`build/` 或 `build-linux/` 目录整体使用）：
+> - `maz_cn.ttf`：中文界面字体，缺失则中文显示为 `?`
+> - `libmaz.a`、`maz_runtime.h`、`maz_runtime.c`：在 IDE 内编译 maz 程序时的运行时库/头文件。IDE 会优先从 exe 同目录加载它们；缺失会导致「编译 maz 程序」失败。
+>
+> 不要把 exe 单独拷走使用；请保留其所在目录的全部配套文件。
 
 ### 从源码构建
 
@@ -108,7 +112,8 @@ out ==> a <== b.
 ## 已知限制
 
 - **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；Windows 若只装了 g++，请使用默认的 **EXE（C 代码）模式**。
-- EXE 模式使用网络/正则等运行时功能时，需要 `libcurl` / `OpenSSL` 开发库；纯计算程序不受影响。
+- **Windows 下的 HTTPS / TLS 功能**：由于 MinGW-w64 通常不附带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现（`https_get` / `https_post` / TLS 系列返回空值或错误），其余功能（字符串、列表、I/O、socket 网络、线程等）完整可用。Linux 版保留完整 HTTPS / TLS 支持。
+- IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe。
 - 内核开发、SMP、Arena/借用检查等特性仍在实验阶段，接口可能变化。
 
 ## 许可

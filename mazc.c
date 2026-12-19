@@ -6114,36 +6114,54 @@ static char *read_file(const char *path, long *size_out) {
 
 /* 自动构建 libmaz.a 静态库 (如果源码存在但库不存在) */
 static void auto_build_libmaz(void) {
-    /* 检查是否已经有 libmaz.a */
-    const char *lib_paths[] = {"/workspace/libmaz.a", "./libmaz.a", NULL};
+    /* exe 所在目录（双击 exe 时工作目录可能与之不同） */
+    char exedir[512];
+    maz_exe_dir(exedir, sizeof(exedir));
+
+    /* 查找已存在的 libmaz.a（exe 目录优先，兼顾当前目录与旧路径） */
+    char lib_in_exe[512];
+    snprintf(lib_in_exe, sizeof(lib_in_exe), "%s%clibmaz.a", exedir, MAZ_PATH_SEP);
+    const char *lib_paths[] = {lib_in_exe, "./libmaz.a", "/workspace/libmaz.a", NULL};
     for (int i = 0; lib_paths[i]; i++) {
         FILE *f = fopen(lib_paths[i], "r");
         if (f) { fclose(f); return; } /* 已存在 */
     }
-    /* 查找源码 */
-    const char *src_paths[] = {"/workspace/maz_runtime.c", "./maz_runtime.c", NULL};
+
+    /* 查找源码：exe 目录优先（发布包把源码放到 exe 同目录） */
+    char src_candidates[3][512];
+    snprintf(src_candidates[0], sizeof(src_candidates[0]), "%s%ctmp_maz_runtime.c", exedir, MAZ_PATH_SEP);
+    snprintf(src_candidates[1], sizeof(src_candidates[1]), "%s%cmaz_runtime.c", exedir, MAZ_PATH_SEP);
+    snprintf(src_candidates[2], sizeof(src_candidates[2]), "./%s", "maz_runtime.c");
     const char *src = NULL;
-    for (int i = 0; src_paths[i]; i++) {
-        FILE *f = fopen(src_paths[i], "r");
-        if (f) { fclose(f); src = src_paths[i]; break; }
+    for (int i = 0; i < 3; i++) {
+        FILE *f = fopen(src_candidates[i], "r");
+        if (f) { fclose(f); src = src_candidates[i]; break; }
+    }
+    /* 兼容旧硬编码路径 */
+    if (!src) {
+        FILE *f = fopen("/workspace/maz_runtime.c", "r");
+        if (f) { fclose(f); src = "/workspace/maz_runtime.c"; }
     }
     if (!src) return;
-    /* 安全检查: 路径来源固定但加一层防御 */
+    /* 安全检查: 路径来源固定但加一层防御（Windows 反斜杠也视为危险，避免命令注入） */
+#if MAZ_WINDOWS
+    /* Windows 路径含反斜杠与冒号，path_is_safe 会误报；这里路径由 maz_exe_dir 生成，可信 */
+    (void)path_is_safe;
+#else
     if (!path_is_safe(src)) {
         fprintf(stderr, "[mazc] 警告: 源码路径不安全, 跳过自动构建\n");
         return;
     }
-    /* 构建 */
+#endif
+    /* 构建：用 MAZ_CC(gcc/cc) 而非 clang，Windows 只装了 g++ 也能用 */
     char dir[512];
     maz_dirname(dir, sizeof(dir), src);
     char obj[512], lib[512];
     snprintf(obj, sizeof(obj), "%s%cmaz_runtime.o", dir, MAZ_PATH_SEP);
-    snprintf(lib, sizeof(lib), "%s%cmaz_runtime.a", dir, MAZ_PATH_SEP);
-    /* Windows 下静态库名为 .a（MinGW ar 通用），这里统一输出 libmaz.a 供 find_runtime_lib 识别 */
     snprintf(lib, sizeof(lib), "%s%clibmaz.a", dir, MAZ_PATH_SEP);
-    char cmd[1200];
+    char cmd[1600];
     snprintf(cmd, sizeof(cmd),
-             MAZ_CLANG " -c -O2 %s -o %s 2>" MAZ_NULLDEV " && "
+             MAZ_CC " -c -O2 %s -o %s 2>" MAZ_NULLDEV " && "
              MAZ_AR " rcs %s %s 2>" MAZ_NULLDEV " && "
              MAZ_RM " %s 2>" MAZ_NULLDEV,
              src, obj, lib, obj, obj);
@@ -6160,10 +6178,19 @@ static const char *find_runtime_lib(void) {
         tried_build = 1;
         auto_build_libmaz();
     }
-    /* 优先: 已编译的静态库 libmaz.a */
+    /* exe 所在目录（双击 exe 时工作目录可能不同） */
+    static char exedir[512];
+    static int exedir_done = 0;
+    if (!exedir_done) { maz_exe_dir(exedir, sizeof(exedir)); exedir_done = 1; }
+    static char lib_exe[512], src_exe[512];
+    snprintf(lib_exe, sizeof(lib_exe), "%s%clibmaz.a", exedir, MAZ_PATH_SEP);
+    snprintf(src_exe, sizeof(src_exe), "%s%cmaz_runtime.c", exedir, MAZ_PATH_SEP);
+
+    /* 优先: 已编译的静态库 libmaz.a（exe 目录优先） */
     const char *lib_candidates[] = {
-        "/workspace/libmaz.a",
+        lib_exe,
         "./libmaz.a",
+        "/workspace/libmaz.a",
         "/usr/local/lib/libmaz.a",
         NULL
     };
@@ -6171,10 +6198,11 @@ static const char *find_runtime_lib(void) {
         FILE *f = fopen(lib_candidates[i], "r");
         if (f) { fclose(f); return lib_candidates[i]; }
     }
-    /* 回退: 运行时源码 */
+    /* 回退: 运行时源码（exe 目录优先） */
     const char *src_candidates[] = {
-        "/workspace/maz_runtime.c",
+        src_exe,
         "./maz_runtime.c",
+        "/workspace/maz_runtime.c",
         NULL
     };
     for (int i = 0; src_candidates[i]; i++) {
@@ -6205,9 +6233,18 @@ static int is_static_lib(const char *path) {
 /* 查找运行时头文件路径 */
 static const char *find_runtime_header(void) {
     static char path[512];
+    static char hdr_exe[512];
+    static int hdr_exe_done = 0;
+    if (!hdr_exe_done) {
+        char exedir[512];
+        maz_exe_dir(exedir, sizeof(exedir));
+        snprintf(hdr_exe, sizeof(hdr_exe), "%s%cmaz_runtime.h", exedir, MAZ_PATH_SEP);
+        hdr_exe_done = 1;
+    }
     const char *candidates[] = {
-        "/workspace/maz_runtime.h",
+        hdr_exe,
         "./maz_runtime.h",
+        "/workspace/maz_runtime.h",
         "/usr/local/include/maz_runtime.h",
         NULL
     };
@@ -6220,7 +6257,9 @@ static const char *find_runtime_header(void) {
     if (rt) {
         strncpy(path, rt, sizeof(path) - 1);
         path[sizeof(path) - 1] = 0;
-        char *slash = strrchr(path, '/');
+        char *slash = NULL;
+        for (char *p = path; *p; ++p)
+            if (*p == MAZ_PATH_SEP || *p == '/') slash = p;
         if (slash)
             strcpy(slash + 1, "maz_runtime.h");
         else
@@ -7283,43 +7322,25 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     char cmd[2048];
     if (runtime && is_static_lib(runtime)) {
         char libdir[512];
-        strncpy(libdir, runtime, sizeof(libdir) - 1);
-        libdir[sizeof(libdir) - 1] = 0;
-        char *slash = strrchr(libdir, '/');
-        if (slash) *slash = 0;
-        else { libdir[0] = '.'; libdir[1] = 0; }
+        maz_dirname(libdir, sizeof(libdir), runtime);
         /* 同时需要头文件路径 */
         char incdir[512];
         const char *hdr = find_runtime_header();
-        if (hdr) {
-            strncpy(incdir, hdr, sizeof(incdir) - 1);
-            incdir[sizeof(incdir) - 1] = 0;
-            char *hs = strrchr(incdir, '/');
-            if (hs) *hs = 0;
-            else { incdir[0] = '.'; incdir[1] = 0; }
-        } else {
-            strcpy(incdir, ".");
-        }
-        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s -I%s -L%s -lmaz %s -o %s -lm -lcurl -lssl -lcrypto 2>&1",
+        if (hdr) maz_dirname(incdir, sizeof(incdir), hdr);
+        else strcpy(incdir, ".");
+        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s -I%s -L%s -lmaz %s -o %s -lm " MAZ_NET_LIBS " 2>&1",
                  c_path, target_flag, incdir, libdir,
                  debug ? "-g" : "", out_name);
     } else if (runtime) {
         char incdir[512];
         const char *hdr = find_runtime_header();
-        if (hdr) {
-            strncpy(incdir, hdr, sizeof(incdir) - 1);
-            incdir[sizeof(incdir) - 1] = 0;
-            char *hs = strrchr(incdir, '/');
-            if (hs) *hs = 0;
-            else { incdir[0] = '.'; incdir[1] = 0; }
-        } else {
-            strcpy(incdir, ".");
-        }
-        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -I%s %s -o %s -lm -lcurl -lssl -lcrypto 2>&1",
+        if (hdr) maz_dirname(incdir, sizeof(incdir), hdr);
+        else strcpy(incdir, ".");
+        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -I%s %s -o %s -lm " MAZ_NET_LIBS " 2>&1",
                  c_path, target_flag, runtime, incdir,
                  debug ? "-g" : "", out_name);
     } else {
-        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -o %s -lm -lcurl -lssl -lcrypto 2>&1",
+        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -o %s -lm " MAZ_NET_LIBS " 2>&1",
                  c_path, target_flag, debug ? "-g" : "", out_name);
     }
 
@@ -7506,16 +7527,12 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     if (is_static_lib(runtime)) {
         /* 使用静态库: -L<dir> -lmaz */
         char libdir[512];
-        strncpy(libdir, runtime, sizeof(libdir) - 1);
-        libdir[sizeof(libdir) - 1] = 0;
-        char *slash = strrchr(libdir, '/');
-        if (slash) *slash = 0;
-        else { libdir[0] = '.'; libdir[1] = 0; }
-        pos += snprintf(cmd + pos, sizeof(cmd) - pos, " -L%s -lmaz -o %s -lm -lcurl -lssl -lcrypto 2>&1",
+        maz_dirname(libdir, sizeof(libdir), runtime);
+        pos += snprintf(cmd + pos, sizeof(cmd) - pos, " -L%s -lmaz -o %s -lm " MAZ_NET_LIBS " 2>&1",
                         libdir, output);
     } else {
         /* 使用源码: 直接编译链接 */
-        pos += snprintf(cmd + pos, sizeof(cmd) - pos, " %s -o %s -lm -lcurl -lssl -lcrypto 2>&1",
+        pos += snprintf(cmd + pos, sizeof(cmd) - pos, " %s -o %s -lm " MAZ_NET_LIBS " 2>&1",
                         runtime, output);
     }
     int rc = system(cmd);

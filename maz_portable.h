@@ -29,6 +29,7 @@
 #  include <io.h>
 #  include <fcntl.h>
 #  include <unistd.h>
+   typedef unsigned long maz_dword_t;  /* 供 GetModuleFileNameA 精简声明使用 */
 #  define maz_getpid() _getpid()
    /* MinGW-w64 使用下划线前缀的 POSIX I/O 函数 */
 #  define pipe(fds)     _pipe(fds, 4096, _O_BINARY)
@@ -78,9 +79,26 @@
 #    define MAZ_NULLDEV "/dev/null"
 #  endif
 #endif
+/*  EXE 模式链接所需的网络/加密库。
+ *  Windows/MinGW: HTTPS/TLS 用桩实现（无需 libcurl/OpenSSL），但 socket 代码
+ *    需要 ws2_32；Linux: 保留完整 HTTPS/TLS 支持。可用 -D 覆盖。 */
+#ifndef MAZ_NET_LIBS
+#  if MAZ_WINDOWS
+#    define MAZ_NET_LIBS "-lws2_32"
+#  else
+#    define MAZ_NET_LIBS "-lcurl -lssl -lcrypto"
+#  endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if MAZ_WINDOWS
+/* 精简声明 GetModuleFileNameA：避免引入 windows.h 污染命名空间
+ * （windows.h 定义了 TokenType，与 mazc.c 的 typedef 冲突）。
+ * 放在 extern "C" 内，确保 C++ 编译时按 C 符号链接 kernel32。 */
+extern maz_dword_t GetModuleFileNameA(void *hModule, char *lpFilename, maz_dword_t nSize);
 #endif
 
 /* 返回临时目录（不带尾部分隔符）。
@@ -113,6 +131,32 @@ static const char *maz_temp_dir(void) {
 /* 生成临时文件路径：{tempdir}/{prefix}_{tag}{ext} */
 static void maz_temp_path(char *buf, size_t n, const char *prefix, int tag, const char *ext) {
     snprintf(buf, n, "%s%c%s_%d%s", maz_temp_dir(), MAZ_PATH_SEP, prefix, tag, ext);
+}
+
+/* 返回当前可执行文件所在目录（不带尾部分隔符），写入 buf。
+ * 双击 GUI exe 时工作目录可能不是 exe 目录，用它定位同目录的运行时库/源码。 */
+static void maz_exe_dir(char *buf, size_t n) {
+    buf[0] = '\0';
+#if MAZ_WINDOWS
+    {
+        maz_dword_t len = GetModuleFileNameA(NULL, buf, (maz_dword_t)n - 1);
+        if (len > 0) buf[len] = '\0';
+    }
+#else
+    {
+        ssize_t len = readlink("/proc/self/exe", buf, n - 1);
+        if (len > 0) buf[len] = '\0';
+    }
+#endif
+    if (buf[0]) {
+        char *slash = NULL;
+        for (char *p = buf; *p; ++p) {
+            if (*p == MAZ_PATH_SEP || *p == '/') slash = p;
+        }
+        if (slash && slash != buf) *slash = '\0';
+        else if (slash == buf) buf[1] = '\0';
+    }
+    if (!buf[0]) strcpy(buf, ".");
 }
 
 /* 判断路径是否为本编译器生成的临时文件（按文件名前缀 mazc_ 判断） */

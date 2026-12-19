@@ -94,7 +94,16 @@ fi
 echo "  mazc 完成"
 
 echo ""
-echo "[4/4] 链接 mazc_gui (Linux)..."
+echo "[3b/5] 预编译运行时库 libmaz.a（含完整 HTTPS/TLS）..."
+"$CC" -c "$PROJECT_DIR/maz_runtime.c" -o "$BUILD_DIR/maz_runtime.o" -std=c99 -O2 -D_GNU_SOURCE
+"$AR" rcs "$BUILD_DIR/libmaz.a" "$BUILD_DIR/maz_runtime.o"
+rm -f "$BUILD_DIR/maz_runtime.o"
+cp "$PROJECT_DIR/maz_runtime.h" "$BUILD_DIR/maz_runtime.h"
+cp "$PROJECT_DIR/maz_runtime.c" "$BUILD_DIR/maz_runtime.c"
+echo "  libmaz.a + maz_runtime.h/c 已放到 $BUILD_DIR/"
+
+echo ""
+echo "[4/5] 链接 mazc_gui (Linux)..."
 IMGUI_OBJS=""
 for src in "${IMGUI_SOURCES[@]}"; do
     IMGUI_OBJS="$IMGUI_OBJS $BUILD_DIR/imgui_$(basename "${src%.cpp}").o"

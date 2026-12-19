@@ -47,9 +47,13 @@ CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 
 或直接双击 `build\mazc_gui.exe`。
 
-> **运行库说明**：`mazc_gui.exe` 已**静态链接** MinGW 运行库（`libstdc++` / `libgcc`），不依赖 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 或 `libwinpthread-1.dll`。单独拷贝这个 exe 即可运行，无需安装任何额外运行库。
+> **运行库说明**：`mazc_gui.exe` 已**静态链接** MinGW 运行库（`libstdc++` / `libgcc`），不依赖 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 或 `libwinpthread-1.dll`，无需安装任何额外 DLL。
 
-> **中文字体说明**：GUI 使用内置中文字体 `maz_cn.ttf`（位于 `build/` 与 `deps/fonts/`），请保持字体文件与 exe 的相对位置不变，否则界面中文会显示为 `?`。程序会从 exe 所在目录自动查找字体。
+> **同目录配套文件（重要）**：请在 `build/` 目录整体使用，不要单独拷走 exe。exe 同目录需保留：
+> - `maz_cn.ttf`：中文界面字体（缺失则中文显示为 `?`）
+> - `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`：在 IDE 里编译 maz 程序时的运行时库/头文件（缺失则「编译」失败）
+>
+> 程序会自动从 exe 所在目录查找以上文件。
 
 ## 四、本次为 Windows 兼容所做的改动
 
@@ -67,6 +71,6 @@ CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 
 ## 五、已知限制
 
-- IDE 的 **EXE 编译模式**会生成 C 代码并调用 `gcc` 编译；若程序用到网络/正则等运行时功能，需要额外安装 `libcurl` / `OpenSSL` 开发库，否则链接会报 `-lcurl` / `-lssl` 缺失。纯计算类程序不受影响。
-- **IR / OBJ 编译模式**依赖 `clang` 编译 LLVM IR；Windows 若未安装 clang，这两种模式不可用，请使用 EXE（C 代码）模式。
+- **Windows 下 HTTPS / TLS**：MinGW-w64 通常不带 libcurl / OpenSSL 开发库，因此 Windows 版运行时库对 `https_get` / `https_post` / TLS 系列采用桩实现（返回空值或错误）；字符串、列表、I/O、socket 网络、线程等功能完整可用。链接已自动带上 `ws2_32`，无需手动安装开发库。Linux 版保留完整 HTTPS / TLS。
+- **IR / OBJ 编译模式**依赖 `clang` 编译 LLVM IR；Windows 若未安装 clang，这两种模式不可用，请使用默认的 EXE（C 代码）模式。EXE 模式只需 PATH 中有 `gcc`（MSYS2 UCRT64 自带）。
 - 交叉编译验证环境：Ubuntu 22.04 + `x86_64-w64-mingw32-*` 13.2，已成功产出 PE32+ 的 `mazc_gui.exe`。

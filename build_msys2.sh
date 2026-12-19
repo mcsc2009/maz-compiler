@@ -106,10 +106,25 @@ fi
 echo "  mazc 完成"
 
 # ============================================================
+# 3b. 预编译 Windows 版运行时库 libmaz.a 放到 exe 同目录
+#     （GUI 里编译 maz 程序时，mazc 会优先从 exe 目录找它；
+#      Windows 下 HTTPS/TLS 自动用桩实现，无需 libcurl/OpenSSL）
+# ============================================================
+echo ""
+echo "[3b/5] 预编译运行时库 libmaz.a..."
+"$CC" -c "$PROJECT_DIR/maz_runtime.c" -o "$BUILD_DIR/maz_runtime.o" -std=c99 -O2
+"$AR" rcs "$BUILD_DIR/libmaz.a" "$BUILD_DIR/maz_runtime.o"
+rm -f "$BUILD_DIR/maz_runtime.o"
+# 头文件供生成的 C 代码 #include；源码作为兜底（库缺失时现场编译）
+cp "$PROJECT_DIR/maz_runtime.h" "$BUILD_DIR/maz_runtime.h"
+cp "$PROJECT_DIR/maz_runtime.c" "$BUILD_DIR/maz_runtime.c"
+echo "  libmaz.a + maz_runtime.h/c 已放到 $BUILD_DIR/"
+
+# ============================================================
 # 4. 链接 mazc_gui.exe
 # ============================================================
 echo ""
-echo "[4/4] 链接 mazc_gui.exe..."
+echo "[4/5] 链接 mazc_gui.exe..."
 
 IMGUI_OBJS=""
 for src in "${IMGUI_SOURCES[@]}"; do
@@ -132,4 +147,6 @@ echo "=============================================="
 echo "  构建成功！"
 echo "  可执行文件: $BUILD_DIR/mazc_gui.exe"
 echo "  运行方式:   双击该 exe，或在终端执行 ./build/mazc_gui.exe"
+echo "  注意: 请保持 libmaz.a / maz_runtime.h / maz_cn.ttf 与 exe 同目录，"
+echo "        否则 GUI 内编译 maz 程序或中文显示会失败。"
 echo "=============================================="
