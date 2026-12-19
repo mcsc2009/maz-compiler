@@ -47,8 +47,11 @@ static constexpr const char *APP_TITLE = "maz 编译器 IDE";
 /* ========== 字体加载 ========== */
 /*
  * 加载内置中文字体（deps/fonts/maz_cn.ttf，覆盖 GB2312 常用汉字）。
+ * 关键：中文字体（Droid Sans Fallback）不含 ASCII 字母数字字形，
+ * 因此先加载 ImGui 默认字体作为主字体（含 ASCII），再用 MergeMode 把
+ * 中文字体的 CJK 字形合并进主字体。这样 ASCII 与中文都有字形，
+ * 避免直接用中文字体替换默认字体导致缺字形崩溃。
  * 字体从 exe 所在目录出发查找，兼顾「双击运行」与「命令行运行」两种场景。
- * 找到则替换默认字体；找不到则回退到 ImGui 默认字体（中文会显示为 ?）。
  */
 static std::string gui_exe_dir() {
     char buf[MAX_PATH_LEN] = {0};
@@ -71,8 +74,13 @@ static std::string gui_exe_dir() {
 }
 
 static void load_gui_font(ImGuiIO &io) {
+    /* 1) 主字体：ImGui 默认字体（不传 config，避免 1.93 的启发式断言），
+     *    保证 ASCII / 数字 / 图标显示正常。 */
+    io.Fonts->AddFontDefault();
+
+    /* 2) 用 MergeMode 把中文字体的 CJK 字形合并进主字体。
+     *    不指定 SizePixels（继承默认字体），避免 ImplicitRefSize 断言。 */
     std::string dir = gui_exe_dir();
-    /* 候选路径：相对 exe 目录 + 相对当前工作目录 */
     std::string paths[] = {
         dir + "/deps/fonts/maz_cn.ttf",
         dir + "/maz_cn.ttf",
@@ -80,12 +88,18 @@ static void load_gui_font(ImGuiIO &io) {
         std::string("deps/fonts/maz_cn.ttf"),
         std::string("maz_cn.ttf"),
     };
+    ImFontConfig cn_cfg;
+    cn_cfg.MergeMode = true;       /* 合并到默认字体，而非替换 */
+    cn_cfg.PixelSnapH = true;
     for (const std::string &p : paths) {
-        if (io.Fonts->AddFontFromFileTTF(p.c_str(), 18.0f) != nullptr) {
-            return;
-        }
+        /* 必须先检查文件存在：AddFontFromFileTTF 加载失败会直接 assert 崩溃 */
+        FILE *f = fopen(p.c_str(), "rb");
+        if (!f) continue;
+        fclose(f);
+        /* size_pixels=0 -> 继承默认字体 size，避免 size 冲突断言 */
+        io.Fonts->AddFontFromFileTTF(p.c_str(), 0.0f, &cn_cfg);
+        return;
     }
-    io.Fonts->AddFontDefault();
 }
 
 /* ========== 编译模式名称 ========== */
