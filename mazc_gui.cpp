@@ -85,10 +85,13 @@ static void load_gui_font(ImGuiIO &io) {
 }
 
 /* ========== 编译模式名称 ========== */
+/* 0=原生(直译后端, 主力) 1=WASM(直译后端) 2=LLVM IR 3=目标文件 4=EXE(C备选) 5=C代码 */
 static const char *kCompileModeNames[] = {
-    "LLVM IR (.ll)",
-    "目标文件 (.o)",
-    "可执行文件",
+    "原生机器码 (.exe/ELF) [主力]",
+    "WebAssembly (.wasm) [主力]",
+    "LLVM IR (.ll) [需 clang]",
+    "目标文件 (.o) [需 clang]",
+    "可执行文件 (C 工具链) [备选]",
     "C 代码 (.c)"
 };
 
@@ -107,7 +110,7 @@ struct AppState {
     bool modified = false;
 
     /* 编译选项 */
-    int compile_mode = 2;  /* 0=IR, 1=OBJ, 2=EXE, 3=C */
+    int compile_mode = 0;  /* 0=原生(主力) 1=WASM(主力) 2=IR 3=OBJ 4=EXE(C备选) 5=C */
     bool debug_enabled = false;
     int opt_level = 1;
     char target[64] = {};
@@ -277,16 +280,18 @@ static void do_build() {
         char *dot = strrchr(out_path, '.');
         if (dot) {
             switch (g_app.compile_mode) {
-                case 0: strcpy(dot, ".ll"); break;
-                case 1: strcpy(dot, ".o"); break;
-                case 3: strcpy(dot, ".c"); break;
+                case 1: strcpy(dot, ".wasm"); break;
+                case 2: strcpy(dot, ".ll"); break;
+                case 3: strcpy(dot, ".o"); break;
+                case 5: strcpy(dot, ".c"); break;
                 default: *dot = '\0'; break;
             }
         } else {
             switch (g_app.compile_mode) {
-                case 0: strcat(out_path, ".ll"); break;
-                case 1: strcat(out_path, ".o"); break;
-                case 3: strcat(out_path, ".c"); break;
+                case 1: strcat(out_path, ".wasm"); break;
+                case 2: strcat(out_path, ".ll"); break;
+                case 3: strcat(out_path, ".o"); break;
+                case 5: strcat(out_path, ".c"); break;
                 default: break;
             }
         }
@@ -298,19 +303,24 @@ static void do_build() {
     int rc = -1;
     const char *target_arg = g_app.target[0] ? g_app.target : nullptr;
     switch (g_app.compile_mode) {
-        case 0:
-            rc = mazc_gui_compile_to_ir(g_app.file_path, out_path,
-                                        g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
-        case 1:
-            rc = mazc_gui_compile_to_obj(g_app.file_path, out_path,
-                                         g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
-        case 2:
+        case 0: /* 原生机器码: 主力直译后端 (ELF/PE) */
+        case 1: /* WebAssembly: 主力直译后端 */
             rc = mazc_gui_compile_to_exe(g_app.file_path, out_path,
                                          g_app.debug_enabled, g_app.opt_level, target_arg);
             break;
+        case 2:
+            rc = mazc_gui_compile_to_ir(g_app.file_path, out_path,
+                                        g_app.debug_enabled, g_app.opt_level, target_arg);
+            break;
         case 3:
+            rc = mazc_gui_compile_to_obj(g_app.file_path, out_path,
+                                         g_app.debug_enabled, g_app.opt_level, target_arg);
+            break;
+        case 4: /* C 工具链模式 (备选): 强制绕过直译后端 */
+            rc = mazc_gui_compile_to_exe(g_app.file_path, out_path,
+                                         g_app.debug_enabled, g_app.opt_level, "c");
+            break;
+        case 5:
             rc = mazc_gui_emit_c(g_app.file_path, out_path,
                                  g_app.debug_enabled, g_app.opt_level, target_arg);
             break;
@@ -409,7 +419,7 @@ static void show_toolbar() {
 
     /* 编译模式 */
     ImGui::SetNextItemWidth(150);
-    if (ImGui::Combo("##mode", &g_app.compile_mode, kCompileModeNames, 4)) {
+    if (ImGui::Combo("##mode", &g_app.compile_mode, kCompileModeNames, 6)) {
         if (g_app.output_path[0]) {
             char *dot = strrchr(g_app.output_path, '.');
             if (dot) {
@@ -727,7 +737,7 @@ static void render_frame() {
 /* ========== 初始化 ========== */
 static void init_app() {
     memset(&g_app, 0, sizeof(g_app));
-    g_app.compile_mode = 2;
+    g_app.compile_mode = 0;
     g_app.opt_level = 1;
     g_app.window_width = 1280;
     g_app.window_height = 800;

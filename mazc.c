@@ -7252,7 +7252,62 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
 }
 
 /* 编译源码到 C 代码并编译为可执行文件 */
+#include "maz_native.h"   /* 主力后端: 直接代码生成 (ELF/PE/WASM), 零外部依赖 */
+
+/* 直译后端编译入口: 解析源码 → 直接生成目标 */
+static int compile_native_mode(const char *input, const char *output, MazNativeKind kind) {
+    long size;
+    char *src = read_file(input, &size);
+    if (!src) {
+        fprintf(stderr, "错误: 无法读取文件 %s\n", input);
+        return 1;
+    }
+    arena_init(&g_arena);
+    memset(&g_lex, 0, sizeof(g_lex));
+    g_lex.src = src;
+    g_lex.size = size;
+    g_lex.line = 1;
+    Stmt *prog = parse_program();
+    if (g_error_count > 0) {
+        fprintf(stderr, "编译器小姐: 解析阶段发现 %d 个错误, 放弃编译\n", g_error_count);
+        free(src);
+        return 1;
+    }
+    char nerr[512];
+    int rc = maz_native_compile_program(prog, output, kind, nerr, sizeof(nerr));
+    if (rc == 0) {
+        const char *kname = (kind == MAZ_NATIVE_WASM) ? "WebAssembly" :
+                            (kind == MAZ_NATIVE_PE) ? "Windows PE" : "Linux ELF";
+        printf("编译成功 [%s 直译后端]: %s -> %s\n", kname, input, output);
+    } else if (nerr[0]) {
+        fprintf(stderr, "[mazc] %s\n", nerr);
+    }
+    free(src);
+    return rc;
+}
+
+static int g_maz_force_c_backend = 0; /* GUI 备选模式: 强制走 C 工具链 */
+
 static int compile_c_mode(const char *input, const char *output, int debug, int opt_level, Platform target) {
+    /* ===== 主力路径: 直译后端 (零外部依赖) =====
+     * 输出 .wasm → WASM; 否则按目标平台生成 ELF/PE。
+     * 不支持的语言构造 → 自动回退到下方 C 工具链路径 (备选)。 */
+    if (!g_freestanding && !g_maz_force_c_backend) {
+        MazNativeKind nkind;
+        const char *ndot = strrchr(output ? output : "", '.');
+        if (ndot && strcmp(ndot, ".wasm") == 0)
+            nkind = MAZ_NATIVE_WASM;
+        else if (target == PLATFORM_WINDOWS_X86_64 ||
+                 (ndot && strcmp(ndot, ".exe") == 0))
+            nkind = MAZ_NATIVE_PE;
+        else
+            nkind = MAZ_NATIVE_ELF;
+        if (compile_native_mode(input, output, nkind) == 0)
+            return 0;
+        fprintf(stderr, "[mazc] 直译后端不可用, 自动回退到 C 工具链模式 (备选)\n");
+        if (nkind == MAZ_NATIVE_WASM)
+            return 1; /* WASM 目标无 C 回退路径 */
+    }
     long size;
     char *src = read_file(input, &size);
     if (!src) {
@@ -7845,8 +7900,10 @@ int mazc_gui_compile_to_obj(const char *input_path, const char *output_path,
 int mazc_gui_compile_to_exe(const char *input_path, const char *output_path,
                              int debug, int opt_level, const char *target_str) {
     gui_capture_start();
+    g_maz_force_c_backend = (target_str && strcmp(target_str, "c") == 0);
     Platform target = parse_target(target_str);
     int rc = compile_c_mode(input_path, output_path, debug, opt_level, target);
+    g_maz_force_c_backend = 0;
     gui_capture_stop();
     return rc;
 }
