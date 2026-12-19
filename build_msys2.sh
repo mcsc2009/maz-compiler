@@ -124,6 +124,7 @@ done
     -I"$IMGUI_DIR" -I"$IMGUI_DIR/backends" \
     -I"$GLFW_INC" -I"$PROJECT_DIR" \
     -std=c++17 -O2 \
+    -static-libgcc -static-libstdc++ \
     -lopengl32 -lgdi32 -luser32 -lkernel32 -lws2_32 -lmsimg32 -lwinmm -lm
 
 echo ""
