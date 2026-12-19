@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# build_msys2.sh - 在 Windows (MSYS2 UCRT64 / MINGW64) 下用 g++ 一键构建 mazc GUI
+#
+# 用法：
+#   在 MSYS2 UCRT64 终端中执行：  bash build_msys2.sh
+#
+# 说明：
+#   - 只依赖 g++/gcc（MinGW-w64），无需 clang / CMake / vcpkg
+#   - GLFW 3.4 与 Dear ImGui 源码已内置于 deps/，无需联网
+#   - 如需使用交叉编译工具链，可通过环境变量指定，例如：
+#       CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ bash build_msys2.sh
+set -e
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BUILD_DIR="$PROJECT_DIR/build"
+DEPS_DIR="$PROJECT_DIR/deps"
+
+# 允许外部覆盖编译器；默认使用 PATH 中的 gcc/g++
+CC="${CC:-gcc}"
+CXX="${CXX:-g++}"
+AR="${AR:-ar}"
+
+echo "=============================================="
+echo "  mazc GUI 编译器 — Windows 构建脚本 (MSYS2/MinGW)"
+echo "  CC=$CC  CXX=$CXX"
+echo "=============================================="
+
+mkdir -p "$BUILD_DIR"
+
+GLFW_DIR="$DEPS_DIR/glfw"
+GLFW_SRC="$GLFW_DIR/src"
+GLFW_INC="$GLFW_DIR/include"
+IMGUI_DIR="$DEPS_DIR/imgui"
+
+CFLAGS="-std=c99 -O2 -D_GLFW_USE_CONFIG_H"
+CXXFLAGS="-std=c++17 -O2"
+
+# Windows 使用 Win32 + WGL 平台配置（由脚本生成，避免与 Linux 配置互相覆盖）
+cat > "$GLFW_SRC/glfw_config.h" << 'EOF'
+#ifndef _GLFW_CONFIG_H_
+#define _GLFW_CONFIG_H_
+#define _GLFW_WIN32
+#define _GLFW_WGL
+#define _GLFW_USE_OPENGL
+#define _GLFW_HAS_WIN32_GETMONITORINFO
+#define _GLFW_HAS_XINPUT
+#define _GLFW_HAS_DPI_AWARENESS
+#endif
+EOF
+
+# ============================================================
+# 1. 编译 GLFW (Win32 + WGL)
+# ============================================================
+echo ""
+echo "[1/4] 编译 GLFW 3.4 (Win32/WGL)..."
+
+GLFW_SOURCES=(
+    context.c init.c input.c monitor.c platform.c vulkan.c window.c
+    wgl_context.c egl_context.c osmesa_context.c
+    null_joystick.c null_monitor.c null_init.c null_window.c
+    win32_init.c win32_joystick.c win32_module.c win32_monitor.c
+    win32_thread.c win32_time.c win32_window.c
+)
+
+OBJ_FILES=""
+for src in "${GLFW_SOURCES[@]}"; do
+    obj="$BUILD_DIR/glfw_${src%.c}.o"
+    if [ ! -f "$GLFW_SRC/$src" ]; then continue; fi
+    if [ ! -f "$obj" ]; then
+        "$CC" -c "$GLFW_SRC/$src" -o "$obj" \
+            -I"$GLFW_INC" -I"$GLFW_SRC" \
+            $CFLAGS -Wall -Wno-deprecated -Wno-unused-function -Wno-unused-parameter
+    fi
+    OBJ_FILES="$OBJ_FILES $obj"
+done
+"$AR" rcs "$BUILD_DIR/libglfw3.a" $OBJ_FILES
+echo "  GLFW 完成 -> $BUILD_DIR/libglfw3.a"
+
+# ============================================================
+# 2. 编译 Dear ImGui
+# ============================================================
+echo ""
+echo "[2/4] 编译 Dear ImGui..."
+
+IMGUI_SOURCES=(imgui.cpp imgui_draw.cpp imgui_widgets.cpp imgui_tables.cpp imgui_demo.cpp
+    backends/imgui_impl_glfw.cpp backends/imgui_impl_opengl3.cpp)
+for src in "${IMGUI_SOURCES[@]}"; do
+    obj="$BUILD_DIR/imgui_$(basename "${src%.cpp}").o"
+    if [ ! -f "$obj" ]; then
+        "$CXX" -c "$IMGUI_DIR/$src" -o "$obj" \
+            -I"$IMGUI_DIR" -I"$IMGUI_DIR/backends" -I"$GLFW_INC" \
+            $CXXFLAGS
+    fi
+done
+echo "  Dear ImGui 完成"
+
+# ============================================================
+# 3. 编译 mazc 编译器后端（作为库）
+# ============================================================
+echo ""
+echo "[3/4] 编译 mazc 编译器后端..."
+if [ ! -f "$BUILD_DIR/mazc.o" ]; then
+    "$CC" -c "$PROJECT_DIR/mazc.c" -o "$BUILD_DIR/mazc.o" \
+        -DMAZC_AS_LIBRARY -std=c99 -O2 -Wall -Wno-unused-function
+fi
+echo "  mazc 完成"
+
+# ============================================================
+# 4. 链接 mazc_gui.exe
+# ============================================================
+echo ""
+echo "[4/4] 链接 mazc_gui.exe..."
+
+IMGUI_OBJS=""
+for src in "${IMGUI_SOURCES[@]}"; do
+    IMGUI_OBJS="$IMGUI_OBJS $BUILD_DIR/imgui_$(basename "${src%.cpp}").o"
+done
+
+"$CXX" -o "$BUILD_DIR/mazc_gui.exe" \
+    "$PROJECT_DIR/mazc_gui.cpp" \
+    "$BUILD_DIR/mazc.o" \
+    $IMGUI_OBJS \
+    "$BUILD_DIR/libglfw3.a" \
+    -I"$IMGUI_DIR" -I"$IMGUI_DIR/backends" \
+    -I"$GLFW_INC" -I"$PROJECT_DIR" \
+    -std=c++17 -O2 \
+    -lopengl32 -lgdi32 -luser32 -lkernel32 -lws2_32 -lmsimg32 -lwinmm -lm
+
+echo ""
+echo "=============================================="
+echo "  构建成功！"
+echo "  可执行文件: $BUILD_DIR/mazc_gui.exe"
+echo "  运行方式:   双击该 exe，或在终端执行 ./build/mazc_gui.exe"
+echo "=============================================="

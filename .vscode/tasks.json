@@ -1,0 +1,37 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "构建 mazc GUI (Windows/MSYS2)",
+            "type": "shell",
+            "command": "bash",
+            "args": ["build_msys2.sh"],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$gcc"],
+            "detail": "在 MSYS2 UCRT64/MINGW64 终端中用 g++ 构建 mazc_gui.exe"
+        },
+        {
+            "label": "编译单个文件 (gcc)",
+            "type": "cppbuild",
+            "command": "C:\\msys64\\ucrt64\\bin\\g++.exe",
+            "args": [
+                "-fdiagnostics-color=always",
+                "-g",
+                "${file}",
+                "-o",
+                "${fileDirname}\\${fileBasenameNoExtension}.exe"
+            ],
+            "options": {
+                "cwd": "${fileDirname}"
+            },
+            "problemMatcher": ["$gcc"],
+            "detail": "仅编译当前打开的 C/C++ 文件"
+        }
+    ]
+}
