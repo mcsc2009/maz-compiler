@@ -1,0 +1,295 @@
+# maz 语言语法参考
+
+maz 是一门静态类型的编译型语言，语法风格独特：**每条语句以句号 `.` 结尾**，用箭头表示数据流动方向（`<==` 流入 / `==>` 流出）。本文基于编译器源码（`mazc.c`）与运行时库（`maz_runtime.h`）编写，示例均经过编译器实测验证。
+
+## 目录
+
+- [词法约定](#词法约定)
+- [数据类型](#数据类型)
+- [变量声明与赋值](#变量声明与赋值)
+- [输入输出](#输入输出)
+- [表达式与运算符](#表达式与运算符)
+- [控制流](#控制流)
+- [函数](#函数)
+- [列表 box](#列表-box)
+- [字符串与文件](#字符串与文件)
+- [结构体](#结构体)
+- [关键字一览](#关键字一览)
+- [运行时库](#运行时库)
+- [高级特性（实验性）](#高级特性实验性)
+
+## 词法约定
+
+- **语句结束**：每条语句以 `.` 结尾（类似中文句号）。
+- **注释**：`// 单行注释`、`/* 多行注释 */`。
+- **标识符**：字母或 `_` 开头，可含字母、数字、`_`。
+- **数字**：十进制整数/小数，十六进制 `0x` 前缀。
+- **字符串**：双引号包裹，支持转义 `\n`、`\t`、`\r`。
+- **空白**：空格、换行、制表符均被忽略。
+
+```text
+// 这是注释
+create x(int).   // 声明并赋值
+```
+
+## 数据类型
+
+| 类型 | 说明 |
+|------|------|
+| `int` | 32 位整数 |
+| `long` / `long long` | 64 位整数 |
+| `double` | 双精度浮点 |
+| `char` | 字符 |
+| `txt` | 字符串（文本） |
+| `docx` | 文档类型 |
+| `box` / `box(T)` | 列表（可带元素类型，如 `box(int)`） |
+| `u8` `u16` `u32` `u64` | 无符号固定宽度整数 |
+| `s8` `s16` `s32` `s64` | 有符号固定宽度整数 |
+| `struct` | 结构体 |
+| `*` 后缀 | 指针类型 |
+
+类型在变量声明、赋值、函数参数/返回值中以括号后缀的形式出现，例如 `x(int)`、`box(int)`。
+
+## 变量声明与赋值
+
+**声明**用 `create`，可一次声明多个变量，用逗号分隔，每个变量后可带类型后缀：
+
+```text
+create a(int), b(int), name(txt).
+```
+
+**赋值**用 `<==`，赋值时变量必须带类型后缀（同名可绑定不同类型）：
+
+```text
+a(int) <== 10.
+name(txt) <== "hello".
+```
+
+> 注意：`=` 不是赋值运算符，赋值只能用 `<==`。
+
+**生命周期命令**：
+
+```text
+kill a.          // 释放变量 a
+kill -maz.       // 终止当前程序
+remember a.      // 标记保留
+forget a.        // 取消保留
+clean a.         // 清理
+```
+
+**索引与指针赋值**：
+
+```text
+arr[0] <== 5.    // 列表下标赋值（<==）
+*ptr <== 100.    // 解引用赋值
+```
+
+**标签与跳转**：标签写作 `名称:.`，跳转用 `-goto 名称.`：
+
+```text
+-goto skip.
+out ==> "不会输出".
+skip:.
+out ==> "跳转到这里".
+```
+
+## 输入输出
+
+**输出**用 `out ==>`，多个输出项之间用箭头（`<==` / `==>` / `->`）连接。`next` 表示换行：
+
+```text
+out ==> "结果: " <== 42 <== next.
+```
+
+**输入**用 `in <==` 读取到变量：
+
+```text
+create n(int).
+in <== n.
+```
+
+**文件读写**：
+
+```text
+writefile "/tmp/out.txt" ==> "内容".
+create data(txt).
+readfile "/tmp/out.txt" <== data.
+```
+
+**HTTPS 请求**（需要 libcurl）：
+
+```text
+create body(txt).
+https_get "https://example.com" <== body.
+https_post "https://example.com" <== body.
+```
+
+## 表达式与运算符
+
+| 类别 | 运算符 |
+|------|--------|
+| 算术 | `+` `-` `*` `/` `%` |
+| 比较 | `==` `!=` `>` `<` `>=` `<=` |
+| 位运算 | `&` `\|` `^` `~` `<<` `>>` |
+| 逻辑 | `!` |
+| 其他 | `len(x)` 求长度、`&x` 取地址、`*x` 解引用、`?` 错误传播 |
+
+表达式可作为输出项、赋值右值、函数实参、控制流条件。
+
+## 控制流
+
+控制流使用 C 风格括号与花括号，块内语句仍以 `.` 结尾。
+
+**if / else**：
+
+```text
+if (x > 3) {
+    out ==> "big".
+} else {
+    out ==> "small".
+}
+```
+
+**while**：
+
+```text
+while (i < 3) {
+    i(int) <== i + 1.
+}
+```
+
+**for**：三段用逗号分隔（初始化、条件、步进）：
+
+```text
+for (i(int) <== 0, i < 3, i(int) <== i + 1) {
+    out ==> i.
+}
+```
+
+**break / continue**：
+
+```text
+if (i == 2) { continue. }
+if (i == 4) { break. }
+```
+
+## 函数
+
+函数用 `function` 定义，返回类型用 `->` 标注，用 `return` 返回（以 `.` 结尾）：
+
+```text
+function add(a(int), b(int)) -> int {
+    return a + b.
+}
+```
+
+调用：`add(3, 4).` 或作为表达式 `sum(int) <== add(3, 4).`
+
+**主函数**用 `main { ... }`（无需参数和返回类型）。程序通常从 `main` 开始执行，可省略 `main` 直接写顶层语句。
+
+## 列表 box
+
+`box` 是动态列表，元素以 64 位整数存储（整数值或 64 位指针）。
+
+```text
+create arr(box(int)).
+arr.push(10).
+out ==> arr[0] <== len(arr).
+```
+
+列表方法：`push`、`pop`、`clear`（方法调用语法 `arr.push(值).`）。
+
+## 字符串与文件
+
+`txt` 为字符串类型，支持拼接、比较、索引、长度等。运行时提供丰富的字符串函数（见[运行时库](#运行时库)），例如 `maz_str_concat`、`maz_str_find`、`maz_str_split`、`maz_sprintf` 等。
+
+文件读写见[输入输出](#输入输出)一节的 `readfile` / `writefile`。
+
+## 结构体
+
+`struct` 定义结构体，字段访问用 `.`：
+
+```text
+struct Point {
+    x(int).
+    y(int).
+}.
+```
+
+## 关键字一览
+
+| 类别 | 关键字 |
+|------|--------|
+| 声明/生命周期 | `create` `kill` `remember` `forget` `clean` `live` `die` |
+| 输入输出 | `in` `out` `next` `readfile` `writefile` `https_get` `https_post` |
+| 控制流 | `if` `else` `for` `while` `break` `continue` `goto`（`-goto`） |
+| 函数 | `function` `return` `main` |
+| 类型 | `int` `long` `double` `char` `txt` `docx` `box` `struct` `u8`~`u64` `s8`~`s64` |
+| 其他 | `len` `set` `start` `end` `wait` `save` `discard` `maz` `-C++` `-maz` |
+| 模块系统 | `import` `as` `pub` `use` `namespace` |
+| 错误处理 | `try` `catch` |
+| 泛型 / FFI | `generic` `extern` |
+| 内存管理 | `arena` `arena_alloc` `arena_free` `borrow` `borrow_mut` `drop` |
+| 内核/系统 | `asm` `volatile` `static` `atomic_add` `atomic_cmpxchg` `atomic_xchg` `mb` `rmb` `wmb` `read_cr0`~`read_cr4` `write_cr0`~`write_cr4` `rdmsr` `wrmsr` `spinlock` `spin_lock` `spin_unlock` `maz_putchar` |
+
+> 部分关键字（如 `set` `start` `end` 等）以连字符形式识别（如 `-set` `-start` `-end`）。
+
+## 运行时库
+
+类型化运行时库 `maz_runtime.h` 提供以下 C 接口（编译器在需要时自动调用）：
+
+- **输出**：`maz_print_int/long/double/char/str`、`maz_println`
+- **输入**：`maz_scan_int`、`maz_scan_str`
+- **字符串**：`maz_str_concat` `maz_str_cmp` `maz_str_len` `maz_substr` `maz_itos` `maz_ltos` `maz_dtos` `maz_atoi` `maz_atod` `maz_sprintf` `maz_str_find/replace/split/trim/starts_with/ends_with`
+- **正则**：`maz_regex_match`、`maz_regex_replace`
+- **列表**：`maz_box_create/push/at/len/set/pop/clear/free`
+- **文件**：`maz_readfile`、`maz_writefile`
+- **网络**：`maz_https_get/post`、`maz_htons/htonl/ntohs/ntohl`、`maz_http_parse_request`、`maz_url_encode/decode`、socket/TLS 系列
+- **线程**：`maz_thread_create/join/detach`、`maz_mutex_create/lock/unlock/destroy`
+- **进程**：`maz_kill_process`、`maz_kill_self`
+- **内存**：`maz_free`、`maz_str_assign`
+
+使用网络/正则功能时，链接阶段需要 `libcurl` 与 `OpenSSL` 开发库。
+
+## 高级特性（实验性）
+
+这些特性已在词法/语法层支持，接口可能随版本调整：
+
+- **内联汇编**：`asm volatile(...)`，用于内核开发
+- **原子操作与内存屏障**：`atomic_add` / `atomic_cmpxchg` / `atomic_xchg`、`mb` / `rmb` / `wmb`
+- **控制寄存器**：`read_cr0`~`read_cr4`、`write_cr0`~`write_cr4`、`rdmsr` / `wrmsr`
+- **多核 SMP**：`spinlock`、`spin_lock` / `spin_unlock`
+- **内核入口**：`@entry 函数名` 指令；`#[interrupt]` 中断处理函数标记
+- **Arena 与借用检查**：`arena` 系列与 `borrow` / `borrow_mut` / `drop`（轻量借用检查）
+- **模块系统**：`import` / `use` / `pub` / `as` 与 `命名空间::成员`
+- **错误处理**：表达式后缀 `?` 传播错误，`try` / `catch` 语句块
+- **泛型**：`generic` 与 `box(T)` 等泛型参数
+
+## 完整示例
+
+```text
+function add(a(int), b(int)) -> int {
+    return a + b.
+}
+
+main {
+    create sum(int), i(int).
+    sum(int) <== add(3, 4).
+    out ==> "sum = " <== sum <== next.
+
+    for (i(int) <== 0, i < 3, i(int) <== i + 1) {
+        out ==> i <== next.
+    }
+
+    create arr(box(int)).
+    arr.push(10).
+    out ==> arr[0] <== next.
+}
+```
+
+编译运行：
+
+```bash
+./mazc example.txt -o example
+./example
+```

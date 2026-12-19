@@ -1,0 +1,114 @@
+# maz — 带图形界面的跨平台编译型语言
+
+**maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui 制作的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析与类型推断，后端可生成 LLVM IR、目标文件，或转译 C 代码后交给系统 C 编译器生成可执行文件。项目使用 **Apache-2.0** 许可。
+
+> 语言语法详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)；Windows 构建细节见 [README_Windows.md](README_Windows.md)。
+
+## 特性
+
+- **中文风格语法**：语句以句号 `.` 结尾，箭头 `<==` / `==>` 表示输入输出，例如 `out ==> "你好".`
+- **静态类型推断**：标量运算直接生成 IR，字符串/列表/I/O 走类型化运行时库
+- **丰富类型**：`int` `long` `double` `char` `txt` `docx` `box`，以及 `u8`~`u64` / `s8`~`s64` 固定宽度整数、`struct`、指针
+- **多后端**：LLVM IR（`.ll`）、目标文件（`.o`）、C 代码转译、可执行文件，支持多文件编译链接与交叉编译（`--target`）
+- **标准库**：字符串处理、正则、HTTP/HTTPS、socket/TLS、多线程、文件 I/O
+- **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性）
+- **图形 IDE**：基于 GLFW + Dear ImGui，内置文件浏览器、编译输出面板、EXE/IR/OBJ 三种编译模式
+- **跨平台**：Windows（MinGW-w64 / g++）与 Linux（gcc/g++）均可构建
+
+## 目录结构
+
+```
+maz/
+├── mazc.c / mazc.h          编译器前端与多个后端（IR / C / 链接）
+├── mazc_gui.cpp             图形界面 IDE（GLFW + Dear ImGui）
+├── mazc_gui_api.h           GUI 调用的编译器接口
+├── maz_runtime.c / .h       类型化运行时库（字符串/列表/I/O/网络/线程等）
+├── maz_portable.h           跨平台兼容层（临时目录、getpid、管道等）
+├── build.sh                 Linux 一键构建
+├── build_msys2.sh           Windows（MSYS2/MinGW）一键构建
+├── build_windows.bat        Windows 双击构建入口
+├── build_linux.sh           Linux 便捷构建（使用系统 GL/X11）
+├── setup_headers.sh         运行时头文件安装脚本
+├── deps/
+│   ├── glfw/                GLFW 3.4 源码（内置）
+│   └── imgui/               Dear ImGui（docking 分支）源码（内置）
+├── docs/
+│   └── LANGUAGE.md         语言语法参考
+├── README_Windows.md        Windows 构建说明
+└── LICENSE                  Apache License 2.0
+```
+
+## 快速开始
+
+### 使用已编译好的产物
+
+Release 页面提供两个平台的压缩包，解压后直接运行：
+
+- Windows：`build/mazc_gui.exe`（已静态链接运行库，无需额外 DLL）
+- Linux：`build-linux/mazc_gui`
+
+### 从源码构建
+
+**Windows（MSYS2 UCRT64 / MinGW-w64）**
+
+```bash
+pacman -S mingw-w64-ucrt-x86_64-gcc   # 首次准备
+bash build_msys2.sh                    # 产物：build/mazc_gui.exe
+```
+
+也可双击 `build_windows.bat`，或用 VS Code 打开项目按 `Ctrl+Shift+B`。细节见 [README_Windows.md](README_Windows.md)。
+
+**Linux**
+
+```bash
+sudo apt install libgl1-mesa-dev libxrandr-dev libxinerama-dev \
+                 libxcursor-dev libxi-dev libcurl4-openssl-dev
+bash build.sh          # 或 bash build_linux.sh
+```
+
+### 命令行编译器
+
+单独编译编译器本体：
+
+```bash
+gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
+```
+
+常用选项：
+
+```bash
+./mazc input.txt -o output       # 编译并链接为可执行文件
+./mazc -c input.txt              # 只生成目标文件 .o
+./mazc -S input.txt              # 只生成 LLVM IR (.ll)
+./mazc -C input.txt -o output    # 转译 C 代码并编译
+./mazc -g input.txt -o output    # 生成调试信息
+./mazc -O2 input.txt -o output   # 优化级别 0~3
+./mazc a.txt b.txt -o output     # 多文件编译链接
+./mazc --target linux-aarch64 input.txt -o output   # 交叉编译
+./mazc --help                    # 全部选项
+```
+
+### 图形界面
+
+运行 `mazc_gui` 后，左侧文件浏览器选择源码文件（显示目录下所有文件），右侧选择编译模式（EXE / IR / OBJ）、调试与优化选项，点击编译即可在输出面板查看结果。
+
+## 一个例子
+
+```text
+create a(int), b(int).
+a(int) <== 10.
+b(int) <== 20.
+out ==> a <== b.
+```
+
+输出 `10 20`。更多语法与示例见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。
+
+## 已知限制
+
+- **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；Windows 若只装了 g++，请使用默认的 **EXE（C 代码）模式**。
+- EXE 模式使用网络/正则等运行时功能时，需要 `libcurl` / `OpenSSL` 开发库；纯计算程序不受影响。
+- 内核开发、SMP、Arena/借用检查等特性仍在实验阶段，接口可能变化。
+
+## 许可
+
+[Apache License 2.0](LICENSE)
