@@ -49,6 +49,8 @@ CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 
 > **运行库说明**：`mazc_gui.exe` 已**静态链接** MinGW 运行库（`libstdc++` / `libgcc`），不依赖 `libstdc++-6.dll`、`libgcc_s_seh-1.dll` 或 `libwinpthread-1.dll`。单独拷贝这个 exe 即可运行，无需安装任何额外运行库。
 
+> **中文字体说明**：GUI 使用内置中文字体 `maz_cn.ttf`（位于 `build/` 与 `deps/fonts/`），请保持字体文件与 exe 的相对位置不变，否则界面中文会显示为 `?`。程序会从 exe 所在目录自动查找字体。
+
 ## 四、本次为 Windows 兼容所做的改动
 
 | 文件 | 改动 |

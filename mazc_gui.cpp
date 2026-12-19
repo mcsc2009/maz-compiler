@@ -32,9 +32,10 @@
 #include <algorithm>
 #include "maz_portable.h"
 #include <sys/stat.h>
-/* Windows 下 getpid 由 maz_portable.h 提供；dirent 在 MinGW-w64 可用 */
-#if !MAZ_WINDOWS
-#  include <unistd.h>
+#if MAZ_WINDOWS
+#  include <windows.h>   /* GetModuleFileNameA */
+#else
+#  include <unistd.h>    /* readlink */
 #endif
 #include <dirent.h>
 
@@ -42,6 +43,50 @@
 static constexpr size_t MAX_SOURCE_SIZE = 512 * 1024;  /* 512KB */
 static constexpr int MAX_PATH_LEN = 512;
 static constexpr const char *APP_TITLE = "maz 编译器 IDE";
+
+/* ========== 字体加载 ========== */
+/*
+ * 加载内置中文字体（deps/fonts/maz_cn.ttf，覆盖 GB2312 常用汉字）。
+ * 字体从 exe 所在目录出发查找，兼顾「双击运行」与「命令行运行」两种场景。
+ * 找到则替换默认字体；找不到则回退到 ImGui 默认字体（中文会显示为 ?）。
+ */
+static std::string gui_exe_dir() {
+    char buf[MAX_PATH_LEN] = {0};
+#if MAZ_WINDOWS
+    /* Windows: GetModuleFileNameA 返回 exe 完整路径 */
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH_LEN - 1);
+#else
+    /* Linux: /proc/self/exe 符号链接 */
+    ssize_t n = readlink("/proc/self/exe", buf, MAX_PATH_LEN - 1);
+#endif
+    if (n > 0) {
+        buf[n] = '\0';
+        char *slash = strrchr(buf, '\\');
+        char *fslash = strrchr(buf, '/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        if (slash) *slash = '\0';
+        return std::string(buf);
+    }
+    return std::string(".");
+}
+
+static void load_gui_font(ImGuiIO &io) {
+    std::string dir = gui_exe_dir();
+    /* 候选路径：相对 exe 目录 + 相对当前工作目录 */
+    std::string paths[] = {
+        dir + "/deps/fonts/maz_cn.ttf",
+        dir + "/maz_cn.ttf",
+        dir + "/../deps/fonts/maz_cn.ttf",
+        std::string("deps/fonts/maz_cn.ttf"),
+        std::string("maz_cn.ttf"),
+    };
+    for (const std::string &p : paths) {
+        if (io.Fonts->AddFontFromFileTTF(p.c_str(), 18.0f) != nullptr) {
+            return;
+        }
+    }
+    io.Fonts->AddFontDefault();
+}
 
 /* ========== 编译模式名称 ========== */
 static const char *kCompileModeNames[] = {
@@ -470,7 +515,7 @@ static void show_output() {
     ImGui::Separator();
     ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::InputTextMultiline("##output", g_app.build_output,
-                              strlen(g_app.build_output),
+                              sizeof(g_app.build_output),
                               ImVec2(avail.x, avail.y),
                               ImGuiInputTextFlags_ReadOnly);
 
@@ -500,7 +545,8 @@ static void show_file_browser() {
     ImGui::BeginChild("##filelist", avail, false,
         ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
-    for (auto &entry : g_app.dir_entries) {
+    for (size_t entry_idx = 0; entry_idx < g_app.dir_entries.size(); entry_idx++) {
+        auto &entry = g_app.dir_entries[entry_idx];
         ImGuiTreeNodeFlags node_flags = ImGuiTreeNodeFlags_Leaf |
                                         ImGuiTreeNodeFlags_NoTreePushOnOpen |
                                         ImGuiTreeNodeFlags_SpanAvailWidth;
@@ -509,8 +555,10 @@ static void show_file_browser() {
                          ImGuiTreeNodeFlags_SpanAvailWidth;
         }
 
-        bool is_selected = false;
-        if (ImGui::TreeNodeEx(entry.name.c_str(), node_flags, "%s %s",
+        /* 用索引生成纯 ASCII 的 ID，避免中文/特殊字符文件名导致 ID 冲突或悬停异常 */
+        char node_id[64];
+        snprintf(node_id, sizeof(node_id), "##file_%d", (int)entry_idx);
+        if (ImGui::TreeNodeEx(node_id, node_flags, "%s %s",
                               entry.is_dir ? "[D]" : "[F]", entry.name.c_str())) {
             if (ImGui::IsItemClicked() && !entry.is_dir) {
                 /* 点击文件 -> 打开 */
@@ -530,9 +578,11 @@ static void show_file_browser() {
                         if (g_app.current_dir[0] == '\0')
                             strcpy(g_app.current_dir, "/");
                     } else {
-                        snprintf(new_dir, MAX_PATH_LEN, "%s/%s",
+                        snprintf(new_dir, sizeof(new_dir), "%s/%s",
                                  g_app.current_dir, entry.name.c_str());
+                        new_dir[MAX_PATH_LEN - 1] = '\0';
                         strncpy(g_app.current_dir, new_dir, MAX_PATH_LEN - 1);
+                        g_app.current_dir[MAX_PATH_LEN - 1] = '\0';
                     }
                     load_directory(g_app.current_dir);
                 }
@@ -742,7 +792,8 @@ int main(int argc, char **argv) {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.IniFilename = nullptr;
 
-    io.Fonts->AddFontDefault();
+    /* 加载内置中文字体（替换默认字体，避免中文显示为 ?） */
+    load_gui_font(io);
 
     /* 暗色主题 */
     ImGui::StyleColorsDark();

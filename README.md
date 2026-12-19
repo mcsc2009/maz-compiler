@@ -47,6 +47,8 @@ Release 页面提供两个平台的压缩包，解压后直接运行：
 - Windows：`build/mazc_gui.exe`（已静态链接运行库，无需额外 DLL）
 - Linux：`build-linux/mazc_gui`
 
+> 两个平台的可执行文件均依赖内置中文字体 `maz_cn.ttf`（已放在 `build/`、`build-linux/` 与 `deps/fonts/` 下）。请保持字体与 exe 的相对位置，否则界面中文会显示为 `?`。
+
 ### 从源码构建
 
 **Windows（MSYS2 UCRT64 / MinGW-w64）**
