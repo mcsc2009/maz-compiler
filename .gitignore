@@ -1,0 +1,11 @@
+# 构建产物
+build/
+build-linux/
+*.o
+*.a
+*.exe
+
+# 编辑器/系统
+.vscode/ipch/
+Thumbs.db
+.DS_Store
