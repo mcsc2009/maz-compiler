@@ -95,10 +95,10 @@ out ==> "跳转到这里".
 
 ## 输入输出
 
-**输出**用 `out ==>`，多个输出项之间用箭头（`<==` / `==>` / `->`）连接。`next` 表示换行：
+**输出**用 `out ==>`，多个输出项之间同样用 `==>` 连接（`<==` 仅用于赋值/输入）。`next` 表示换行：
 
 ```text
-out ==> "结果: " <== 42 <== next.
+out ==> "结果: " ==> 42 ==> next.
 ```
 
 **输入**用 `in <==` 读取到变量：
@@ -194,7 +194,7 @@ function add(a(int), b(int)) -> int {
 ```text
 create arr(box(int)).
 arr.push(10).
-out ==> arr[0] <== len(arr).
+out ==> arr[0] ==> len(arr).
 ```
 
 列表方法：`push`、`pop`、`clear`（方法调用语法 `arr.push(值).`）。
@@ -275,15 +275,15 @@ function add(a(int), b(int)) -> int {
 main {
     create sum(int), i(int).
     sum(int) <== add(3, 4).
-    out ==> "sum = " <== sum <== next.
+    out ==> "sum = " ==> sum ==> next.
 
     for (i(int) <== 0, i < 3, i(int) <== i + 1) {
-        out ==> i <== next.
+        out ==> i ==> next.
     }
 
     create arr(box(int)).
     arr.push(10).
-    out ==> arr[0] <== next.
+    out ==> arr[0] ==> next.
 }
 ```
 
