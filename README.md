@@ -1,8 +1,8 @@
 # maz — 带图形界面的跨平台编译型语言
 
-**maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui 制作的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析与类型推断，后端可生成 LLVM IR、目标文件，或转译 C 代码后交给系统 C 编译器生成可执行文件。项目使用 **Apache-2.0** 许可。
+**maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui 制作的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析与类型推断，**主力后端为零依赖直译后端**，可直接生成 Linux ELF、Windows PE（.exe）与 WebAssembly（.wasm）；LLVM IR / 目标文件 / C 转译作为备选。项目使用 **Apache-2.0** 许可。
 
-> 语言语法详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)；Windows 构建细节见 [README_Windows.md](README_Windows.md)。
+> 语言语法详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)；Windows 为次要平台，构建细节见 [README_Windows.md](README_Windows.md)。项目以 **Linux 为主要目标平台**，Windows 为次要兼容平台。
 
 ## 特性
 
@@ -59,10 +59,10 @@ maz/
 
 ### 使用已编译好的产物
 
-Release 页面提供两个平台的压缩包，解压后直接运行：
+Release 页面提供两个平台的压缩包，解压后直接运行（**Linux 为主力平台**）：
 
-- Windows：`build/mazc_gui.exe`（已静态链接运行库，无需额外 DLL）
-- Linux：`build-linux/mazc_gui`
+- Linux（主）：`build-linux/mazc_gui`
+- Windows（次）：`build/mazc_gui.exe`（已静态链接运行库，无需额外 DLL）
 
 > **请保持 exe 同目录的配套文件完整**（`build/` 或 `build-linux/` 目录整体使用）：
 > - `maz_cn.ttf`：中文界面字体，缺失则中文显示为 `?`
@@ -72,7 +72,15 @@ Release 页面提供两个平台的压缩包，解压后直接运行：
 
 ### 从源码构建
 
-**Windows（MSYS2 UCRT64 / MinGW-w64）**
+**Linux（主平台）**
+
+```bash
+sudo apt install libgl1-mesa-dev libxrandr-dev libxinerama-dev \
+                 libxcursor-dev libxi-dev libcurl4-openssl-dev
+bash build.sh          # 或 bash build_linux.sh
+```
+
+**Windows（次要平台，MSYS2 UCRT64 / MinGW-w64）**
 
 ```bash
 pacman -S mingw-w64-ucrt-x86_64-gcc   # 首次准备
@@ -80,14 +88,6 @@ bash build_msys2.sh                    # 产物：build/mazc_gui.exe
 ```
 
 也可双击 `build_windows.bat`，或用 VS Code 打开项目按 `Ctrl+Shift+B`。细节见 [README_Windows.md](README_Windows.md)。
-
-**Linux**
-
-```bash
-sudo apt install libgl1-mesa-dev libxrandr-dev libxinerama-dev \
-                 libxcursor-dev libxi-dev libcurl4-openssl-dev
-bash build.sh          # 或 bash build_linux.sh
-```
 
 ### 命令行编译器
 
@@ -128,7 +128,7 @@ out ==> a ==> b.
 
 ## 已知限制
 
-- **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；Windows 若只装了 g++，请使用默认的 **EXE（C 代码）模式**。
+- **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式，二者零外部依赖。
 - **Windows 下的 HTTPS / TLS 功能**：由于 MinGW-w64 通常不附带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现（`https_get` / `https_post` / TLS 系列返回空值或错误），其余功能（字符串、列表、I/O、socket 网络、线程等）完整可用。Linux 版保留完整 HTTPS / TLS 支持。
 - IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe。
 - 内核开发、SMP、Arena/借用检查等特性仍在实验阶段，接口可能变化。

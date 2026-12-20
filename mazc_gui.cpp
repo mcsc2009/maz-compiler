@@ -87,7 +87,7 @@ static void load_gui_font(ImGuiIO &io) {
 /* ========== 编译模式名称 ========== */
 /* 0=原生(直译后端, 主力) 1=WASM(直译后端) 2=LLVM IR 3=目标文件 4=EXE(C备选) 5=C代码 */
 static const char *kCompileModeNames[] = {
-    "原生机器码 (.exe/ELF) [主力]",
+    "原生机器码 (ELF/.exe) [主力]",
     "WebAssembly (.wasm) [主力]",
     "LLVM IR (.ll) [需 clang]",
     "目标文件 (.o) [需 clang]",
