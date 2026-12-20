@@ -83,6 +83,7 @@ typedef struct {
     struct { const char *s; int len; uint64_t addr; } strs[NC_MAX_STRS];
     int nstrs;
     uint64_t itoa_buf_addr, written_addr, nl_addr;
+    uint64_t str_heap_ptr_addr, str_heap_base; /* 字符串拼接堆: [ptr变量][堆空间] */
 
     struct { const char *name; int label; int nparams; } funcs[NC_MAX_FUNCS];
     int nfuncs;
@@ -90,6 +91,7 @@ typedef struct {
 
     struct { const char *name; int off; VarType type; } locals[NC_MAX_LOCALS];
     int nlocals;
+    int next_slot;   /* 下一个可用栈槽号(从1起); 字符串变量占2槽 */
     int push_depth;
     int break_stack[NC_MAX_LOOPDEPTH], cont_stack[NC_MAX_LOOPDEPTH];
     int loop_depth;
@@ -319,11 +321,19 @@ static void nc_layout_data(NC *c) {
     c->written_addr = NC_DATA_ADDR + off; off += 8;
     c->nl_addr = NC_DATA_ADDR + off; off += 1;
     c->itoa_buf_addr = NC_DATA_ADDR + off; off += 40;
+    c->str_heap_ptr_addr = NC_DATA_ADDR + off; off += 8;
+    c->str_heap_base = NC_DATA_ADDR + off; off += 16 * 1024; /* 16KB 字符串堆 */
     for (int i = 0; i < c->nstrs; i++) ncb_write(&c->data, c->strs[i].s, (size_t)c->strs[i].len);
     unsigned char zero8[8] = {0}; ncb_write(&c->data, zero8, 8);
     ncb_put8(&c->data, '\n');
     unsigned char zeros[40]; memset(zeros, 0, 40);
     ncb_write(&c->data, zeros, 40);
+    /* 堆指针初值 = 堆基址 */
+    unsigned char hp[8]; uint64_t hb = c->str_heap_base;
+    for (int i = 0; i < 8; i++) hp[i] = (unsigned char)(hb >> (i*8));
+    ncb_write(&c->data, hp, 8);
+    unsigned char heap_zeros[16*1024]; memset(heap_zeros, 0, sizeof(heap_zeros));
+    ncb_write(&c->data, heap_zeros, sizeof(heap_zeros));
     (void)off;
 }
 
@@ -380,10 +390,13 @@ static int nl_add(NC *c, const char *name, VarType type) {
     if (ex >= 0) return ex;
     if (c->nlocals >= NC_MAX_LOCALS) return -1;
     c->locals[c->nlocals].name = name;
-    c->locals[c->nlocals].off = -((c->nlocals + 1) * 8);
+    c->locals[c->nlocals].off = -(c->next_slot * 8);
     c->locals[c->nlocals].type = type;
+    /* txt 字符串变量占 2 槽: [off]=ptr, [off-8]=len */
+    c->next_slot += (type == TYPE_TXT || type == TYPE_DOCX) ? 2 : 1;
     return c->nlocals++;
 }
+static int nc_is_strtype(VarType t) { return t == TYPE_TXT || t == TYPE_DOCX; }
 /* 固定宽度整数的位宽（0 表示平台默认 64 位） */
 static int nc_type_bits(VarType t) {
     switch (t) {
@@ -409,7 +422,8 @@ static void nc_load_typed(NC *c, int32_t off, VarType t) {
 static int nc_type_ok(VarType t) {
     return t == TYPE_INT || t == TYPE_LONG_LONG || t == TYPE_UNKNOWN ||
            t == TYPE_U8 || t == TYPE_U16 || t == TYPE_U32 || t == TYPE_U64 ||
-           t == TYPE_S8 || t == TYPE_S16 || t == TYPE_S32 || t == TYPE_S64;
+           t == TYPE_S8 || t == TYPE_S16 || t == TYPE_S32 || t == TYPE_S64 ||
+           t == TYPE_TXT || t == TYPE_DOCX;
 }
 
 static int nc_check_expr(NC *c, Expr *e, char *err, int errsz);
@@ -422,8 +436,8 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         if (!e->u.num.is_int) { snprintf(err, errsz, "直译后端暂不支持浮点数, 请切换到 C 模式"); return 1; }
         return 0;
     case EXPR_STRING:
-        snprintf(err, errsz, "直译后端暂不支持字符串表达式 (仅 out 支持字符串), 请切换到 C 模式");
-        return 1;
+        /* 字符串字面量: 仅赋值/那out 上下文由专门代码处理; 这里放行, 非法上下文由 ng_expr 拦截 */
+        return 0;
     case EXPR_IDENT:
         if (!nc_type_ok(e->value_type)) {
             snprintf(err, errsz, "直译后端暂不支持变量 '%s' 的类型 (int/long 之外), 请切换到 C 模式", e->u.ident.name);
@@ -431,6 +445,12 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         }
         return 0;
     case EXPR_BINARY:
+        /* 字符串参与二元运算(拼接/比较)暂未实现, 回退 C 模式, 避免静默错误 */
+        if ((e->u.binary.left && nc_is_strtype(e->u.binary.left->value_type)) ||
+            (e->u.binary.right && nc_is_strtype(e->u.binary.right->value_type))) {
+            snprintf(err, errsz, "直译后端暂不支持字符串运算(拼接/比较), 请切换到 C 模式");
+            return 1;
+        }
         if (nc_check_expr(c, e->u.binary.left, err, errsz)) return 1;
         if (nc_check_expr(c, e->u.binary.right, err, errsz)) return 1;
         return 0;
@@ -466,6 +486,12 @@ static int nc_check_stmt(NC *c, Stmt *s, char *err, int errsz) {
                 }
             break;
         case STMT_ASSIGN:
+            /* 字符串变量赋值仅支持字面量; 拼接/比较等运算回退 C 模式 */
+            if (nc_is_strtype(s->u.assign.explicit_type.type) &&
+                !(s->u.assign.value && s->u.assign.value->type == EXPR_STRING)) {
+                snprintf(err, errsz, "直译后端暂不支持字符串运算(拼接/比较), 请切换到 C 模式");
+                return 1;
+            }
             if (nc_check_expr(c, s->u.assign.value, err, errsz)) return 1;
             break;
         case STMT_RETURN:
@@ -681,7 +707,18 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_ASSIGN: {
             int idx = nl_find(c, s->u.assign.name);
             if (idx < 0) { idx = nl_add(c, s->u.assign.name, s->u.assign.value ? s->u.assign.value->value_type : TYPE_UNKNOWN); if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; } }
-            if (ng_expr(c, s->u.assign.value, err, errsz)) return 1;
+            Expr *val = s->u.assign.value;
+            /* 字符串变量赋值: 存 ptr 和 len 到两个槽 */
+            if (nc_is_strtype(c->locals[idx].type) && val && val->type == EXPR_STRING) {
+                int si = nc_add_string(c, val->u.str.s);
+                if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+                x_mov_rax_imm64(c, c->strs[si].addr);
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);       /* ptr */
+                x_mov_r_imm32(c, X_RAX, c->strs[si].len);
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8, X_RAX);   /* len */
+                break;
+            }
+            if (ng_expr(c, val, err, errsz)) return 1;
             /* 按变量声明位宽截断存储 */
             nc_store_typed(c, c->locals[idx].off, c->locals[idx].type);
             break;
@@ -703,7 +740,18 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                     x_mov_rax_imm64(c, c->nl_addr); x_mov_r64_r64(c, X_RDI, X_RAX);
                     x_mov_r_imm32(c, X_RSI, 1);
                 } else {
-                    if (ng_expr(c, s->u.out.items[i].expr, err, errsz)) return 1;
+                    Expr *oe = s->u.out.items[i].expr;
+                    /* 字符串变量输出: 从 [ptr,len] 两槽读, 用 print_str */
+                    if (oe && oe->type == EXPR_IDENT) {
+                        int oi = nl_find(c, oe->u.ident.name);
+                        if (oi >= 0 && nc_is_strtype(c->locals[oi].type)) {
+                            x_mov_r64_rm64(c, X_RDI, X_RBP, c->locals[oi].off);     /* ptr */
+                            x_mov_r64_rm64(c, X_RSI, X_RBP, c->locals[oi].off - 8); /* len */
+                            x_call_label(c, c->helper_ps);
+                            continue;
+                        }
+                    }
+                    if (ng_expr(c, oe, err, errsz)) return 1;
                     x_mov_r64_r64(c, X_RDI, X_RAX);
                 }
                 x_call_label(c, kind == OUT_EXPR ? c->helper_pi : c->helper_ps);
@@ -958,7 +1006,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
             ng_prologue(&c, &sub_pos);
             int nparams = s->u.func.param_count;
             /* 参数槽: 与局部变量一致, 放 rbp 负偏移 (正偏移会写进调用者栈帧!) */
-            c.nlocals = 0;
+            c.nlocals = 0; c.next_slot = 0;
             for (int i = 0; i < nparams; i++) {
                 int idx = nl_add(&c, s->u.func.params[i].name, s->u.func.params[i].ts.type);
                 if (is_pe) {
@@ -972,18 +1020,18 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
             if (ng_stmt(&c, s->u.func.body, err, errsz)) return 1;
             ncb_put8(&c.code, 0x31); ncb_put8(&c.code, 0xC0);
             x_ret_like(&c);
-            int frame = (c.nlocals * 8 + 15) & ~15;
+            int frame = (c.next_slot * 8 + 15) & ~15;
             ncb_fix32(&c.code, sub_pos + 3, (uint32_t)frame);
         } else if (s->type == STMT_MAIN) {
             main_label = nc_new_label(&c);
             nc_bind(&c, main_label);
-            c.nlocals = 0; c.push_depth = 0; c.loop_depth = 0; c.ngoto = 0;
+            c.nlocals = 0; c.next_slot = 0; c.push_depth = 0; c.loop_depth = 0; c.ngoto = 0;
             size_t sub_pos;
             ng_prologue(&c, &sub_pos);
             if (ng_stmt(&c, s->u.mainn.body, err, errsz)) return 1;
             ncb_put8(&c.code, 0x31); ncb_put8(&c.code, 0xC0);
             x_ret_like(&c);
-            int frame = (c.nlocals * 8 + 15) & ~15;
+            int frame = (c.next_slot * 8 + 15) & ~15;
             ncb_fix32(&c.code, sub_pos + 3, (uint32_t)frame);
         }
     }
@@ -1134,6 +1182,7 @@ typedef struct {
     int nfuncs;
     struct { const char *name; int idx; VarType type; } locals[NC_MAX_LOCALS];
     int nlocals;
+    int next_slot;   /* 下一个 local 索引; 字符串变量占2个 */
     int brk_stack[NC_MAX_LOOPDEPTH], cnt_stack[NC_MAX_LOOPDEPTH];
     int loop_depth;
     int depth;                   /* 当前 block/loop/if 嵌套深度 */
@@ -1171,11 +1220,12 @@ static int nw_find_func(NW *w, const char *name) {
 }
 static int nw_local(NW *w, const char *name, VarType type) {
     for (int i = 0; i < w->nlocals; i++)
-        if (strcmp(w->locals[i].name, name) == 0) return w->locals[i].idx;
+        if (strcmp(w->locals[i].name, name) == 0) return i; /* 返回数组下标; 槽号用 locals[idx].idx */
     if (w->nlocals >= NC_MAX_LOCALS) return -1;
     w->locals[w->nlocals].name = name;
-    w->locals[w->nlocals].idx = w->nlocals;
+    w->locals[w->nlocals].idx = w->next_slot;
     w->locals[w->nlocals].type = type;
+    w->next_slot += nc_is_strtype(type) ? 2 : 1;
     return w->nlocals++;
 }
 /* WASM: 按 VarType 对栈顶 i64 值做符号/零扩展（模拟固定宽度读取）。
@@ -1236,7 +1286,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     case EXPR_IDENT: {
         int idx = nw_local(w, e->u.ident.name, e->value_type);
         if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
-        ncb_put8(&w->w, 0x20); w_u32(&w->w, (uint32_t)idx);
+        ncb_put8(&w->w, 0x20); w_u32(&w->w, (uint32_t)w->locals[idx].idx);
         nw_extend_type(w, w->locals[idx].type);
         return 0;
     }
@@ -1341,6 +1391,20 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
     } else if (kind == OUT_NEXT) {
         ncb_put8(&w->w, 0x10); w_u32(&w->w, 2); /* newline = import 2 */
     } else {
+        /* 字符串变量输出: local[idx]=ptr, local[idx+1]=len → print_str */
+        if (ex && ex->type == EXPR_IDENT) {
+            int oi = -1;
+            for (int i = 0; i < w->nlocals; i++)
+                if (strcmp(w->locals[i].name, ex->u.ident.name) == 0) { oi = i; break; }
+            if (oi >= 0 && nc_is_strtype(w->locals[oi].type)) {
+                ncb_put8(&w->w, 0x20); w_u32(&w->w, (uint32_t)w->locals[oi].idx);     /* ptr (i64) */
+                ncb_put8(&w->w, 0xA7); /* i32.wrap_i64 */
+                ncb_put8(&w->w, 0x20); w_u32(&w->w, (uint32_t)(w->locals[oi].idx + 1)); /* len (i64) */
+                ncb_put8(&w->w, 0xA7); /* i32.wrap_i64 */
+                ncb_put8(&w->w, 0x10); w_u32(&w->w, 1); /* print_str (i32,i32) */
+                return 0;
+            }
+        }
         if (nw_expr(w, ex, err, errsz)) return 1;
         ncb_put8(&w->w, 0x10); w_u32(&w->w, 0); /* print_i64 = import 0 */
     }
@@ -1358,9 +1422,20 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
         case STMT_ASSIGN: {
             int idx = nw_local(w, s->u.assign.name, s->u.assign.value ? s->u.assign.value->value_type : TYPE_UNKNOWN);
             if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
-            if (nw_expr(w, s->u.assign.value, err, errsz)) return 1;
+            Expr *val = s->u.assign.value;
+            /* 字符串变量赋值: local[idx]=ptr, local[idx+1]=len */
+            if (nc_is_strtype(w->locals[idx].type) && val && val->type == EXPR_STRING) {
+                int si = nw_add_string(w, val->u.str.s);
+                if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+                ncb_put8(&w->w, 0x42); w_s64(&w->w, w->str_off[si]); /* ptr: i64.const */
+                ncb_put8(&w->w, 0x21); w_u32(&w->w, (uint32_t)w->locals[idx].idx);
+                ncb_put8(&w->w, 0x42); w_s64(&w->w, (int64_t)strlen(val->u.str.s)); /* len: i64.const */
+                ncb_put8(&w->w, 0x21); w_u32(&w->w, (uint32_t)(w->locals[idx].idx + 1));
+                break;
+            }
+            if (nw_expr(w, val, err, errsz)) return 1;
             nw_trunc_type(w, w->locals[idx].type);
-            ncb_put8(&w->w, 0x21); w_u32(&w->w, (uint32_t)idx);
+            ncb_put8(&w->w, 0x21); w_u32(&w->w, (uint32_t)w->locals[idx].idx);
             break;
         }
         case STMT_RETURN:
@@ -1598,12 +1673,13 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         w_u32(&sec, (uint32_t)(w.nfuncs + 2));
         for (Stmt *s = prog; s; s = s->next) {
             if (s->type != STMT_FUNCTION) continue;
-            w.nlocals = 0; w.loop_depth = 0; w.depth = 0;
+            w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
             for (int i = 0; i < s->u.func.param_count; i++) {
                 if (w.nlocals >= NC_MAX_LOCALS) break;
                 w.locals[w.nlocals].name = s->u.func.params[i].name;
-                w.locals[w.nlocals].idx = w.nlocals;
-                w.nlocals++;
+                w.locals[w.nlocals].idx = w.next_slot;
+                w.locals[w.nlocals].type = s->u.func.params[i].ts.type;
+                w.nlocals++; w.next_slot += nc_is_strtype(w.locals[w.nlocals-1].type) ? 2 : 1;
             }
             NCBuf body; ncb_init(&body);
             NCBuf codebody; ncb_init(&codebody);
@@ -1618,7 +1694,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
             w.w = saved;              /* 恢复 */
             if (rc) { free(body.buf); free(codebody.buf); return 1; }
             w_u32(&body, 1);          /* 1 组 local 声明 */
-            w_u32(&body, (uint32_t)(w.nlocals - s->u.func.param_count));
+            w_u32(&body, (uint32_t)(w.next_slot - s->u.func.param_count));
             ncb_put8(&body, 0x7E);    /* i64 */
             ncb_write(&body, codebody.buf, codebody.len);
             w_u32(&sec, (uint32_t)body.len);
@@ -1631,7 +1707,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
             for (Stmt *s = prog; s; s = s->next) {
                 if (s->type != STMT_MAIN) continue;
                 done = 1;
-                w.nlocals = 0; w.loop_depth = 0; w.depth = 0;
+                w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
                 NCBuf body; ncb_init(&body);
                 NCBuf codebody; ncb_init(&codebody);
                 NCBuf saved = w.w;
@@ -1642,7 +1718,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
                 w.w = saved;          /* 恢复 */
                 if (rc) { free(body.buf); free(codebody.buf); return 1; }
                 w_u32(&body, 1);
-                w_u32(&body, (uint32_t)w.nlocals);
+                w_u32(&body, (uint32_t)w.next_slot);
                 ncb_put8(&body, 0x7E);
                 ncb_write(&body, codebody.buf, codebody.len);
                 w_u32(&sec, (uint32_t)body.len);
