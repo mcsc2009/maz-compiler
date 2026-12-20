@@ -1357,6 +1357,18 @@ static Expr *parse_factor(void) {
             get_token(); /* 消费 . */
             Token f = get_token();
             if (f.type == TOK_IDENT) {
+                /* 消歧: 语句以句号结尾, 下一句开头必然是 name(type) 或 name(args),
+                 * 即 field 后紧跟 '(' 就是下一句的开头, 这个 '.' 是语句终止符不是成员访问.
+                 * 例: c(int) <== a ^ b.\n gen(int) <== ...  ← b 后的 '.' 会被误吞成 b.gen */
+                {
+                    SrcState saved2 = save_src_state();
+                    Token after = get_token();
+                    restore_src_state(saved2);
+                    if (after.type == TOK_LPAREN) {
+                        restore_src_state(saved);
+                        return e;
+                    }
+                }
                 Expr *fe = new_expr(EXPR_FIELD);
                 fe->u.field.base = e;
                 fe->u.field.name = arena_strdup(&g_arena, f.text);
@@ -7658,8 +7670,12 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
                  c_path, target_flag, runtime, incdir,
                  debug ? "-g" : "", out_name);
     } else {
-        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -o %s -lm " MAZ_NET_LIBS " 2>&1",
-                 c_path, target_flag, debug ? "-g" : "", out_name);
+        char incdir[512];
+        const char *hdr = find_runtime_header();
+        if (hdr) maz_dirname(incdir, sizeof(incdir), hdr);
+        else strcpy(incdir, ".");
+        snprintf(cmd, sizeof(cmd), MAZ_CC " %s %s %s -I%s -o %s -lm " MAZ_NET_LIBS " 2>&1",
+                 c_path, target_flag, debug ? "-g" : "", incdir, out_name);
     }
 
     int rc = system(cmd);
