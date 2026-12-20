@@ -5814,14 +5814,11 @@ static Platform parse_target(const char *target) {
     return PLATFORM_LINUX_X86_64;
 }
 
-/* 获取平台对应的 C 编译器（链接 .o 用 gcc 即可，Windows 下不一定有 clang） */
+/* 获取平台对应的 C 编译器：链接 .o 用 gcc/cc 即可，彻底解除 clang 硬依赖。
+ * 只有 LLVM IR (.ll) → .o 这一步仍需 clang（属备选模式，界面已标注）。 */
 static const char *get_compiler(Platform p) {
     (void)p;
-#if MAZ_WINDOWS
     return MAZ_CC;
-#else
-    return "clang";
-#endif
 }
 
 /* 获取平台对应的对象文件后缀 */
@@ -7738,6 +7735,12 @@ int main(int argc, char **argv) {
     }
 
     if (has_src) {
+        /* 单源码文件且非 freestanding: 优先走主力直译后端 (ELF/PE/WASM, 零 clang 依赖)。
+         * 只有多文件混合源码 + .o 链接时才用下方老的 LLVM IR → .o 路径 (备选)。 */
+        if (n_inputs == 1 && !g_freestanding && !has_obj) {
+            const char *out = output ? output : "a.out";
+            return compile_c_mode(input_files[0], out, debug, opt_level, target);
+        }
         /* 有源码文件: 编译源码并链接 (支持混合源码 + .o) */
         char *obj_files[64];
         int n_objs = 0;

@@ -87,7 +87,11 @@ echo "  Dear ImGui 完成"
 
 echo ""
 echo "[3/4] 编译 mazc 编译器后端..."
-if [ ! -f "$BUILD_DIR/mazc.o" ]; then
+# 源码更新时必须重编（否则陈旧的 mazc.o 会让新后端/修复进不了二进制）
+if [ ! -f "$BUILD_DIR/mazc.o" ] || [ "$PROJECT_DIR/mazc.c" -nt "$BUILD_DIR/mazc.o" ] || \
+   [ "$PROJECT_DIR/maz_native.h" -nt "$BUILD_DIR/mazc.o" ] || \
+   [ "$PROJECT_DIR/maz_portable.h" -nt "$BUILD_DIR/mazc.o" ]; then
+    echo "  编译 mazc.o (源码已更新)..."
     "$CC" -c "$PROJECT_DIR/mazc.c" -o "$BUILD_DIR/mazc.o" \
         -DMAZC_AS_LIBRARY -std=c99 -O2 -Wall -Wno-unused-function -D_GNU_SOURCE
 fi
