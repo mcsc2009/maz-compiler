@@ -189,6 +189,17 @@ static void x_setcc(NC *c, int cc) {
 }
 static void x_movzx_rax_al(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x0F); ncb_put8(&c->code,0xB6); ncb_put8(&c->code,0xC0); }
 static void x_neg_rax(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0xF7); ncb_put8(&c->code,0xD8); }
+/* 按位取反 rax: REX.W F7 /2  (ModRM 0xD0 = 11 010 000, /2) */
+static void x_not_rax(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0xF7); ncb_put8(&c->code,0xD0); }
+/* 位运算: rax op= rcx, 结果写回 rax。0x21=AND 0x09=OR 0x31=XOR (reg=rcx=1, rm=rax=0 → ModRM 0xC8) */
+static void x_and_rax_rcx(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x21); ncb_put8(&c->code,0xC8); }
+static void x_or_rax_rcx(NC *c)  { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x09); ncb_put8(&c->code,0xC8); }
+static void x_xor_rax_rcx(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x31); ncb_put8(&c->code,0xC8); }
+/* xchg rax, rcx: 48 87 /r (reg=rcx=1, rm=rax=0 → 0xC8)。移位前交换操作数顺序 */
+static void x_xchg_rax_rcx(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x87); ncb_put8(&c->code,0xC8); }
+/* 移位: rax <<= cl / rax >>= cl (算术右移)。D3 /4=SHL, D3 /7=SAR; reg=4/7, rm=rax(0) → ModRM 0xE0/0xF8 */
+static void x_shl_rax_cl(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0xD3); ncb_put8(&c->code,0xE0); }
+static void x_sar_rax_cl(NC *c) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0xD3); ncb_put8(&c->code,0xF8); }
 static void x_cqo(NC *c)  { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x99); }
 static void x_idiv_r(NC *c, int r) {
     int rex = 0x48; if (r >= 8) rex |= 0x41;
@@ -487,6 +498,11 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         case TOK_MUL: arith = 2; break;
         case TOK_DIV: arith = 3; break;
         case TOK_MOD: arith = 4; break;
+        case TOK_AMPERSAND: arith = 5; break; /* & 位与 */
+        case TOK_BIT_OR:  arith = 6; break;
+        case TOK_BIT_XOR: arith = 7; break;
+        case TOK_SHL: arith = 8; break;
+        case TOK_SHR: arith = 9; break; /* 算术右移 */
         case TOK_EQ: cc = 0; break;
         case TOK_NE: cc = 1; break;
         case TOK_LT_OP: cc = 2; break;
@@ -504,12 +520,20 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         else if (arith == 2) x_imul_r64_r64(c, X_RAX, X_RCX);
         else if (arith == 3) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x91); x_cqo(c); x_idiv_r(c, X_RCX); }
         else if (arith == 4) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x91); x_cqo(c); x_idiv_r(c, X_RCX); x_mov_r64_r64(c, X_RAX, X_RDX); }
+        /* 位与/或/异或: 操作数顺序无影响 (RAX=右, RCX=左) */
+        else if (arith == 5) x_and_rax_rcx(c);
+        else if (arith == 6) x_or_rax_rcx(c);
+        else if (arith == 7) x_xor_rax_rcx(c);
+        /* 移位: 需要 RAX=被移位数(左), CL=移位量(右)。当前 RAX=右, RCX=左, 先 xchg */
+        else if (arith == 8) { x_xchg_rax_rcx(c); x_shl_rax_cl(c); }
+        else if (arith == 9) { x_xchg_rax_rcx(c); x_sar_rax_cl(c); }
         else ng_emit_cmp(c, cc);
         return 0;
     }
     case EXPR_UNARY:
         if (ng_expr(c, e->u.unary.operand, err, errsz)) return 1;
         if (e->u.unary.op == TOK_NOT) { x_test_r64_r64(c, X_RAX, X_RAX); x_setcc(c, 0); x_movzx_rax_al(c); }
+        else if (e->u.unary.op == TOK_BIT_NOT) x_not_rax(c);
         else x_neg_rax(c);
         return 0;
     case EXPR_CALL: {
@@ -1124,6 +1148,12 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         case TOK_MUL: ncb_put8(&w->w, 0x7E); break;
         case TOK_DIV: ncb_put8(&w->w, 0x7F); break;
         case TOK_MOD: ncb_put8(&w->w, 0x81); break;
+        /* 位运算: i64.and/or/xor/shl/shr_s (栈序左→右, shl/shr 语义正好是 左 op 右) */
+        case TOK_AMPERSAND: ncb_put8(&w->w, 0x83); break;
+        case TOK_BIT_OR:  ncb_put8(&w->w, 0x84); break;
+        case TOK_BIT_XOR: ncb_put8(&w->w, 0x85); break;
+        case TOK_SHL: ncb_put8(&w->w, 0x86); break;
+        case TOK_SHR: ncb_put8(&w->w, 0x87); break; /* 算术右移 */
         case TOK_EQ: ncb_put8(&w->w, 0x51); goto extend;
         case TOK_NE: ncb_put8(&w->w, 0x52); goto extend;
         case TOK_LT_OP: ncb_put8(&w->w, 0x53); goto extend;
@@ -1143,6 +1173,13 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             ncb_put8(&w->w, 0x50); /* i64.eqz → i32 */
             ncb_put8(&w->w, 0x45); /* i32.eqz */
             ncb_put8(&w->w, 0xAD); /* → i64 */
+            return 0;
+        }
+        if (e->u.unary.op == TOK_BIT_NOT) {
+            /* ~x = x xor -1: 先压 x, 再压 i64.const -1, 然后 i64.xor */
+            if (nw_expr(w, e->u.unary.operand, err, errsz)) return 1;
+            ncb_put8(&w->w, 0x42); w_s64(&w->w, -1);
+            ncb_put8(&w->w, 0x85); /* i64.xor */
             return 0;
         }
         /* 负号: 0 - x (不先压 operand) */
