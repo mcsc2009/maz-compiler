@@ -122,6 +122,8 @@ typedef enum {
     TOK_BIT_OR,    /* |  */
     TOK_BIT_XOR,   /* ^  */
     TOK_BIT_NOT,   /* ~  */
+    TOK_LAND,      /* && 逻辑与 (短路) */
+    TOK_LOR,       /* || 逻辑或 (短路) */
     TOK_STRUCT,    /* struct keyword */
     TOK_FIELD,     /* .field access */
     /* 固定宽度整数类型 */
@@ -498,12 +500,16 @@ Token get_token(void) {
         }
         case '&': {
             int n = lex_getc();
-            if (n == '&') lex_ungetc(n);
-            else lex_ungetc(n);
-            tok.type = TOK_AMPERSAND; strcpy(tok.text, "&");
+            if (n == '&') { tok.type = TOK_LAND; strcpy(tok.text, "&&"); }
+            else { lex_ungetc(n); tok.type = TOK_AMPERSAND; strcpy(tok.text, "&"); }
             break;
         }
-        case '|': tok.type = TOK_BIT_OR; strcpy(tok.text, "|"); break;
+        case '|': {
+            int n = lex_getc();
+            if (n == '|') { tok.type = TOK_LOR; strcpy(tok.text, "||"); }
+            else { lex_ungetc(n); tok.type = TOK_BIT_OR; strcpy(tok.text, "|"); }
+            break;
+        }
         case '^': tok.type = TOK_BIT_XOR; strcpy(tok.text, "^"); break;
         case '~': tok.type = TOK_BIT_NOT; strcpy(tok.text, "~"); break;
         default: tok.type = TOK_EOF; strcpy(tok.text, ""); break;
@@ -1070,6 +1076,7 @@ static Stmt *new_stmt(StmtType t) {
 
 /* ========== 表达式解析 ========== */
 static Expr *parse_expression(void);
+static Expr *parse_logical_or(void);
 static Expr *parse_compare(void);
 static Expr *parse_bitwise(void);
 static Expr *parse_shift(void);
@@ -1334,7 +1341,7 @@ static Expr *parse_factor(void) {
 
     if (tok.type == TOK_LPAREN) {
         get_token();
-        Expr *e = parse_compare();
+        Expr *e = parse_logical_or();
         expect(TOK_RPAREN);
         return e;
     }
@@ -1391,7 +1398,7 @@ static Expr *parse_shift(void) {
 
 static Expr *parse_bitwise(void) {
     Expr *left = parse_shift();
-    while (peek_type() == TOK_BIT_OR || peek_type() == TOK_BIT_XOR) {
+    while (peek_type() == TOK_BIT_OR || peek_type() == TOK_BIT_XOR || peek_type() == TOK_AMPERSAND) {
         TokenType op = get_token().type;
         Expr *right = parse_shift();
         Expr *e = new_expr(EXPR_BINARY);
@@ -1435,8 +1442,40 @@ static Expr *parse_compare(void) {
     return left;
 }
 
+/* 逻辑与: && (优先级低于比较, 高于 ||) */
+static Expr *parse_logical_and(void) {
+    Expr *left = parse_compare();
+    while (peek_type() == TOK_LAND) {
+        get_token();
+        Expr *right = parse_compare();
+        Expr *e = new_expr(EXPR_BINARY);
+        e->u.binary.op = TOK_LAND;
+        e->u.binary.left = left;
+        e->u.binary.right = right;
+        e->value_type = TYPE_INT;
+        left = e;
+    }
+    return left;
+}
+
+/* 逻辑或: || (最低优先级) */
+static Expr *parse_logical_or(void) {
+    Expr *left = parse_logical_and();
+    while (peek_type() == TOK_LOR) {
+        get_token();
+        Expr *right = parse_logical_and();
+        Expr *e = new_expr(EXPR_BINARY);
+        e->u.binary.op = TOK_LOR;
+        e->u.binary.left = left;
+        e->u.binary.right = right;
+        e->value_type = TYPE_INT;
+        left = e;
+    }
+    return left;
+}
+
 static Expr *parse_expression(void) {
-    Expr *e = parse_compare();
+    Expr *e = parse_logical_or();
     /* ? 后缀操作符: 错误传播, 类似 Rust 的 ? */
     if (peek_type() == TOK_TRY_MARK) {
         get_token(); /* 消费 ? */
@@ -3222,6 +3261,7 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
         switch (e->u.binary.op) {
         case TOK_EQ: case TOK_NE: case TOK_GE: case TOK_LE:
         case TOK_GT_OP: case TOK_LT_OP:
+        case TOK_LAND: case TOK_LOR:
             e->value_type = TYPE_INT; break;
         case TOK_PLUS:
             /* 指针算术: ptr + offset → 传播 ptr_base, 结果仍为指针 */
@@ -3246,7 +3286,7 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
             }
             break;
         case TOK_SHL: case TOK_SHR:
-        case TOK_BIT_OR: case TOK_BIT_XOR:
+        case TOK_BIT_OR: case TOK_BIT_XOR: case TOK_AMPERSAND:
             e->value_type = promote_type(lt, rt);
             break;
         default:
@@ -4362,6 +4402,28 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
         case TOK_BIT_XOR:
             ir_emit_nd(g, "%%r%d = xor %s %s, %s", reg, ty, l.str, r2.str);
             break;
+        case TOK_AMPERSAND:
+            ir_emit_nd(g, "%%r%d = and %s %s, %s", reg, ty, l.str, r2.str);
+            break;
+        case TOK_LAND: case TOK_LOR: {
+            /* 备选 IR 模式: 非短路实现 (两侧都求值, 用逻辑与/或)。
+             * 主力直译后端走真正的短路求值。 */
+            const char *lop = (e->u.binary.op == TOK_LAND) ? "and" : "or";
+            /* 先把操作数规整成 i1 (非0即真) */
+            int a = ir_newreg(g), b = ir_newreg(g);
+            if (promote == TYPE_DOUBLE) {
+                ir_emit_nd(g, "%%r%d = fcmp one double %s, 0.0", a, l.str);
+                ir_emit_nd(g, "%%r%d = fcmp one double %s, 0.0", b, r2.str);
+            } else {
+                ir_emit_nd(g, "%%r%d = icmp ne %s %s, 0", a, ty, l.str);
+                ir_emit_nd(g, "%%r%d = icmp ne %s %s, 0", b, ty, r2.str);
+            }
+            ir_emit_nd(g, "%%r%d = %s i1 %%r%d, %%r%d", reg, lop, a, b);
+            int z = ir_newreg(g);
+            ir_emit_nd(g, "%%r%d = zext i1 %%r%d to i32", z, reg);
+            reg = z;
+            break;
+        }
         case TOK_EQ: case TOK_NE: case TOK_GE: case TOK_LE:
         case TOK_GT_OP: case TOK_LT_OP: {
             const char *pred;
@@ -4390,7 +4452,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
 
         IRVal r;
         r.type = (e->u.binary.op >= TOK_EQ && e->u.binary.op <= TOK_LT_OP) ? TYPE_INT : promote;
-        if (e->u.binary.op >= TOK_EQ && e->u.binary.op <= TOK_LT_OP) r.type = TYPE_INT;
+        if (e->u.binary.op == TOK_LAND || e->u.binary.op == TOK_LOR) r.type = TYPE_INT;
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
         return r;
     }
@@ -6530,6 +6592,13 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
         case TOK_LE:      op = "<="; break;
         case TOK_GT_OP:   op = ">"; break;
         case TOK_LT_OP:   op = "<"; break;
+        case TOK_AMPERSAND: op = "&"; break;
+        case TOK_BIT_OR:  op = "|"; break;
+        case TOK_BIT_XOR: op = "^"; break;
+        case TOK_SHL:     op = "<<"; break;
+        case TOK_SHR:     op = ">>"; break;
+        case TOK_LAND:    op = "&&"; break;
+        case TOK_LOR:     op = "||"; break;
         default: break;
         }
         fprintf(out, " %s ", op);
@@ -6540,6 +6609,10 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
     case EXPR_UNARY:
         if (e->u.unary.op == TOK_NOT) {
             fprintf(out, "(!");
+            c_gen_expr(out, e->u.unary.operand, sc);
+            fprintf(out, ")");
+        } else if (e->u.unary.op == TOK_BIT_NOT) {
+            fprintf(out, "(~");
             c_gen_expr(out, e->u.unary.operand, sc);
             fprintf(out, ")");
         } else {
