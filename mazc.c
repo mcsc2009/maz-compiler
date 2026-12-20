@@ -206,18 +206,36 @@ static int is_ident_char(int c) { return isalnum(c) || c == '_'; }
 
 /* 错误恢复: 允许多次报错，累积到阈值后退出 */
 static int g_error_count = 0;
+static int g_last_tok_col = 1; /* 最近消费 token 的 1-based 起始列 */
 #define MAX_ERRORS 10
 
 static void lex_error(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "编译器小姐[%d:%d]: ", g_lex.line, g_lex.col);
+    fprintf(stderr, "编译器小姐[E1001][%d:%d]: ", g_lex.line, g_lex.col > 0 ? g_lex.col : 1);
     vfprintf(stderr, fmt, ap);
     fprintf(stderr, "\n");
     va_end(ap);
     g_error_count++;
     if (g_error_count >= MAX_ERRORS) {
-        fprintf(stderr, "编译器小姐: 错误太多 (%d个), 罢工了\n", g_error_count);
+        fprintf(stderr, "编译器小姐: 错误太多 (%d个), 建议直接开始重写 (E0001)\n", g_error_count);
+        exit(1);
+    }
+}
+
+/* 统一报错出口: E代码 + [行:列] + 梗文案 + help 提示。
+ * 一切编译期错误都从这里走, 保证格式统一、信息够用、梗味纯正。 */
+static void err_at(int line, int col, int ecode, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void err_at(int line, int col, int ecode, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "编译器小姐[E%d][%d:%d]: ", ecode, line > 0 ? line : 1, col > 0 ? col : 1);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    g_error_count++;
+    if (g_error_count >= MAX_ERRORS) {
+        fprintf(stderr, "编译器小姐: 错误太多 (%d个), 建议直接开始重写 (E0001)\n", g_error_count);
         exit(1);
     }
 }
@@ -302,10 +320,15 @@ static TokenType lookup_keyword(const char *s) {
 }
 
 Token get_token(void) {
-    if (g_lex.peek_valid) { g_lex.peek_valid = 0; return g_lex.peek; }
+    if (g_lex.peek_valid) {
+        g_lex.peek_valid = 0;
+        g_last_tok_col = g_lex.peek.col + 1; /* 消费 peeked token 也要更新定位 */
+        return g_lex.peek;
+    }
     skip_whitespace();
     Token tok = {0};
     tok.line = g_lex.line; tok.col = g_lex.col;
+    g_last_tok_col = g_lex.col + 1; /* 1-based 起始列, 供 AST 定位 */
     int c = lex_getc();
     if (c == EOF) { tok.type = TOK_EOF; return tok; }
 
@@ -673,6 +696,7 @@ struct Expr {
     VarType ptr_base;         /* 指针基类型 */
     int aux_id;               /* 辅助ID（字符串常量编号等） */
     int line;                 /* 源码行号（调试信息用） */
+    int col;                  /* 源码列号（报错定位用） */
     union {
         struct { long long ival; double dval; int is_int; } num;
         struct { char *s; } str;
@@ -744,6 +768,7 @@ struct Stmt {
     StmtType type;
     Stmt *next;  /* 块内语句链表 */
     int line;    /* 源码行号（调试信息用） */
+    int col;     /* 源码列号（报错定位用） */
     union {
         struct { /* CREATE */
             struct { char *name; TypeSpec ts; } *vars;
@@ -917,7 +942,7 @@ static ArenaChunk *arena_new_chunk(Arena *a, size_t min_size) {
     size_t sz = a->chunk_size;
     while (sz < min_size + sizeof(ArenaChunk)) sz *= 2;
     ArenaChunk *ch = (ArenaChunk*)malloc(sz);
-    if (!ch) { fprintf(stderr, "内存告急: 编译器小姐的脑容量已耗尽, 再也装不下一行了\n"); exit(1); }
+    if (!ch) { fprintf(stderr, "编译器小姐[E5001]: 内存告急, 编译器小姐的脑容量已耗尽, 再也装不下一行了\n"); exit(1); }
     ch->base = (char*)(ch + 1);
     ch->cap = sz - sizeof(ArenaChunk);
     ch->used = 0;
@@ -1060,6 +1085,7 @@ static Expr *new_expr(ExprType t) {
     e->type = t;
     e->value_type = TYPE_UNKNOWN;
     e->line = g_lex.line;
+    e->col = g_last_tok_col;
     if (t == EXPR_IDENT) {
         e->u.ident.explicit_type.type = TYPE_UNKNOWN;
         e->u.ident.explicit_type.base = TYPE_UNKNOWN;
@@ -1071,6 +1097,7 @@ static Stmt *new_stmt(StmtType t) {
     Stmt *s = arena_calloc(&g_arena, sizeof(Stmt));
     s->type = t;
     s->line = g_lex.line;
+    s->col = g_last_tok_col;
     return s;
 }
 
@@ -1267,6 +1294,7 @@ static Expr *parse_factor(void) {
     if (tok.type == TOK_IDENT) {
         get_token();
         char *name = arena_strdup(&g_arena, tok.text);
+        int ident_col = tok.col + 1; /* 记录 ident 自身起始列, 后续 peek 会移动 g_last_tok_col */
 
         /* 命名空间解析: alias::name */
         if (peek_type() == TOK_NAMESPACE) {
@@ -1306,9 +1334,11 @@ static Expr *parse_factor(void) {
             Expr *idx = parse_expression();
             expect(TOK_RBRACKET);
             Expr *base = new_expr(EXPR_IDENT);
+            base->col = ident_col;
             base->u.ident.name = name;
             base->value_type = TYPE_UNKNOWN;
             Expr *e = new_expr(EXPR_INDEX);
+            e->col = ident_col;
             e->u.index.base = base;
             e->u.index.index = idx;
             e->value_type = TYPE_INT;
@@ -1316,6 +1346,7 @@ static Expr *parse_factor(void) {
         }
 
         Expr *e = new_expr(EXPR_IDENT);
+        e->col = ident_col;
         e->u.ident.name = name;
         e->value_type = TYPE_UNKNOWN;
 
@@ -1562,16 +1593,16 @@ static void borrow_check_reset(void) {
     g_borrow_count = 0;
 }
 
-static void borrow_check_add(const char *var_name, int is_mut, int line) {
+static void borrow_check_add(const char *var_name, int is_mut, int line, int col) {
     if (g_borrow_count >= MAX_BORROWS) {
-        fprintf(stderr, "编译器小姐[%d]: 借用太多啦, 脑子装不下了 (最多 %d 个)\n", line, MAX_BORROWS);
+        fprintf(stderr, "编译器小姐[E1011][%d:%d]: 借用太多啦, 脑子装不下了 (最多 %d 个)\n", line, col > 0 ? col : 1, MAX_BORROWS);
         exit(1);
     }
     /* 检查是否已有冲突借用 */
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
             if (g_borrows[i].is_mut || is_mut) {
-                fprintf(stderr, "编译器小姐[%d]: 借用冲突! 变量 '%s' 已经被%s借用了, 不能再%s借用\n",
+                fprintf(stderr, "编译器小姐[E1012][%d:%d]: 借用冲突! 变量 '%s' 已经被%s借用了, 不能再%s借用\n",
                     line, var_name,
                     g_borrows[i].is_mut ? "可变" : "不可变",
                     is_mut ? "可变" : "不可变");
@@ -1585,7 +1616,7 @@ static void borrow_check_add(const char *var_name, int is_mut, int line) {
     g_borrow_count++;
 }
 
-static void borrow_check_remove(const char *var_name, int line) {
+static void borrow_check_remove(const char *var_name, int line, int col) {
     int found = 0;
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
@@ -1598,25 +1629,25 @@ static void borrow_check_remove(const char *var_name, int line) {
         }
     }
     if (!found) {
-        fprintf(stderr, "编译器小姐[%d]: 警告 — 变量 '%s' 没有被借用, drop 多余了\n", line, var_name);
+        fprintf(stderr, "编译器小姐[E1013][%d:%d]: 警告 — 变量 '%s' 没有被借用, drop 多余了\n", line, col > 0 ? col : 1, var_name);
     }
 }
 
 /* 检查变量是否被借用 (用于 kill 时) */
-static void borrow_check_before_kill(const char *var_name, int line) {
+static void borrow_check_before_kill(const char *var_name, int line, int col) {
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
-            fprintf(stderr, "编译器小姐[%d]: 借用冲突! 变量 '%s' 在第 %d 行被借用了, 不能 kill\n",
-                line, var_name, g_borrows[i].line);
+            fprintf(stderr, "编译器小姐[E1014][%d:%d]: 借用冲突! 变量 '%s' 在第 %d 行被借用了, 不能 kill\n",
+                line, col > 0 ? col : 1, var_name, g_borrows[i].line);
             exit(1);
         }
     }
 }
 
 /* 检查函数结束时所有借用是否已释放 */
-static void borrow_check_verify_all_freed(int line) {
+static void borrow_check_verify_all_freed(int line, int col) {
     if (g_borrow_count > 0) {
-        fprintf(stderr, "编译器小姐[%d]: 函数结束时还有 %d 个借用没有释放:\n", line, g_borrow_count);
+        fprintf(stderr, "编译器小姐[E1015][%d:%d]: 函数结束时还有 %d 个借用没有释放:\n", line, col > 0 ? col : 1, g_borrow_count);
         for (int i = 0; i < g_borrow_count; i++) {
             fprintf(stderr, "  - 变量 '%s' 在第 %d 行被%s借用\n",
                 g_borrows[i].var_name, g_borrows[i].line,
@@ -2343,7 +2374,7 @@ static Stmt *parse_statement(void) {
             memset(&g_lex, 0, sizeof(g_lex));
             g_lex.src = msrc;
             g_lex.size = g_last_module_size;
-            g_lex.line = 1;
+            g_lex.line = 1; g_lex.col = 0;
             g_lex.col = 0;
 
             /* 解析模块 AST */
@@ -3015,7 +3046,7 @@ static Stmt *parse_include_files(void) {
             memset(&g_lex, 0, sizeof(g_lex));
             g_lex.src = hsrc;
             g_lex.size = hsize;
-            g_lex.line = 1;
+            g_lex.line = 1; g_lex.col = 0;
             g_lex.col = 0;
 
             /* 递归解析头文件 */
@@ -3202,6 +3233,156 @@ static VarType promote_type(VarType a, VarType b) {
         b == TYPE_S8 || b == TYPE_S16 || b == TYPE_S32) return TYPE_INT;
     if (a == TYPE_CHAR || b == TYPE_CHAR) return TYPE_CHAR;
     return TYPE_INT;
+}
+
+/* ========== 作用域检查: 变量未定义/重复定义在编译早期带行列报出 ==========
+ * 不再让"内部错误: 变量未登记"落到后端, 更不让 gcc 替我们二度吐槽。 */
+
+/* CPU 内置调用: 不走函数表, 单独放行 */
+static int scope_is_cpu_builtin(const char *n) {
+    static const char *names[] = {"read_cr0","read_cr2","read_cr3","read_cr4",
+        "rdmsr","wrmsr","outb","inb","outw","inw","outl","inl","halt","cli","sti",
+        "lidt","lgdt","cpuid","invlpg","tlb_flush","arena_alloc","arena_free",
+        "getpid","kill","signal","mmap","munmap","readfile","writefile",NULL};
+    for (int i = 0; names[i]; i++)
+        if (strcmp(names[i], n) == 0) return 1;
+    return 0;
+}
+
+#define SCOPE_MAX_VARS 512
+
+static FuncTable g_ft; /* 作用域检查用函数表 (collect_functions 填充) */
+static void collect_functions(Stmt *prog, FuncTable *ft);
+
+static void scope_check_expr(Expr *e, char **vars, int *nvars);
+static void scope_check_body(Stmt *body, char **vars, int *nvars);
+
+static void scope_check_expr(Expr *e, char **vars, int *nvars) {
+    if (!e) return;
+    switch (e->type) {
+    case EXPR_IDENT:
+        for (int i = 0; i < *nvars; i++)
+            if (strcmp(vars[i], e->u.ident.name) == 0) return;
+        err_at(e->line, e->col, 1042,
+            "变量 '%s' 查无此人, 编译器小姐翻遍了整个函数也没找到", e->u.ident.name);
+        return;
+    case EXPR_BINARY:
+        scope_check_expr(e->u.binary.left, vars, nvars);
+        scope_check_expr(e->u.binary.right, vars, nvars);
+        return;
+    case EXPR_UNARY:
+        scope_check_expr(e->u.unary.operand, vars, nvars);
+        return;
+    case EXPR_INDEX:
+        scope_check_expr(e->u.index.base, vars, nvars);
+        scope_check_expr(e->u.index.index, vars, nvars);
+        return;
+    case EXPR_LEN:
+        scope_check_expr(e->u.len.expr, vars, nvars);
+        return;
+    case EXPR_CALL:
+        if (!scope_is_cpu_builtin(e->u.call.name)) {
+            int found = 0;
+            for (int i = 0; i < *nvars; i++)
+                if (strcmp(vars[i], e->u.call.name) == 0) { found = 1; break; }
+            if (!found && !ft_lookup(&g_ft, e->u.call.name))
+                err_at(e->line, e->col, 1044,
+                    "函数 '%s' 未定义, 你在召唤一个不存在的 allies", e->u.call.name);
+        }
+        for (int i = 0; i < e->u.call.argc; i++)
+            scope_check_expr(e->u.call.args[i], vars, nvars);
+        return;
+    case EXPR_FIELD:
+        scope_check_expr(e->u.field.base, vars, nvars);
+        return;
+    default:
+        return;
+    }
+}
+
+static void scope_check_body(Stmt *body, char **vars, int *nvars) {
+    for (Stmt *s = body; s; s = s->next) {
+        switch (s->type) {
+        case STMT_CREATE:
+            for (int i = 0; i < s->u.create.count; i++) {
+                const char *nm = s->u.create.vars[i].name;
+                int dup = 0;
+                for (int j = 0; j < *nvars; j++)
+                    if (strcmp(vars[j], nm) == 0) { dup = 1; break; }
+                if (dup) {
+                    err_at(s->line, s->col, 1043,
+                        "变量 '%s' 已经登记在案, 重复建档编译器小姐会脸盲的", nm);
+                } else if (*nvars < SCOPE_MAX_VARS) {
+                    vars[(*nvars)++] = (char *)nm;
+                }
+            }
+            break;
+        case STMT_ASSIGN:
+            scope_check_expr(s->u.assign.value, vars, nvars);
+            break;
+        case STMT_INDEX_ASSIGN:
+            scope_check_expr(s->u.index_assign.index, vars, nvars);
+            scope_check_expr(s->u.index_assign.value, vars, nvars);
+            break;
+        case STMT_DEREF_ASSIGN:
+            scope_check_expr(s->u.deref_assign.ptr, vars, nvars);
+            scope_check_expr(s->u.deref_assign.value, vars, nvars);
+            break;
+        case STMT_OUT:
+            for (int i = 0; i < s->u.out.count; i++)
+                if (s->u.out.items[i].kind == OUT_EXPR)
+                    scope_check_expr(s->u.out.items[i].expr, vars, nvars);
+            break;
+        case STMT_IF:
+            scope_check_expr(s->u.iff.cond, vars, nvars);
+            scope_check_body(s->u.iff.body, vars, nvars);
+            scope_check_body(s->u.iff.else_body, vars, nvars);
+            break;
+        case STMT_WHILE:
+            scope_check_expr(s->u.whil.cond, vars, nvars);
+            scope_check_body(s->u.whil.body, vars, nvars);
+            break;
+        case STMT_FOR:
+            scope_check_body(s->u.forr.init, vars, nvars);
+            scope_check_expr(s->u.forr.cond, vars, nvars);
+            scope_check_body(s->u.forr.step, vars, nvars);
+            scope_check_body(s->u.forr.body, vars, nvars);
+            break;
+        case STMT_RETURN:
+            scope_check_expr(s->u.ret.value, vars, nvars);
+            break;
+        case STMT_EXPR:
+            scope_check_expr(s->u.expr.expr, vars, nvars);
+            break;
+        case STMT_BLOCK:
+            scope_check_body(s->u.block.body, vars, nvars);
+            break;
+        case STMT_WRITEFILE:
+            scope_check_expr(s->u.writefile.value, vars, nvars);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* 返回 0 = 通过; 发现错误时报错并返回 1 */
+static int scope_check_program(Stmt *prog) {
+    static char *vars[SCOPE_MAX_VARS];
+    int nvars = 0;
+    collect_functions(prog, &g_ft);
+    for (Stmt *s = prog; s; s = s->next) {
+        if (s->type == STMT_FUNCTION) {
+            nvars = 0;
+            for (int i = 0; i < s->u.func.param_count && i < SCOPE_MAX_VARS; i++)
+                vars[nvars++] = s->u.func.params[i].name;
+            scope_check_body(s->u.func.body, vars, &nvars);
+        } else if (s->type == STMT_MAIN) {
+            nvars = 0;
+            scope_check_body(s->u.mainn.body, vars, &nvars);
+        }
+    }
+    return (g_error_count > 0) ? 1 : 0;
 }
 
 static void collect_functions(Stmt *prog, FuncTable *ft) {
@@ -4883,7 +5064,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     case STMT_KILL: {
         if (s->u.kill.kill_maz) {
             /* 检查 kill 时是否有未释放的借用 */
-            borrow_check_verify_all_freed(line);
+            borrow_check_verify_all_freed(line, 0);
             /* kill -maz: 自我了断, 之后不可达 */
             ir_emit_dbg(g, line, "call i32 @maz_kill_self()");
             int bb = ir_newbb(g);
@@ -4891,7 +5072,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
             ir_emit_nd(g, "unreachable");
         } else if (s->u.kill.name) {
             /* kill 变量前检查借用 */
-            borrow_check_before_kill(s->u.kill.name, line);
+            borrow_check_before_kill(s->u.kill.name, line, 0);
             /* kill pid: 杀掉指定 PID 的进程 (仅在有足够权限时生效) */
             SymEntry *v = scope_lookup(g->scope, s->u.kill.name, s->u.kill.explicit_type.type);
             if (v && v->alloca_reg >= 0) {
@@ -5378,7 +5559,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     case STMT_BORROW:
     case STMT_BORROW_MUT: {
         /* 借用检查: 纯编译期, 无运行时开销 */
-        borrow_check_add(s->u.borrow.var_name, s->u.borrow.is_mut, line);
+        borrow_check_add(s->u.borrow.var_name, s->u.borrow.is_mut, line, 0);
         /* 生成注释 */
         fprintf(g->out, "; borrow(%s%s) at line %d\n",
             s->u.borrow.is_mut ? "mut " : "", s->u.borrow.var_name, line);
@@ -5387,7 +5568,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
 
     case STMT_DROP: {
         /* 释放借用 */
-        borrow_check_remove(s->u.drop.var_name, line);
+        borrow_check_remove(s->u.drop.var_name, line, 0);
         fprintf(g->out, "; drop(%s) at line %d\n", s->u.drop.var_name, line);
         break;
     }
@@ -5545,7 +5726,7 @@ static void ir_gen_function(IRGen *g, Stmt *func) {
     ir_gen_block(g, func->u.func.body);
 
     /* 借用检查: 验证所有借用已释放 */
-    borrow_check_verify_all_freed(func->line);
+    borrow_check_verify_all_freed(func->line, func->col);
 
     /* 确保有 return */
     ir_emit_nd(g, "ret %s 0", ir_type_str(ret_type));
@@ -5925,7 +6106,7 @@ static void ir_gen_entry(IRGen *g, Stmt *prog) {
         }
     }
     if (!entry_func) {
-        fprintf(stderr, "错误: @entry 指定的函数 '%s' 未定义\n", g_entry_name);
+        fprintf(stderr, "编译器小姐[E1046]: @entry 指定的函数 '%s' 查无此人\n", g_entry_name);
         exit(1);
     }
     fprintf(g->out, "; 入口函数 %s\n", g_entry_name);
@@ -5941,7 +6122,7 @@ static void ir_gen_entry(IRGen *g, Stmt *prog) {
     g->scope = fsc;
     ir_gen_block(g, entry_func->u.func.body);
     /* 借用检查: 验证所有借用已释放 */
-    borrow_check_verify_all_freed(entry_func->line);
+    borrow_check_verify_all_freed(entry_func->line, entry_func->col);
     /* naked 函数使用 unreachable 而非 ret (用户负责通过内联汇编返回) */
     ir_emit_nd(g, "unreachable");
     fprintf(g->out, "}\n\n");
@@ -6208,7 +6389,7 @@ static void auto_build_libmaz(void) {
     (void)path_is_safe;
 #else
     if (!path_is_safe(src)) {
-        fprintf(stderr, "[mazc] 警告: 源码路径不安全, 跳过自动构建\n");
+        fprintf(stderr, "编译器小姐[E3008]: 源码路径不安全, 跳过自动构建\n");
         return;
     }
 #endif
@@ -7094,12 +7275,12 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     }
     case STMT_BORROW:
     case STMT_BORROW_MUT: {
-        borrow_check_add(s->u.borrow.var_name, s->u.borrow.is_mut, s->line);
+        borrow_check_add(s->u.borrow.var_name, s->u.borrow.is_mut, s->line, s->col);
         fprintf(out, "/* borrow(%s%s) */\n", s->u.borrow.is_mut ? "mut " : "", s->u.borrow.var_name);
         break;
     }
     case STMT_DROP: {
-        borrow_check_remove(s->u.drop.var_name, s->line);
+        borrow_check_remove(s->u.drop.var_name, s->line, s->col);
         fprintf(out, "/* drop(%s) */\n", s->u.drop.var_name);
         break;
     }
@@ -7329,17 +7510,22 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "错误: 无法读取文件 %s\n", input);
+        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
         return 1;
     }
     arena_init(&g_arena);
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
-    g_lex.line = 1;
+    g_lex.line = 1; g_lex.col = 0;
     Stmt *prog = parse_program();
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐: 解析阶段发现 %d 个错误, 放弃编译\n", g_error_count);
+        fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
+        free(src);
+        return 1;
+    }
+    if (scope_check_program(prog) != 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
     }
@@ -7350,7 +7536,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
                             (kind == MAZ_NATIVE_PE) ? "Windows PE" : "Linux ELF";
         printf("编译成功 [%s 直译后端]: %s -> %s\n", kname, input, output);
     } else if (nerr[0]) {
-        fprintf(stderr, "[mazc] %s\n", nerr);
+        fprintf(stderr, "编译器小姐%s\n", nerr);
     }
     free(src);
     return rc;
@@ -7374,14 +7560,16 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
             nkind = MAZ_NATIVE_ELF;
         if (compile_native_mode(input, output, nkind) == 0)
             return 0;
-        fprintf(stderr, "[mazc] 直译后端不可用, 自动回退到 C 工具链模式 (备选)\n");
+        if (g_error_count > 0)
+            return 1; /* 真报错 (作用域/解析错误), 不回退 — 案发现场已经定位 */
+        fprintf(stderr, "[mazc] 直译后端不支持这段代码, 自动回退到 C 工具链模式 (备选)\n");
         if (nkind == MAZ_NATIVE_WASM)
             return 1; /* WASM 目标无 C 回退路径 */
     }
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "错误: 无法读取文件 %s\n", input);
+        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
         return 1;
     }
 
@@ -7389,16 +7577,21 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
-    g_lex.line = 1;
+    g_lex.line = 1; g_lex.col = 0;
 
     Stmt *prog = parse_program();
 
     /* 生成 C 代码 */
+    if (scope_check_program(prog) != 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        free(src);
+        return 1;
+    }
     char c_path[512];
     maz_temp_path(c_path, sizeof(c_path), "mazc", (int)maz_getpid(), ".c");
     FILE *c_file = fopen(c_path, "w");
     if (!c_file) {
-        fprintf(stderr, "错误: 无法创建临时 C 文件 %s\n", c_path);
+        fprintf(stderr, "编译器小姐[E3002]: 临时 C 文件 %s 创建失败 (磁盘: 你礼貌吗)\n", c_path);
         free(src);
         return 1;
     }
@@ -7426,7 +7619,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
                  debug ? "-g" : "", out_name);
         int rc = system(cmd);
         if (rc != 0) {
-            fprintf(stderr, "错误: C 代码编译失败 (freestanding)\n");
+            fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车 (freestanding), 零件没拼上\n");
             remove(c_path);
             return rc;
         }
@@ -7471,7 +7664,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
 
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "错误: C 代码编译失败\n");
+        fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车, 零件没拼上\n");
         remove(c_path);
         return rc;
     }
@@ -7485,13 +7678,13 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
 static int compile_file(const char *input, const char *output, int emit_ir, int debug, int opt_level, Platform target) {
     /* 安全检查 */
     if (!path_is_safe(input)) {
-        fprintf(stderr, "编译器小姐: 输入路径不安全, 拒绝编译 '%s'\n", input);
+        fprintf(stderr, "编译器小姐[E3008]: 输入路径不安全, 拒绝编译 '%s' (安全红线, 没得商量)\n", input);
         return 1;
     }
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "错误: 无法读取文件 %s\n", input);
+        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
         return 1;
     }
 
@@ -7499,12 +7692,17 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
-    g_lex.line = 1;
+    g_lex.line = 1; g_lex.col = 0;
 
     Stmt *prog = parse_program();
 
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐: 解析阶段发现 %d 个错误, 放弃编译\n", g_error_count);
+        fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
+        free(src);
+        return 1;
+    }
+    if (scope_check_program(prog) != 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
     }
@@ -7528,7 +7726,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
 
     FILE *ll_file = fopen(ll_path, "w");
     if (!ll_file) {
-        fprintf(stderr, "错误: 无法创建输出文件 %s\n", ll_path);
+        fprintf(stderr, "编译器小姐[E3003]: 输出文件 %s 创建失败 (磁盘: 你礼貌吗)\n", ll_path);
         free(src);
         return 1;
     }
@@ -7574,7 +7772,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
              debug ? "-g" : "", opt_flag, target_flag);
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐: clang 罢工了, 编译失败\n");
+        fprintf(stderr, "编译器小姐[E4002]: clang 罢工了 (装个 clang, 或者体谅她用 C 模式)\n");
         remove(ll_path);
         free(gen.dbg.buf);
         return rc;
@@ -7595,12 +7793,12 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     /* 安全检查: 拒绝包含 shell 危险字符的路径 */
     for (int i = 0; i < nfiles; i++) {
         if (!path_is_safe(files[i])) {
-            fprintf(stderr, "编译器小姐: 文件路径不安全, 拒绝链接 '%s'\n", files[i]);
+            fprintf(stderr, "编译器小姐[E3008]: 文件路径不安全, 拒绝链接 '%s'\n", files[i]);
             return 1;
         }
     }
     if (output && !path_is_safe(output)) {
-        fprintf(stderr, "编译器小姐: 输出路径不安全, 拒绝链接\n");
+        fprintf(stderr, "编译器小姐[E3008]: 输出路径不安全, 拒绝链接\n");
         return 1;
     }
     if (g_freestanding) {
@@ -7625,7 +7823,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
         pos += snprintf(cmd + pos, sizeof(cmd) - pos, " -o %s -nostdlib -nostartfiles 2>&1", output);
         int rc = system(cmd);
         if (rc != 0) {
-            fprintf(stderr, "编译器小姐: 链接翻车, 几个零件拼不上\n");
+            fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
             return rc;
         }
         printf("链接成功: %s (freestanding)\n", output);
@@ -7634,7 +7832,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
 
     const char *runtime = find_runtime_lib();
     if (!runtime) {
-        fprintf(stderr, "错误: 找不到运行时库 (libmaz.a 或 maz_runtime.c)\n");
+        fprintf(stderr, "编译器小姐[E3004]: 运行时库走丢了 (libmaz.a / maz_runtime.c 二选一, 总得给一个)\n");
         return 1;
     }
 
@@ -7662,7 +7860,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     }
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐: 链接翻车, 几个零件拼不上\n");
+        fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
         return rc;
     }
     printf("链接成功: %s\n", output);
@@ -7746,7 +7944,7 @@ int main(int argc, char **argv) {
                 print_usage(argv[0]);
                 return 0;
             } else {
-                fprintf(stderr, "编译器小姐没见过这个选项: %s\n", argv[i]);
+                fprintf(stderr, "编译器小姐[E3007]: 没见过这个选项: %s (手滑打错了? 用 -h 查户口)\n", argv[i]);
                 print_usage(argv[0]);
                 return 1;
             }
@@ -7775,7 +7973,7 @@ int main(int argc, char **argv) {
     if (emit_ir) {
         /* -S: 生成 LLVM IR */
         if (n_inputs != 1) {
-            fprintf(stderr, "错误: -S 模式只支持单个输入文件\n");
+            fprintf(stderr, "编译器小姐[E3006]: -S 模式一次只能吃一个文件\n");
             return 1;
         }
         char *out = (char*)output;
@@ -7791,7 +7989,7 @@ int main(int argc, char **argv) {
     if (emit_c) {
         /* -C: 生成 C 代码并编译 */
         if (n_inputs != 1) {
-            fprintf(stderr, "错误: -C 模式只支持单个输入文件\n");
+            fprintf(stderr, "编译器小姐[E3006]: -C 模式一次只能吃一个文件\n");
             return 1;
         }
         const char *out = output ? output : "a.out";
@@ -7801,7 +7999,7 @@ int main(int argc, char **argv) {
     if (compile_only) {
         /* -c: 编译为目标文件 */
         if (n_inputs != 1) {
-            fprintf(stderr, "错误: -c 模式只支持单个输入文件\n");
+            fprintf(stderr, "编译器小姐[E3006]: -c 模式一次只能吃一个文件\n");
             return 1;
         }
         return compile_file(input_files[0], output, 0, debug, opt_level, target);
@@ -7849,7 +8047,7 @@ int main(int argc, char **argv) {
         return link_files(input_files, n_inputs, out, debug, target);
     }
 
-    fprintf(stderr, "错误: 不支持的输入文件类型\n");
+    fprintf(stderr, "编译器小姐[E3005]: 这个输入文件类型编译器小姐没见过\n");
     return 1;
 }
 #endif /* MAZC_AS_LIBRARY */
@@ -7992,7 +8190,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     long size;
     char *src = read_file(input_path, &size);
     if (!src) {
-        fprintf(stderr, "错误: 无法读取文件 %s\n", input_path);
+        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input_path);
         gui_capture_stop();
         return 1;
     }
@@ -8001,13 +8199,19 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
-    g_lex.line = 1;
+    g_lex.line = 1; g_lex.col = 0;
 
     Stmt *prog = parse_program();
 
+    if (scope_check_program(prog) != 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        free(src);
+        gui_capture_stop();
+        return 1;
+    }
     FILE *c_file = fopen(output_path, "w");
     if (!c_file) {
-        fprintf(stderr, "错误: 无法创建输出文件 %s\n", output_path);
+        fprintf(stderr, "编译器小姐[E3003]: 输出文件 %s 创建失败 (磁盘: 你礼貌吗)\n", output_path);
         free(src);
         gui_capture_stop();
         return 1;

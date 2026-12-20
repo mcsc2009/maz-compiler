@@ -390,7 +390,8 @@ static int nl_add(NC *c, const char *name, VarType type) {
     if (ex >= 0) return ex;
     if (c->nlocals >= NC_MAX_LOCALS) return -1;
     c->locals[c->nlocals].name = name;
-    c->locals[c->nlocals].off = -(c->next_slot * 8);
+    /* off 必须从 -8 开始: off=0 会写 [rbp+0], 覆盖调用者保存的 rbp (参见 prologue) */
+    c->locals[c->nlocals].off = -((c->next_slot + 1) * 8);
     c->locals[c->nlocals].type = type;
     /* txt 字符串变量占 2 槽: [off]=ptr, [off-8]=len */
     c->next_slot += (type == TYPE_TXT || type == TYPE_DOCX) ? 2 : 1;
@@ -433,14 +434,14 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
     if (!e) return 0;
     switch (e->type) {
     case EXPR_NUMBER:
-        if (!e->u.num.is_int) { snprintf(err, errsz, "直译后端暂不支持浮点数, 请切换到 C 模式"); return 1; }
+        if (!e->u.num.is_int) { snprintf(err, errsz, "浮点数不在直译后端的技能树上 (她只会掰手指头算整数) → 走 C 模式 (备选)"); return 1; }
         return 0;
     case EXPR_STRING:
         /* 字符串字面量: 仅赋值/那out 上下文由专门代码处理; 这里放行, 非法上下文由 ng_expr 拦截 */
         return 0;
     case EXPR_IDENT:
         if (!nc_type_ok(e->value_type)) {
-            snprintf(err, errsz, "直译后端暂不支持变量 '%s' 的类型 (int/long 之外), 请切换到 C 模式", e->u.ident.name);
+            snprintf(err, errsz, "变量 '%s' 的类型对直译后端来说太超前了 → 走 C 模式 (备选)", e->u.ident.name);
             return 1;
         }
         return 0;
@@ -448,7 +449,7 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         /* 字符串参与二元运算(拼接/比较)暂未实现, 回退 C 模式, 避免静默错误 */
         if ((e->u.binary.left && nc_is_strtype(e->u.binary.left->value_type)) ||
             (e->u.binary.right && nc_is_strtype(e->u.binary.right->value_type))) {
-            snprintf(err, errsz, "直译后端暂不支持字符串运算(拼接/比较), 请切换到 C 模式");
+            snprintf(err, errsz, "字符串拼接/比较需要运行时搬砖, 直译后端表示这题超纲了 → 走 C 模式 (备选)");
             return 1;
         }
         if (nc_check_expr(c, e->u.binary.left, err, errsz)) return 1;
@@ -461,7 +462,7 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         for (int i = 0; i < c->nfuncs; i++)
             if (strcmp(c->funcs[i].name, e->u.call.name) == 0) { found = 1; break; }
         if (!found) {
-            snprintf(err, errsz, "直译后端暂不支持调用 '%s' (仅支持自定义函数), 请切换到 C 模式", e->u.call.name);
+            snprintf(err, errsz, "函数 '%s' 不是直译后端认识的自定义函数 → 走 C 模式 (备选)", e->u.call.name);
             return 1;
         }
         for (int i = 0; i < e->u.call.argc; i++)
@@ -469,19 +470,37 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     default:
-        snprintf(err, errsz, "直译后端暂不支持该表达式构造, 请切换到 C 模式");
+        snprintf(err, errsz, "这个表达式构造直译后端没学过 (选修课没选上) → 走 C 模式 (备选)");
         return 1;
     }
 }
 
+/* inner: 真正的检查实现, 只处理单条语句, 消息不带位置; 外层 wrapper 补 [E码][行:列] */
+static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz);
+/* wrapper: 逐条语句包装, 失败时补上该语句的 [E2001][行:列] 前缀 */
 static int nc_check_stmt(NC *c, Stmt *s, char *err, int errsz) {
-    for (; s; s = s->next) {
-        if (!s) break;
+    for (Stmt *p = s; p; p = p->next) {
+        char one[512];
+        one[0] = 0;
+        if (nc_check_stmt_inner(c, p, one, sizeof(one))) {
+            if (one[0] && one[0] != '[')
+                snprintf(err, errsz, "[E2001][%d:%d]: %s", p->line > 0 ? p->line : 1, p->col > 0 ? p->col : 1, one);
+            else
+                snprintf(err, errsz, "%s", one);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
+    if (!s) return 0;
+    {
         switch (s->type) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
                 if (!nc_type_ok(s->u.create.vars[i].ts.type) && s->u.create.vars[i].ts.type != TYPE_UNKNOWN) {
-                    snprintf(err, errsz, "直译后端暂不支持类型 (int/long 之外), 请切换到 C 模式");
+                    snprintf(err, errsz, "这个类型直译后端不认识 (通讯录里没这人) → 走 C 模式 (备选)");
                     return 1;
                 }
             break;
@@ -489,7 +508,7 @@ static int nc_check_stmt(NC *c, Stmt *s, char *err, int errsz) {
             /* 字符串变量赋值仅支持字面量; 拼接/比较等运算回退 C 模式 */
             if (nc_is_strtype(s->u.assign.explicit_type.type) &&
                 !(s->u.assign.value && s->u.assign.value->type == EXPR_STRING)) {
-                snprintf(err, errsz, "直译后端暂不支持字符串运算(拼接/比较), 请切换到 C 模式");
+                snprintf(err, errsz, "字符串拼接/比较需要运行时搬砖, 直译后端表示这题超纲了 → 走 C 模式 (备选)");
                 return 1;
             }
             if (nc_check_expr(c, s->u.assign.value, err, errsz)) return 1;
@@ -528,12 +547,12 @@ static int nc_check_stmt(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_BREAK: case STMT_CONTINUE: break;
         case STMT_GOTO: case STMT_LABEL:
             if (c->reject_goto) {
-                snprintf(err, errsz, "WASM 后端暂不支持 -goto/标签, 请切换到 C 模式");
+                snprintf(err, errsz, "WASM 后端不认识 -goto/标签 (它在异世界) → 走 C 模式 (备选)");
                 return 1;
             }
             break;
         default:
-            snprintf(err, errsz, "直译后端暂不支持该语句构造, 请切换到 C 模式");
+            snprintf(err, errsz, "这条语句直译后端没学过 (逃课了) → 走 C 模式 (备选)");
             return 1;
         }
     }
@@ -568,7 +587,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_IDENT: {
         int idx = nl_find(c, e->u.ident.name);
-        if (idx < 0) { snprintf(err, errsz, "内部错误: 变量 '%s' 未登记", e->u.ident.name); return 1; }
+        if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (作用域检查竟然放水了, 内部错误)", e->u.ident.name); return 1; }
         nc_load_typed(c, c->locals[idx].off, c->locals[idx].type);
         return 0;
     }
@@ -580,7 +599,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
             int is_and = (e->u.binary.op == TOK_LAND);
             int l_short = nc_new_label(c); /* 短路结果: &&→0, ||→1 */
             int l_end = nc_new_label(c);
-            if (l_short < 0 || l_end < 0) { snprintf(err,errsz,"标签耗尽"); return 1; }
+            if (l_short < 0 || l_end < 0) { snprintf(err,errsz,"跳转标签用光了, 程序的路比编译器小姐能记的还多"); return 1; }
             /* 求左操作数 */
             if (ng_expr(c, e->u.binary.left, err, errsz)) return 1;
             x_test_r64_r64(c, X_RAX, X_RAX);
@@ -616,7 +635,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         case TOK_GT_OP: cc = 3; break;
         case TOK_LE: cc = 4; break;
         case TOK_GE: cc = 5; break;
-        default: snprintf(err, errsz, "直译后端暂不支持该二元运算符"); return 1;
+        default: snprintf(err, errsz, "这个二元运算符直译后端没配对成功 → 走 C 模式 (备选)"); return 1;
         }
         if (ng_expr(c, e->u.binary.left, err, errsz)) return 1;
         x_push(c, X_RAX); c->push_depth++;
@@ -647,10 +666,10 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         int fi = -1;
         for (int i = 0; i < c->nfuncs; i++)
             if (strcmp(c->funcs[i].name, e->u.call.name) == 0) { fi = i; break; }
-        if (fi < 0) { snprintf(err, errsz, "内部错误: 函数 '%s' 未登记", e->u.call.name); return 1; }
+        if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
         int n = e->u.call.argc;
-        if (c->is_pe && n > 4) { snprintf(err, errsz, "直译后端 Windows 下函数参数上限 4 个, 请切换到 C 模式"); return 1; }
-        if (!c->is_pe && n > 6) { snprintf(err, errsz, "直译后端函数参数上限 6 个, 请切换到 C 模式"); return 1; }
+        if (c->is_pe && n > 4) { snprintf(err, errsz, "Windows ABI 的传参窗口只有 4 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
+        if (!c->is_pe && n > 6) { snprintf(err, errsz, "SysV ABI 的传参窗口只有 6 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
         if (c->is_pe) {
             static const int wregs[4] = { X_RCX, X_RDX, X_R8, X_R9 };
             for (int i = 0; i < n; i++) {
@@ -674,7 +693,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     default:
-        snprintf(err, errsz, "内部错误: 表达式未在检查阶段拦截");
+        snprintf(err, errsz, "这个表达式溜过了安检 (内部错误)");
         return 1;
     }
 }
@@ -682,7 +701,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
 static int ng_out_item(NC *c, int kind, char *str, Expr *ex, char *err, int errsz) {
     if (kind == OUT_STRING) {
         int si = nc_add_string(c, str);
-        if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+        if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
         x_mov_rax_imm64(c, c->strs[si].addr); x_mov_r64_r64(c, X_RDI, X_RAX);
         x_mov_r_imm32(c, X_RSI, c->strs[si].len);
     } else if (kind == OUT_NEXT) {
@@ -702,16 +721,16 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
         switch (s->type) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
-                if (nl_add(c, s->u.create.vars[i].name, s->u.create.vars[i].ts.type) < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
+                if (nl_add(c, s->u.create.vars[i].name, s->u.create.vars[i].ts.type) < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
             break;
         case STMT_ASSIGN: {
             int idx = nl_find(c, s->u.assign.name);
-            if (idx < 0) { idx = nl_add(c, s->u.assign.name, s->u.assign.value ? s->u.assign.value->value_type : TYPE_UNKNOWN); if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; } }
+            if (idx < 0) { idx = nl_add(c, s->u.assign.name, s->u.assign.value ? s->u.assign.value->value_type : TYPE_UNKNOWN); if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; } }
             Expr *val = s->u.assign.value;
             /* 字符串变量赋值: 存 ptr 和 len 到两个槽 */
             if (nc_is_strtype(c->locals[idx].type) && val && val->type == EXPR_STRING) {
                 int si = nc_add_string(c, val->u.str.s);
-                if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+                if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
                 x_mov_rax_imm64(c, c->strs[si].addr);
                 x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);       /* ptr */
                 x_mov_r_imm32(c, X_RAX, c->strs[si].len);
@@ -733,7 +752,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                 int kind = s->u.out.items[i].kind;
                 if (kind == OUT_STRING) {
                     int si = nc_add_string(c, s->u.out.items[i].str);
-                    if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+                    if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
                     x_mov_rax_imm64(c, c->strs[si].addr); x_mov_r64_r64(c, X_RDI, X_RAX);
                     x_mov_r_imm32(c, X_RSI, c->strs[si].len);
                 } else if (kind == OUT_NEXT) {
@@ -779,7 +798,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (ng_expr(c, s->u.whil.cond, err, errsz)) return 1;
             x_test_r64_r64(c, X_RAX, X_RAX);
             x_jcc(c, 0, brk);
-            if (c->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环嵌套过深"); return 1; }
+            if (c->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环套循环套循环... 编译器小姐已经晕头转向"); return 1; }
             c->break_stack[c->loop_depth] = brk; c->cont_stack[c->loop_depth] = cont; c->loop_depth++;
             if (ng_stmt(c, s->u.whil.body, err, errsz)) return 1;
             c->loop_depth--;
@@ -797,7 +816,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                 x_test_r64_r64(c, X_RAX, X_RAX);
                 x_jcc(c, 0, brk);
             }
-            if (c->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环嵌套过深"); return 1; }
+            if (c->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环套循环套循环... 编译器小姐已经晕头转向"); return 1; }
             c->break_stack[c->loop_depth] = brk; c->cont_stack[c->loop_depth] = cont; c->loop_depth++;
             if (ng_stmt(c, s->u.forr.body, err, errsz)) return 1;
             c->loop_depth--;
@@ -808,11 +827,11 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_BREAK:
-            if (c->loop_depth <= 0) { snprintf(err, errsz, "break 在循环外"); return 1; }
+            if (c->loop_depth <= 0) { snprintf(err, errsz, "break 在循环外流浪, 它不属于任何循环"); return 1; }
             x_jmp(c, c->break_stack[c->loop_depth - 1]);
             break;
         case STMT_CONTINUE:
-            if (c->loop_depth <= 0) { snprintf(err, errsz, "continue 在循环外"); return 1; }
+            if (c->loop_depth <= 0) { snprintf(err, errsz, "continue 在循环外瞎逛, 编译器小姐认不出它"); return 1; }
             x_jmp(c, c->cont_stack[c->loop_depth - 1]);
             break;
         case STMT_GOTO: case STMT_LABEL: {
@@ -836,7 +855,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (ng_stmt(c, s->u.block.body, err, errsz)) return 1;
             break;
         default:
-            snprintf(err, errsz, "内部错误: 语句未在检查阶段拦截");
+            snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
             return 1;
         }
     }
@@ -961,10 +980,10 @@ static int nc_find_func(NC *c, const char *name) {
 static int nc_prepare(NC *c, Stmt *prog, char *err, int errsz) {
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
-            if (c->nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数过多"); return 1; }
+            if (c->nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数太多, 编译器小姐的通讯录爆了"); return 1; }
             for (int i = 0; i < s->u.func.param_count; i++)
                 if (!nc_type_ok(s->u.func.params[i].ts.type) && s->u.func.params[i].ts.type != TYPE_UNKNOWN) {
-                    snprintf(err, errsz, "直译后端暂不支持非整数参数 (函数 %s), 请切换到 C 模式", s->u.func.name);
+                    snprintf(err, errsz, "函数 %s 的参数不是整数, 直译后端只会搬整数 → 走 C 模式 (备选)", s->u.func.name);
                     return 1;
                 }
             c->funcs[c->nfuncs].name = s->u.func.name;
@@ -979,7 +998,7 @@ static int nc_prepare(NC *c, Stmt *prog, char *err, int errsz) {
     }
     int has_main = 0;
     for (Stmt *s = prog; s; s = s->next) if (s->type == STMT_MAIN) has_main = 1;
-    if (!has_main) { snprintf(err, errsz, "未找到 main"); return 1; }
+    if (!has_main) { snprintf(err, errsz, "没找到 main, 程序没有主心骨 → 补一个 main { ... }"); return 1; }
     return 0;
 }
 
@@ -1050,7 +1069,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
     }
 
     if (c.code.len > NC_MAX_CODE_SIZE) {
-        snprintf(err, errsz, "程序代码超过 %dKB 上限 (直译后端), 请切换到 C 模式", NC_MAX_CODE_SIZE / 1024);
+        snprintf(err, errsz, "代码超过 %dKB, 直译后端的胃装不下了 → 走 C 模式 (备选)", NC_MAX_CODE_SIZE / 1024);
         return 1;
     }
     *code = c.code; *data = c.data;
@@ -1059,7 +1078,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
 
 static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, const char *out_path, char *err, int errsz) {
     FILE *out = fopen(out_path, "wb");
-    if (!out) { snprintf(err, errsz, "无法写入 %s", out_path); return 1; }
+    if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
     unsigned char eh[64]; memset(eh, 0, 64);
     memcpy(eh, "\x7f""ELF", 4);
     eh[4] = 2; eh[5] = 1; eh[6] = 1;
@@ -1097,7 +1116,7 @@ static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, 
 
 static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, const char *out_path, char *err, int errsz) {
     FILE *out = fopen(out_path, "wb");
-    if (!out) { snprintf(err, errsz, "无法写入 %s", out_path); return 1; }
+    if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
     size_t text_len = code->len + 0x100;
     size_t text_raw = (text_len + 0x1FF) & ~(size_t)0x1FF;
     size_t data_raw = (data->len + 0x1FF) & ~(size_t)0x1FF;
@@ -1285,7 +1304,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_IDENT: {
         int idx = nw_local(w, e->u.ident.name, e->value_type);
-        if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
+        if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
         ncb_put8(&w->w, 0x20); w_u32(&w->w, (uint32_t)w->locals[idx].idx);
         nw_extend_type(w, w->locals[idx].type);
         return 0;
@@ -1336,7 +1355,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         case TOK_GT_OP: ncb_put8(&w->w, 0x55); goto extend;
         case TOK_LE: ncb_put8(&w->w, 0x57); goto extend;
         case TOK_GE: ncb_put8(&w->w, 0x59); goto extend;
-        default: snprintf(err, errsz, "直译后端暂不支持该二元运算符"); return 1;
+        default: snprintf(err, errsz, "这个二元运算符直译后端没配对成功 → 走 C 模式 (备选)"); return 1;
         }
         return 0;
     extend:
@@ -1362,14 +1381,14 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         return nw_neg(w, e->u.unary.operand, err, errsz);
     case EXPR_CALL: {
         int fi = nw_find_func(w, e->u.call.name);
-        if (fi < 0) { snprintf(err, errsz, "内部错误: 函数 '%s' 未登记", e->u.call.name); return 1; }
+        if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
         for (int i = 0; i < e->u.call.argc; i++)
             if (nw_expr(w, e->u.call.args[i], err, errsz)) return 1;
         ncb_put8(&w->w, 0x10); w_u32(&w->w, (uint32_t)w->funcs[fi].fidx);
         return 0;
     }
     default:
-        snprintf(err, errsz, "直译后端暂不支持该表达式构造");
+        snprintf(err, errsz, "这个表达式构造直译后端没学过 (选修课没选上)");
         return 1;
     }
 }
@@ -1384,7 +1403,7 @@ static int nw_neg(NW *w, Expr *operand, char *err, int errsz) {
 static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errsz) {
     if (kind == OUT_STRING) {
         int si = nw_add_string(w, str);
-        if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+        if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
         ncb_put8(&w->w, 0x41); w_s64(&w->w, w->str_off[si]);
         ncb_put8(&w->w, 0x41); w_s64(&w->w, (int64_t)strlen(str));
         ncb_put8(&w->w, 0x10); w_u32(&w->w, 1); /* print_str = import 1 */
@@ -1417,16 +1436,16 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
         switch (s->type) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
-                if (nw_local(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.type) < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
+                if (nw_local(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.type) < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
             break;
         case STMT_ASSIGN: {
             int idx = nw_local(w, s->u.assign.name, s->u.assign.value ? s->u.assign.value->value_type : TYPE_UNKNOWN);
-            if (idx < 0) { snprintf(err, errsz, "局部变量过多"); return 1; }
+            if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
             Expr *val = s->u.assign.value;
             /* 字符串变量赋值: local[idx]=ptr, local[idx+1]=len */
             if (nc_is_strtype(w->locals[idx].type) && val && val->type == EXPR_STRING) {
                 int si = nw_add_string(w, val->u.str.s);
-                if (si < 0) { snprintf(err, errsz, "字符串常量过多"); return 1; }
+                if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
                 ncb_put8(&w->w, 0x42); w_s64(&w->w, w->str_off[si]); /* ptr: i64.const */
                 ncb_put8(&w->w, 0x21); w_u32(&w->w, (uint32_t)w->locals[idx].idx);
                 ncb_put8(&w->w, 0x42); w_s64(&w->w, (int64_t)strlen(val->u.str.s)); /* len: i64.const */
@@ -1463,7 +1482,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
         }
         case STMT_WHILE: {
             /* block(exit) loop(top) cond br_if exit; body; br top; end end */
-            if (w->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环嵌套过深"); return 1; }
+            if (w->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环套循环套循环... 编译器小姐已经晕头转向"); return 1; }
             int D = w->depth;
             ncb_put8(&w->w, 0x02); ncb_put8(&w->w, 0x40); w->depth++; /* block */
             ncb_put8(&w->w, 0x03); ncb_put8(&w->w, 0x40); w->depth++; /* loop */
@@ -1481,7 +1500,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_FOR: {
-            if (w->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环嵌套过深"); return 1; }
+            if (w->loop_depth >= NC_MAX_LOOPDEPTH) { snprintf(err, errsz, "循环套循环套循环... 编译器小姐已经晕头转向"); return 1; }
             if (s->u.forr.init && nw_stmt(w, s->u.forr.init, err, errsz)) return 1;
             int D = w->depth;
             ncb_put8(&w->w, 0x02); ncb_put8(&w->w, 0x40); w->depth++; /* block $exit (break) */
@@ -1505,13 +1524,13 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_BREAK: {
-            if (w->loop_depth <= 0) { snprintf(err, errsz, "break 在循环外"); return 1; }
+            if (w->loop_depth <= 0) { snprintf(err, errsz, "break 在循环外流浪, 它不属于任何循环"); return 1; }
             int target = w->brk_stack[w->loop_depth - 1];
             ncb_put8(&w->w, 0x0C); w_u32(&w->w, (uint32_t)(w->depth - target));
             break;
         }
         case STMT_CONTINUE: {
-            if (w->loop_depth <= 0) { snprintf(err, errsz, "continue 在循环外"); return 1; }
+            if (w->loop_depth <= 0) { snprintf(err, errsz, "continue 在循环外瞎逛, 编译器小姐认不出它"); return 1; }
             int target = w->cnt_stack[w->loop_depth - 1];
             ncb_put8(&w->w, 0x0C); w_u32(&w->w, (uint32_t)(w->depth - target));
             break;
@@ -1524,7 +1543,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             if (nw_stmt(w, s->u.block.body, err, errsz)) return 1;
             break;
         default:
-            snprintf(err, errsz, "内部错误: 语句未在检查阶段拦截");
+            snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
             return 1;
         }
     }
@@ -1585,7 +1604,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     /* 登记函数 */
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
-            if (w.nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数过多"); return 1; }
+            if (w.nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数太多, 编译器小姐的通讯录爆了"); return 1; }
             w.funcs[w.nfuncs].name = s->u.func.name;
             w.funcs[w.nfuncs].nparams = s->u.func.param_count;
             w.funcs[w.nfuncs].fidx = 3 + w.nfuncs; /* 3 个 import */
@@ -1725,7 +1744,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
                 ncb_write(&sec, body.buf, body.len);
                 free(body.buf); free(codebody.buf);
             }
-            if (!done) { snprintf(err, errsz, "未找到 main"); return 1; }
+            if (!done) { snprintf(err, errsz, "没找到 main, 程序没有主心骨 → 补一个 main { ... }"); return 1; }
         }
         /* 导出 wrapper (函数索引 3+nfuncs+1): ()->i32 { call 内部 main; wrap } */
         {
@@ -1757,7 +1776,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     }
 
     FILE *out = fopen(out_path, "wb");
-    if (!out) { snprintf(err, errsz, "无法写入 %s", out_path); return 1; }
+    if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
     fwrite(wasm->buf, 1, wasm->len, out);
     fclose(out);
     free(wasm->buf);

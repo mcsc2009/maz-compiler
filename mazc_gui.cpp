@@ -211,11 +211,11 @@ static bool file_open(const char *path) {
     long size;
     char *content = mazc_gui_read_file(path, &size);
     if (!content) {
-        set_status("错误: 无法打开文件 %s", path);
+        set_status("编译器小姐[E3001]: 无法打开 %s (翻遍了抽屉也没有)", path);
         return false;
     }
     if (size >= (long)MAX_SOURCE_SIZE) {
-        set_status("错误: 文件过大 (超过 %zu KB)", MAX_SOURCE_SIZE / 1024);
+        set_status("编译器小姐[E3009]: 文件太大了 (超过 %zu KB), 编译器小姐撑着了", MAX_SOURCE_SIZE / 1024);
         free(content);
         return false;
     }
@@ -234,7 +234,7 @@ static bool file_save() {
     if (g_app.file_path[0] == '\0') return false;
     FILE *f = fopen(g_app.file_path, "w");
     if (!f) {
-        set_status("错误: 无法保存文件 %s", g_app.file_path);
+        set_status("编译器小姐[E3010]: 保存 %s 失败 (磁盘: 你礼貌吗)", g_app.file_path);
         return false;
     }
     fwrite(g_app.source, 1, g_app.source_len, f);
@@ -254,7 +254,7 @@ static bool file_save_as(const char *path) {
 static void do_build() {
     if (g_app.modified) {
         if (!file_save()) {
-            set_status("错误: 编译前请先保存文件");
+            set_status("编译器小姐[E3011]: 编译前请先保存文件 (Ctrl+S 一下, 好吗)");
             return;
         }
     }
@@ -263,7 +263,7 @@ static void do_build() {
         maz_temp_path(g_app.file_path, MAX_PATH_LEN, "maz_gui", (int)maz_getpid(), ".txt");
         FILE *f = fopen(g_app.file_path, "w");
         if (!f) {
-            set_status("错误: 无法创建临时文件");
+            set_status("编译器小姐[E3002]: 无法创建临时文件");
             return;
         }
         fwrite(g_app.source, 1, g_app.source_len, f);
