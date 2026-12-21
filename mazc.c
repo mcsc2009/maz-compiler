@@ -7541,6 +7541,8 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
         free(src);
         return 1;
     }
+    /* 直译后端依赖 AST 上的 value_type / ptr_base 做浮点与指针分派 */
+    infer_program(prog, &g_ft);
     char nerr[512];
     int rc = maz_native_compile_program(prog, output, kind, nerr, sizeof(nerr));
     if (rc == 0) {
