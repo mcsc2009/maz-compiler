@@ -33,7 +33,7 @@ typedef enum { MAZ_NATIVE_ELF, MAZ_NATIVE_PE, MAZ_NATIVE_WASM } MazNativeKind;
 #define NC_ELF_CODE_ADDR 0x400100ull
 #define NC_PE_CODE_ADDR  0x401100ull
 #define NC_DATA_ADDR     0x404000ull
-#define NC_MAX_CODE_SIZE (15 * 1024)
+#define NC_MAX_CODE_SIZE (15 * 1024)   /* 受代码段(0x400100)到数据段(0x404000)间距硬约束 */
 #define NC_MAX_DATA_SIZE (62 * 1024)
 /* 数据段布局: 0x404000=堆顶指针, +8..+0x1DF00=堆空间, +0x1E000=字符串常量,
  * +0x1DF00=itoa缓冲, +0x1DF40=ftoa缓冲 (与 maz_native_helpers.c 一致) */
@@ -43,12 +43,13 @@ typedef enum { MAZ_NATIVE_ELF, MAZ_NATIVE_PE, MAZ_NATIVE_WASM } MazNativeKind;
 #define NC_STR_BASE      (NC_DATA_ADDR + 0x1E000ull)
 #define NC_ITOA_BUF_OFF  0x1DF00ull
 #define NC_FTOA_BUF_OFF  0x1DF40ull
-#define NC_MAX_LOCALS    512
-#define NC_MAX_FUNCS     64
-#define NC_MAX_STRS      256
-#define NC_MAX_FIX       4096
-#define NC_MAX_LABELS    2048
-#define NC_MAX_LOOPDEPTH 64
+/* 以下为编译器内部表容量, 均堆分配 (见 NC), 提高上限不会撑爆栈 */
+#define NC_MAX_LOCALS    2048
+#define NC_MAX_FUNCS     256
+#define NC_MAX_STRS      1024
+#define NC_MAX_FIX       16384
+#define NC_MAX_LABELS    8192
+#define NC_MAX_LOOPDEPTH 128
 
 /* ========== 字节缓冲 ========== */
 typedef struct {
@@ -82,31 +83,32 @@ static void ncb_fix32(NCBuf *b, size_t pos, uint32_t v) {
 /* ========== x86 标签 (前向引用, 绑定时回填 rel32) ========== */
 typedef struct { size_t pos; int label; } NCFix;
 
+typedef struct { const char *s; int len; uint64_t addr; } NCStr;
+typedef struct { const char *name; int label; int nparams; int narg_slots; Stmt *stmt; } NCFunc;
+typedef struct { const char *name; int off; VarType type; } NCLocal;
+typedef struct { const char *name; int label; } NCGoto;
+
 typedef struct {
     NCBuf code, data;
-    NCFix fix[NC_MAX_FIX]; int nfix;
-    size_t label_pos[NC_MAX_LABELS]; int nlabels;
+    NCFix *fix; int nfix;
+    size_t *label_pos; int nlabels;
     int is_pe;
     uint64_t code_addr;
 
-    struct { const char *s; int len; uint64_t addr; } strs[NC_MAX_STRS];
-    int nstrs;
+    NCStr *strs; int nstrs;
     uint64_t itoa_buf_addr, ftoa_buf_addr, written_addr, nl_addr;
     uint64_t heap_ptr_addr, heap_base; /* bump 堆: [堆顶指针][堆空间] */
 
-    struct { const char *name; int label; int nparams; } funcs[NC_MAX_FUNCS];
-    int nfuncs;
+    NCFunc *funcs; int nfuncs;
     int helper_pi, helper_ps, helper_base;
     int h_fn[16]; /* 各 maz_helper_code 函数入口标签, 索引为 MH_* 枚举 */
 
-    struct { const char *name; int off; VarType type; } locals[NC_MAX_LOCALS];
-    int nlocals;
+    NCLocal *locals; int nlocals;
     int next_slot;   /* 下一个可用栈槽号(从1起); 字符串变量占2槽 */
     int push_depth;
     int break_stack[NC_MAX_LOOPDEPTH], cont_stack[NC_MAX_LOOPDEPTH];
     int loop_depth;
-    struct { const char *name; int label; } goto_labels[NC_MAX_LABELS];
-    int ngoto;
+    NCGoto *goto_labels; int ngoto;
     int reject_goto;   /* WASM: 不支持任意跳转 */
     int goto_seen;
 } NC;
@@ -115,6 +117,23 @@ static void nc_init(NC *c, int is_pe, uint64_t code_addr) {
     memset(c, 0, sizeof(NC));
     ncb_init(&c->code); ncb_init(&c->data);
     c->is_pe = is_pe; c->code_addr = code_addr;
+    /* 内部表堆分配: 提高上限不会撑爆调用栈 (GUI/CLI 均可安全调用) */
+    c->fix = (NCFix *)calloc(NC_MAX_FIX, sizeof(NCFix));
+    c->label_pos = (size_t *)calloc(NC_MAX_LABELS, sizeof(size_t));
+    c->strs = (NCStr *)calloc(NC_MAX_STRS, sizeof(NCStr));
+    c->funcs = (NCFunc *)calloc(NC_MAX_FUNCS, sizeof(NCFunc));
+    c->locals = (NCLocal *)calloc(NC_MAX_LOCALS, sizeof(NCLocal));
+    c->goto_labels = (NCGoto *)calloc(NC_MAX_LABELS, sizeof(NCGoto));
+    if (!c->fix || !c->label_pos || !c->strs || !c->funcs || !c->locals || !c->goto_labels) {
+        fprintf(stderr, "maz_native: OOM\n"); exit(1);
+    }
+}
+/* 释放内部表; 成功路径上 code/data 的所有权已转交调用方, 用 keep_buf=0 一并释放 */
+static void nc_free(NC *c, int keep_buf) {
+    free(c->fix); free(c->label_pos); free(c->strs);
+    free(c->funcs); free(c->locals); free(c->goto_labels);
+    if (!keep_buf) { free(c->code.buf); free(c->data.buf); }
+    memset(c, 0, sizeof(NC));
 }
 static int nc_new_label(NC *c) {
     if (c->nlabels >= NC_MAX_LABELS) return -1;
@@ -1044,25 +1063,31 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         for (int i = 0; i < c->nfuncs; i++)
             if (strcmp(c->funcs[i].name, e->u.call.name) == 0) { fi = i; break; }
         if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
-        int n = e->u.call.argc;
-        if (c->is_pe && n > 4) { snprintf(err, errsz, "Windows ABI 的传参窗口只有 4 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
-        if (!c->is_pe && n > 6) { snprintf(err, errsz, "SysV ABI 的传参窗口只有 6 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
+        Stmt *fs = c->funcs[fi].stmt;
+        int nslots = c->funcs[fi].narg_slots;
+        if (c->is_pe && nslots > 4) { snprintf(err, errsz, "Windows ABI 的传参窗口只有 4 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
+        if (!c->is_pe && nslots > 6) { snprintf(err, errsz, "SysV ABI 的传参窗口只有 6 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
+        /* 按形参槽展开: txt/docx 占 2 槽 (ptr, len), 其余占 1 槽; 先全部求值压栈再逆序装入参数寄存器 */
+        for (int i = 0; i < e->u.call.argc; i++) {
+            VarType pt = (i < fs->u.func.param_count) ? fs->u.func.params[i].ts.type : TYPE_UNKNOWN;
+            if (nc_is_strtype(pt)) {
+                if (ng_str_expr(c, e->u.call.args[i], err, errsz)) return 1; /* rax=ptr, rdx=len */
+                x_push(c, X_RAX); c->push_depth++;
+                x_push(c, X_RDX); c->push_depth++;
+            } else {
+                if (ng_expr(c, e->u.call.args[i], err, errsz)) return 1;
+                x_push(c, X_RAX); c->push_depth++;
+            }
+        }
         if (c->is_pe) {
             static const int wregs[4] = { X_RCX, X_RDX, X_R8, X_R9 };
-            for (int i = 0; i < n; i++) {
-                if (ng_expr(c, e->u.call.args[i], err, errsz)) return 1;
-                x_mov_r64_r64(c, wregs[i], X_RAX);
-            }
+            for (int i = nslots - 1; i >= 0; i--) { x_pop(c, wregs[i]); c->push_depth--; }
             ng_call_pad(c, 1);
             x_call_label(c, c->funcs[fi].label);
             ng_call_unpad(c, 1);
         } else {
             static const int lregs[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
-            for (int i = 0; i < n; i++) {
-                if (ng_expr(c, e->u.call.args[i], err, errsz)) return 1;
-                x_push(c, X_RAX); c->push_depth++;
-            }
-            for (int i = n - 1; i >= 0; i--) { x_pop(c, lregs[i]); c->push_depth--; }
+            for (int i = nslots - 1; i >= 0; i--) { x_pop(c, lregs[i]); c->push_depth--; }
             ng_call_pad(c, 0);
             x_call_label(c, c->funcs[fi].label);
             ng_call_unpad(c, 0);
@@ -1451,12 +1476,25 @@ static int nc_prepare(NC *c, Stmt *prog, char *err, int errsz) {
             if (c->nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数太多, 编译器小姐的通讯录爆了"); return 1; }
             for (int i = 0; i < s->u.func.param_count; i++)
                 if (!nc_type_ok(s->u.func.params[i].ts.type) && s->u.func.params[i].ts.type != TYPE_UNKNOWN) {
-                    snprintf(err, errsz, "函数 %s 的参数不是整数, 直译后端只会搬整数 → 走 C 模式 (备选)", s->u.func.name);
+                    snprintf(err, errsz, "函数 %s 的参数类型直译后端不认识 (结构体等暂不支持) → 走 C 模式 (备选)", s->u.func.name);
                     return 1;
                 }
+            if (nc_is_strtype(s->u.func.ret_type.type)) {
+                snprintf(err, errsz, "函数 %s 返回字符串直译后端玩不转 (多值返回太绕) → 走 C 模式 (备选)", s->u.func.name);
+                return 1;
+            }
+            int slots = 0;
+            for (int i = 0; i < s->u.func.param_count; i++)
+                slots += nc_is_strtype(s->u.func.params[i].ts.type) ? 2 : 1;
+            if (!c->reject_goto && slots > (c->is_pe ? 4 : 6)) {
+                snprintf(err, errsz, "函数 %s 的参数槽太多, 寄存器窗口坐不下 → 走 C 模式 (备选)", s->u.func.name);
+                return 1;
+            }
             c->funcs[c->nfuncs].name = s->u.func.name;
             c->funcs[c->nfuncs].label = nc_new_label(c);
             c->funcs[c->nfuncs].nparams = s->u.func.param_count;
+            c->funcs[c->nfuncs].narg_slots = slots;
+            c->funcs[c->nfuncs].stmt = s;
             c->nfuncs++;
         }
     }
@@ -1476,7 +1514,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
     NC c;
     int is_pe = (kind == MAZ_NATIVE_PE);
     nc_init(&c, is_pe, is_pe ? NC_PE_CODE_ADDR : NC_ELF_CODE_ADDR);
-    if (nc_prepare(&c, prog, err, errsz)) return 1;
+    if (nc_prepare(&c, prog, err, errsz)) { nc_free(&c, 0); return 1; }
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) nc_collect_stmt_one(&c, s->u.func.body);
         else if (s->type == STMT_MAIN) nc_collect_stmt_one(&c, s->u.mainn.body);
@@ -1492,19 +1530,27 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
             size_t sub_pos;
             ng_prologue(&c, &sub_pos);
             int nparams = s->u.func.param_count;
-            /* 参数槽: 与局部变量一致, 放 rbp 负偏移 (正偏移会写进调用者栈帧!) */
+            /* 参数槽: 与局部变量一致, 放 rbp 负偏移 (正偏移会写进调用者栈帧!)
+             * txt/docx 形参占 2 槽 (ptr=off, len=off-8), 与调用侧展开一致 */
             c.nlocals = 0; c.next_slot = 0;
+            int slot = 0;
             for (int i = 0; i < nparams; i++) {
-                int idx = nl_add(&c, s->u.func.params[i].name, s->u.func.params[i].ts.type);
-                if (is_pe) {
-                    static const int wregs[4] = { X_RCX, X_RDX, X_R8, X_R9 };
-                    x_mov_rm64_r64(&c, X_RBP, c.locals[idx].off, wregs[i]);
-                } else {
-                    static const int lregs[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
-                    x_mov_rm64_r64(&c, X_RBP, c.locals[idx].off, lregs[i]);
+                VarType pt = s->u.func.params[i].ts.type;
+                int idx = nl_add(&c, s->u.func.params[i].name, pt);
+                int nsl = nc_is_strtype(pt) ? 2 : 1;
+                for (int k = 0; k < nsl; k++) {
+                    int32_t off = c.locals[idx].off - 8 * k;
+                    if (is_pe) {
+                        static const int wregs[4] = { X_RCX, X_RDX, X_R8, X_R9 };
+                        x_mov_rm64_r64(&c, X_RBP, off, wregs[slot + k]);
+                    } else {
+                        static const int lregs[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
+                        x_mov_rm64_r64(&c, X_RBP, off, lregs[slot + k]);
+                    }
                 }
+                slot += nsl;
             }
-            if (ng_stmt(&c, s->u.func.body, err, errsz)) return 1;
+            if (ng_stmt(&c, s->u.func.body, err, errsz)) { nc_free(&c, 0); return 1; }
             ncb_put8(&c.code, 0x31); ncb_put8(&c.code, 0xC0);
             x_ret_like(&c);
             int frame = (c.next_slot * 8 + 15) & ~15;
@@ -1515,7 +1561,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
             c.nlocals = 0; c.next_slot = 0; c.push_depth = 0; c.loop_depth = 0; c.ngoto = 0;
             size_t sub_pos;
             ng_prologue(&c, &sub_pos);
-            if (ng_stmt(&c, s->u.mainn.body, err, errsz)) return 1;
+            if (ng_stmt(&c, s->u.mainn.body, err, errsz)) { nc_free(&c, 0); return 1; }
             ncb_put8(&c.code, 0x31); ncb_put8(&c.code, 0xC0);
             x_ret_like(&c);
             int frame = (c.next_slot * 8 + 15) & ~15;
@@ -1538,9 +1584,10 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
 
     if (c.code.len > NC_MAX_CODE_SIZE) {
         snprintf(err, errsz, "代码超过 %dKB, 直译后端的胃装不下了 → 走 C 模式 (备选)", NC_MAX_CODE_SIZE / 1024);
-        return 1;
+        nc_free(&c, 0); return 1;
     }
     *code = c.code; *data = c.data;
+    nc_free(&c, 1); /* code/data 所有权已转移, 仅释放内部表 */
     return 0;
 }
 
@@ -1674,8 +1721,15 @@ typedef struct {
     NCBuf w;                     /* 整个模块 */
     const char *strs[NC_MAX_STRS]; int str_off[NC_MAX_STRS]; int nstrs;
     int data_len;
-    struct { const char *name; int nparams; int fidx; } funcs[NC_MAX_FUNCS];
+    struct {
+        const char *name;
+        int nparams;      /* MAZ 形参个数 */
+        int nparam_slots; /* 展开后的 WASM 参数槽数 (txt/docx 占 2) */
+        int fidx;         /* WASM 函数索引 */
+        Stmt *stmt;       /* 指向 STMT_FUNCTION, 供查参数/返回类型 */
+    } funcs[NC_MAX_FUNCS];
     int nfuncs;
+    VarType cur_ret_type; /* 当前生成函数的返回类型 */
     struct { const char *name; int idx; VarType type; } locals[NC_MAX_LOCALS];
     int nlocals;
     int next_slot;   /* 逻辑槽号; 字符串变量占2个, 代码生成前重排为真实 local 索引 */
@@ -1781,14 +1835,15 @@ static void nw_collect_locals(NW *w, Stmt *s) {
     }
 }
 static int nw_collect_locals_stmt(NW *w, Stmt *s) { nw_collect_locals(w, s); return 0; }
-/* 重排 locals[i].idx: 参数(0..nparams-1)保持 i64; 其余 i64 组紧随, f64 组在最后 */
-static void nw_finalize_locals(NW *w, int nparams) {
-    int ni = nparams, nf = 0;
+/* 重排 locals[i].idx: 参数占 0..nparam_slots-1 (按类型分布);
+ * 其余 i64 组紧随, f64 组在最后. nparams 为形参个数 (locals 数组下标起点) */
+static void nw_finalize_locals(NW *w, int nparams, int nparam_slots) {
+    int ni = nparam_slots, nf = 0;
     for (int i = nparams; i < w->nlocals; i++) {
         if (nc_is_f64(w->locals[i].type)) nf++;
         else ni += nc_is_strtype(w->locals[i].type) ? 2 : 1;
     }
-    int i64_next = nparams, f64_next = ni;
+    int i64_next = nparam_slots, f64_next = ni;
     for (int i = nparams; i < w->nlocals; i++) {
         if (nc_is_f64(w->locals[i].type)) w->locals[i].idx = f64_next++;
         else {
@@ -1796,9 +1851,12 @@ static void nw_finalize_locals(NW *w, int nparams) {
             i64_next += nc_is_strtype(w->locals[i].type) ? 2 : 1;
         }
     }
-    w->i64_count = i64_next - nparams;
+    w->i64_count = i64_next - nparam_slots;
     w->f64_count = nf;
 }
+/* WASM 值类型 (0x7E=i64, 0x7C=f64); txt/docx 展开为 2 个 i64 槽 (ptr,len) */
+static uint32_t nw_valtype(VarType t) { return nc_is_f64(t) ? 0x7C : 0x7E; }
+static int nw_param_slots(VarType t) { return nc_is_strtype(t) ? 2 : 1; }
 /* WASM: 按 VarType 对栈顶 i64 值做符号/零扩展（模拟固定宽度读取）。
  * s8/s16/s32: i64.extend8_s/16_s/32_s (0xC0/0xC1/0xC2)
  * u8/u16/u32: i64.and 掩码 */
@@ -2294,8 +2352,19 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         }
         int fi = nw_find_func(w, e->u.call.name);
         if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
-        for (int i = 0; i < e->u.call.argc; i++)
-            if (nw_expr(w, e->u.call.args[i], err, errsz)) return 1;
+        Stmt *fs = w->funcs[fi].stmt;
+        for (int i = 0; i < e->u.call.argc; i++) {
+            VarType pt = (i < fs->u.func.param_count) ? fs->u.func.params[i].ts.type : TYPE_UNKNOWN;
+            Expr *arg = e->u.call.args[i];
+            if (nc_is_strtype(pt)) {
+                if (nw_str_expr(w, arg, err, errsz)) return 1; /* ptr, len 两个 i64 槽 */
+            } else if (nc_is_f64(pt)) {
+                if (nw_f64_operand(w, arg, err, errsz)) return 1; /* f64 (整数实参自动 convert) */
+            } else {
+                if (nw_expr(w, arg, err, errsz)) return 1;
+                if (nw_is_f64(arg)) wi_op(&w->w, 0xAA); /* i64.trunc_f64_s: f64 实参塞进整数形参 */
+            }
+        }
         wi_call(&w->w, (uint32_t)w->funcs[fi].fidx);
         return 0;
     }
@@ -2407,8 +2476,16 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             snprintf(err, errsz, "WASM 后端玩不转指针解引用赋值 → 走 C 模式 (备选)");
             return 1;
         case STMT_RETURN:
-            if (s->u.ret.value) { if (nw_expr(w, s->u.ret.value, err, errsz)) return 1; }
-            else { ncb_put8(&w->w, 0x42); w_s64(&w->w, 0); }
+            if (nc_is_f64(w->cur_ret_type)) {
+                /* 返回 f64: 整数表达式自动 convert, 无返回值补 0.0 */
+                if (s->u.ret.value) { if (nw_f64_operand(w, s->u.ret.value, err, errsz)) return 1; }
+                else w_f64_0(&w->w);
+            } else {
+                if (s->u.ret.value) {
+                    if (nw_expr(w, s->u.ret.value, err, errsz)) return 1;
+                    if (nw_is_f64(s->u.ret.value)) wi_op(&w->w, 0xAA); /* i64.trunc_f64_s */
+                } else wi_i64c(&w->w, 0);
+            }
             ncb_put8(&w->w, 0x0F); /* return */
             break;
         case STMT_OUT:
@@ -2551,15 +2628,25 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     {
         NC c; nc_init(&c, 0, 0);
         c.reject_goto = 1;
-        if (nc_prepare(&c, prog, err, errsz)) return 1;
-        free(c.code.buf); free(c.data.buf);
+        int rc = nc_prepare(&c, prog, err, errsz);
+        nc_free(&c, 0);
+        if (rc) return 1;
     }
-    /* 登记函数 */
+    /* 登记函数 (含参数槽数/返回类型) */
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
             if (w.nfuncs >= NC_MAX_FUNCS) { snprintf(err, errsz, "函数太多, 编译器小姐的通讯录爆了"); return 1; }
+            if (nc_is_strtype(s->u.func.ret_type.type)) {
+                snprintf(err, errsz, "WASM 后端玩不转返回字符串的函数 (多值返回太绕) → 走 C 模式 (备选)");
+                return 1;
+            }
+            int slots = 0;
+            for (int i = 0; i < s->u.func.param_count; i++)
+                slots += nw_param_slots(s->u.func.params[i].ts.type);
             w.funcs[w.nfuncs].name = s->u.func.name;
             w.funcs[w.nfuncs].nparams = s->u.func.param_count;
+            w.funcs[w.nfuncs].nparam_slots = slots;
+            w.funcs[w.nfuncs].stmt = s;
             w.funcs[w.nfuncs].fidx = NW_IMPORTS + WH_COUNT + w.nfuncs;
             w.nfuncs++;
         }
@@ -2577,7 +2664,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     /* type section (id 1) */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec, 22); /* 0..21 */
+        w_u32(&sec, 22 + w.nfuncs); /* 0..21 预定义 + 每个用户函数一个类型 (22+fi) */
         ncb_put8(&sec,0x60); w_u32(&sec,1); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 0 (i64)->() */
         ncb_put8(&sec,0x60); w_u32(&sec,2); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 1 (i64,i64)->() print_str */
         ncb_put8(&sec,0x60); w_u32(&sec,0); w_u32(&sec,0); /* 2 ()->() */
@@ -2602,6 +2689,18 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         ncb_put8(&sec,0x60); w_u32(&sec,4); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
         /* 21: (i64,i64,i64,i64)->i64 (重复, 供 str_cmp 使用) */
         ncb_put8(&sec,0x60); w_u32(&sec,4); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
+        /* 22+fi: 用户函数按形参类型生成的签名 (txt/docx 展开为两个 i64, double 为 f64) */
+        for (int i = 0; i < w.nfuncs; i++) {
+            Stmt *fs = w.funcs[i].stmt;
+            ncb_put8(&sec, 0x60);
+            w_u32(&sec, (uint32_t)w.funcs[i].nparam_slots);
+            for (int j = 0; j < fs->u.func.param_count; j++) {
+                VarType pt = fs->u.func.params[j].ts.type;
+                uint32_t vt = nw_valtype(pt);
+                for (int k = 0; k < nw_param_slots(pt); k++) ncb_put8(&sec, vt);
+            }
+            w_u32(&sec, 1); ncb_put8(&sec, nw_valtype(fs->u.func.ret_type.type));
+        }
         ncb_put8(wasm,1); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
@@ -2628,7 +2727,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,(uint32_t)(WH_COUNT + w.nfuncs + 2));
         for (int i = 0; i < WH_COUNT; i++) w_u32(&sec, htype[i]);
-        for (int i = 0; i < w.nfuncs; i++) w_u32(&sec, (uint32_t)w_type_for(w.funcs[i].nparams));
+        for (int i = 0; i < w.nfuncs; i++) w_u32(&sec, (uint32_t)(22 + i));
         w_u32(&sec, 15); /* main: ()->i64 */
         w_u32(&sec, 10); /* wrapper: ()->i32 */
         ncb_put8(wasm,3); w_u32(wasm,(uint32_t)sec.len);
@@ -2677,20 +2776,27 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         for (Stmt *s = prog; s; s = s->next) {
             if (s->type != STMT_FUNCTION) continue;
             w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
+            w.cur_ret_type = s->u.func.ret_type.type;
+            int pslot = 0;
             for (int i = 0; i < s->u.func.param_count; i++) {
                 if (w.nlocals >= NC_MAX_LOCALS) break;
+                VarType pt = s->u.func.params[i].ts.type;
                 w.locals[w.nlocals].name = s->u.func.params[i].name;
-                w.locals[w.nlocals].idx = i; /* 参数保持 i64 索引 */
-                w.locals[w.nlocals].type = s->u.func.params[i].ts.type;
+                w.locals[w.nlocals].idx = pslot; /* 参数槽位按类型分布 (txt 占 2, double 占 1 f64) */
+                w.locals[w.nlocals].type = pt;
+                pslot += nw_param_slots(pt);
                 w.nlocals++;
             }
             nw_collect_locals(&w, s->u.func.body);
-            nw_finalize_locals(&w, s->u.func.param_count);
+            nw_finalize_locals(&w, s->u.func.param_count, pslot);
             NCBuf body; ncb_init(&body);
             NCBuf codebody; ncb_init(&codebody);
             NCBuf saved = w.w; w.w = codebody;
             int rc = nw_stmt(&w, s->u.func.body, err, errsz);
-            if (!rc) { wi_i64c(&w.w, 0); wi_op(&w.w, 0x0B); }
+            if (!rc) {
+                if (nc_is_f64(w.cur_ret_type)) w_f64_0(&w.w); else wi_i64c(&w.w, 0);
+                wi_op(&w.w, 0x0B);
+            }
             codebody = w.w; w.w = saved;
             if (rc) { free(body.buf); free(codebody.buf); free(sec.buf); return 1; }
             nw_emit_user_locals(&body, w.i64_count, w.f64_count);
@@ -2705,8 +2811,9 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
                 if (s->type != STMT_MAIN) continue;
                 done = 1;
                 w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
+                w.cur_ret_type = TYPE_INT; /* main 固定返回 i64 */
                 nw_collect_locals(&w, s->u.mainn.body);
-                nw_finalize_locals(&w, 0);
+                nw_finalize_locals(&w, 0, 0);
                 NCBuf body; ncb_init(&body);
                 NCBuf codebody; ncb_init(&codebody);
                 NCBuf saved = w.w; w.w = codebody;
