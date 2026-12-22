@@ -1730,6 +1730,10 @@ typedef struct {
     } funcs[NC_MAX_FUNCS];
     int nfuncs;
     VarType cur_ret_type; /* 当前生成函数的返回类型 */
+    int frame_mode;       /* 当前函数含指针操作 → 局部变量放线性内存帧 (有地址) */
+    int frame_size;       /* 帧字节数 */
+    int mem_size;         /* 线性内存总字节数 (= 页数 * 65536) */
+    int base_local, saved_local, tmp_local; /* 帧模式下附加 local: 帧基(i32)/旧sp(i32)/暂存(i64) */
     struct { const char *name; int idx; VarType type; } locals[NC_MAX_LOCALS];
     int nlocals;
     int next_slot;   /* 逻辑槽号; 字符串变量占2个, 代码生成前重排为真实 local 索引 */
@@ -1795,12 +1799,18 @@ static int nw_find_func(NW *w, const char *name) {
 }
 static int nw_local(NW *w, const char *name, VarType type) {
     for (int i = 0; i < w->nlocals; i++)
-        if (strcmp(w->locals[i].name, name) == 0) return i; /* 返回数组下标; 槽号用 locals[idx].idx */
+        if (strcmp(w->locals[i].name, name) == 0) return i; /* 返回数组下标; 槽号/帧偏移用 locals[idx].idx */
     if (w->nlocals >= NC_MAX_LOCALS) return -1;
     w->locals[w->nlocals].name = name;
-    w->locals[w->nlocals].idx = w->next_slot;
     w->locals[w->nlocals].type = type;
-    w->next_slot += (nc_is_strtype(type) || nc_is_f64(type)) ? 2 : 1;
+    if (w->frame_mode) {
+        /* 帧模式: idx 为帧内字节偏移 (8 字节对齐), str 占 16 字节 (ptr@off, len@off+8) */
+        w->locals[w->nlocals].idx = w->next_slot;
+        w->next_slot += nc_is_strtype(type) ? 16 : 8;
+    } else {
+        w->locals[w->nlocals].idx = w->next_slot;
+        w->next_slot += (nc_is_strtype(type) || nc_is_f64(type)) ? 2 : 1;
+    }
     return w->nlocals++;
 }
 /* 预扫描函数/块内所有局部变量, 使类型已知后再分配真实 local 索引 (i64 组在前, f64 组在后) */
@@ -1838,6 +1848,16 @@ static int nw_collect_locals_stmt(NW *w, Stmt *s) { nw_collect_locals(w, s); ret
 /* 重排 locals[i].idx: 参数占 0..nparam_slots-1 (按类型分布);
  * 其余 i64 组紧随, f64 组在最后. nparams 为形参个数 (locals 数组下标起点) */
 static void nw_finalize_locals(NW *w, int nparams, int nparam_slots) {
+    if (w->frame_mode) {
+        /* 帧模式: locals[i].idx 已是帧内字节偏移, 只需算帧大小;
+         * 附加 WASM local: base_local(i32), tmp_local(i64) 紧随参数槽之后 */
+        w->frame_size = (w->next_slot + 7) & ~7;
+        if (w->frame_size < 8) w->frame_size = 8;
+        w->base_local = nparam_slots;
+        w->tmp_local = nparam_slots + 1;
+        w->i64_count = 0; w->f64_count = 0;
+        return;
+    }
     int ni = nparam_slots, nf = 0;
     for (int i = nparams; i < w->nlocals; i++) {
         if (nc_is_f64(w->locals[i].type)) nf++;
@@ -1878,6 +1898,94 @@ static void nw_trunc_type(NW *w, VarType t) { nw_extend_type(w, t); }
 /* 类型索引: 0=(i64)->(), 1=(i32,i32)->(), 2=()->(), 3+k=(i64^k)->i64 (k=0..6), 10=()->i32 */
 static int w_type_for(int nparams) { return 3 + nparams; }
 
+/* ---- 指针函数预扫描: 仅含取地址/解引用的函数启用线性内存帧 ---- */
+static int nw_ptr_expr(Expr *e) {
+    if (!e) return 0;
+    switch (e->type) {
+    case EXPR_ADDRESSOF: case EXPR_DEREF: return 1;
+    case EXPR_UNARY: return nw_ptr_expr(e->u.unary.operand);
+    case EXPR_BINARY: return nw_ptr_expr(e->u.binary.left) || nw_ptr_expr(e->u.binary.right);
+    case EXPR_CALL: {
+        for (int i = 0; i < e->u.call.argc; i++)
+            if (nw_ptr_expr(e->u.call.args[i])) return 1;
+        return 0;
+    }
+    case EXPR_INDEX: return nw_ptr_expr(e->u.index.base) || nw_ptr_expr(e->u.index.index);
+    case EXPR_LEN: return nw_ptr_expr(e->u.len.expr);
+    default: return 0;
+    }
+}
+static int nw_ptr_stmt(Stmt *s) {
+    for (; s; s = s->next) {
+        if (!s) break;
+        switch (s->type) {
+        case STMT_DEREF_ASSIGN: return 1;
+        case STMT_ASSIGN: if (nw_ptr_expr(s->u.assign.value)) return 1; break;
+        case STMT_INDEX_ASSIGN:
+            if (nw_ptr_expr(s->u.index_assign.index) || nw_ptr_expr(s->u.index_assign.value)) return 1;
+            break;
+        case STMT_RETURN: if (nw_ptr_expr(s->u.ret.value)) return 1; break;
+        case STMT_OUT:
+            for (int i = 0; i < s->u.out.count; i++)
+                if (s->u.out.items[i].kind == OUT_EXPR && nw_ptr_expr(s->u.out.items[i].expr)) return 1;
+            break;
+        case STMT_IF:
+            if (nw_ptr_expr(s->u.iff.cond) || nw_ptr_stmt(s->u.iff.body) || nw_ptr_stmt(s->u.iff.else_body)) return 1;
+            break;
+        case STMT_WHILE:
+            if (nw_ptr_expr(s->u.whil.cond) || nw_ptr_stmt(s->u.whil.body)) return 1;
+            break;
+        case STMT_FOR:
+            if (nw_ptr_stmt(s->u.forr.init) || nw_ptr_expr(s->u.forr.cond) ||
+                nw_ptr_stmt(s->u.forr.step) || nw_ptr_stmt(s->u.forr.body)) return 1;
+            break;
+        case STMT_EXPR: if (nw_ptr_expr(s->u.expr.expr)) return 1; break;
+        case STMT_BLOCK: if (nw_ptr_stmt(s->u.block.body)) return 1; break;
+        default: break;
+        }
+    }
+    return 0;
+}
+#define NW_FRAME_PTR_GLOBAL 3  /* i32 mutable: 帧栈指针, 初值=内存顶, 向下增长 */
+
+/* ---- 帧模式变量访问 (所有槽以 64 位位模式存储, f64 借 reinterpret 互转) ---- */
+/* 读帧槽 → 栈顶 i64 值 */
+static void nw_fload(NW *w, uint32_t off) {
+    wi_get(&w->w, (uint32_t)w->base_local);
+    ncb_put8(&w->w, 0x29); w_u32(&w->w, 3); w_u32(&w->w, off); /* i64.load align=3 offset=off */
+}
+/* 写帧槽: 栈顶为值, 借 tmp_local 中转构造 [addr, val] 顺序 */
+static void nw_fstore(NW *w, uint32_t off) {
+    wi_set(&w->w, (uint32_t)w->tmp_local);
+    wi_get(&w->w, (uint32_t)w->base_local);
+    wi_get(&w->w, (uint32_t)w->tmp_local);
+    ncb_put8(&w->w, 0x37); w_u32(&w->w, 3); w_u32(&w->w, off); /* i64.store align=3 offset=off */
+}
+/* 序言: 分配帧并保存帧基; 尾声: 归还帧 (不影响栈顶返回值) */
+static void nw_frame_enter(NW *w) {
+    wi_gget(&w->w, NW_FRAME_PTR_GLOBAL);
+    wi_i32c(&w->w, w->frame_size);
+    wi_op(&w->w, 0x6B); /* i32.sub */
+    wi_tee(&w->w, (uint32_t)w->base_local);
+    wi_gset(&w->w, NW_FRAME_PTR_GLOBAL);
+}
+static void nw_frame_leave(NW *w) {
+    wi_get(&w->w, (uint32_t)w->base_local);
+    wi_i32c(&w->w, w->frame_size);
+    wi_op(&w->w, 0x6A); /* i32.add */
+    wi_gset(&w->w, NW_FRAME_PTR_GLOBAL);
+}
+/* 统一局部变量读写: 帧模式走内存槽, 普通模式走 WASM local.
+ * slot=0 为主槽, slot=1 为字符串 len 的次槽 (普通模式 li+1, 帧模式 off+8) */
+static void nw_vget(NW *w, int idx, int slot) {
+    if (w->frame_mode) nw_fload(w, (uint32_t)(w->locals[idx].idx + slot * 8));
+    else wi_get(&w->w, (uint32_t)(w->locals[idx].idx + slot));
+}
+static void nw_vset(NW *w, int idx, int slot) {
+    if (w->frame_mode) nw_fstore(w, (uint32_t)(w->locals[idx].idx + slot * 8));
+    else wi_set(&w->w, (uint32_t)(w->locals[idx].idx + slot));
+}
+
 /* ========== WASM 运行时 helper 字节码 ==========
  * 全部内部函数索引 NW_HBASE + WH_*, 指针/长度用 i64 表示, 线性内存地址用 i32.wrap_i64.
  * global 0: heap_ptr (i32, mutable); global 1: last_len (i64, mutable) */
@@ -1893,6 +2001,12 @@ static void nw_emit_user_locals(NCBuf *b, int n_i64, int n_f64) {
     w_u32(b, (uint32_t)groups);
     if (n_i64 > 0) { w_u32(b, (uint32_t)n_i64); ncb_put8(b, 0x7E); }
     if (n_f64 > 0) { w_u32(b, (uint32_t)n_f64); ncb_put8(b, 0x7C); }
+}
+/* 帧模式的 locals: 1 x i32 (base_local) + 1 x i64 (tmp_local), 位于参数槽之后 */
+static void nw_emit_frame_locals(NCBuf *b) {
+    w_u32(b, 2);
+    w_u32(b, 1); ncb_put8(b, 0x7F); /* i32: base_local */
+    w_u32(b, 1); ncb_put8(b, 0x7E); /* i64: tmp_local */
 }
 /* 追加一个 helper 函数体 (含 locals 声明与 end), 并写入外层 code section sec.
  * WASM locals 索引: 参数占 0..nparams-1, 声明的 locals 紧随其后. */
@@ -2086,8 +2200,8 @@ static int nw_str_expr(NW *w, Expr *e, char *err, int errsz) {
             snprintf(err, errsz, "变量 '%s' 不是字符串, 字符串helper表示无能为力", e->u.ident.name);
             return 1;
         }
-        wi_get(&w->w, (uint32_t)w->locals[idx].idx);     /* ptr */
-        wi_get(&w->w, (uint32_t)(w->locals[idx].idx + 1)); /* len */
+        nw_vget(w, idx, 0); /* ptr */
+        nw_vget(w, idx, 1); /* len */
         return 0;
     }
     if (e->type == EXPR_BINARY && e->u.binary.op == TOK_PLUS) {
@@ -2189,7 +2303,12 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     case EXPR_IDENT: {
         int idx = nw_local(w, e->u.ident.name, e->value_type);
         if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
-        wi_get(&w->w, (uint32_t)w->locals[idx].idx);
+        if (w->frame_mode && nc_is_f64(w->locals[idx].type)) {
+            nw_vget(w, idx, 0);
+            wi_op(&w->w, 0xBF); /* f64.reinterpret_i64: 帧槽按 64 位位模式存 double */
+            return 0;
+        }
+        nw_vget(w, idx, 0);
         if (!nc_is_f64(w->locals[idx].type)) nw_extend_type(w, w->locals[idx].type);
         return 0;
     }
@@ -2220,10 +2339,39 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         }
         return 0;
     }
-    case EXPR_ADDRESSOF:
-    case EXPR_DEREF:
-        snprintf(err, errsz, "WASM 后端玩不转指针取地址/解引用 (locals 没有内存地址) → 走 C 模式 (备选)");
-        return 1;
+    case EXPR_ADDRESSOF: {
+        if (!w->frame_mode) { snprintf(err, errsz, "WASM 指针需要内存帧 (内部错误)"); return 1; }
+        int idx = -1;
+        for (int i = 0; i < w->nlocals; i++)
+            if (strcmp(w->locals[i].name, e->u.addr.name) == 0) { idx = i; break; }
+        if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (取地址时找不到人)", e->u.addr.name); return 1; }
+        wi_get(&w->w, (uint32_t)w->base_local); /* i32 当前帧基 */
+        wi_i32c(&w->w, w->locals[idx].idx);     /* 帧内偏移 */
+        wi_op(&w->w, 0x6A);                     /* i32.add → 线性内存地址 */
+        wi_op(&w->w, 0xAD);                     /* i64.extend_i32_u → i64 指针 */
+        return 0;
+    }
+    case EXPR_DEREF: {
+        if (nw_expr(w, e->u.deref.ptr, err, errsz)) return 1; /* i64 地址 */
+        wi_addr32(&w->w); /* i32.wrap_i64 */
+        VarType base = e->value_type;
+        if (base == TYPE_UNKNOWN || base == 0) base = e->ptr_base;
+        if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
+        if (nc_is_f64(base)) {
+            wi_i64load(&w->w, 0); wi_op(&w->w, 0xBF); /* i64.load + f64.reinterpret_i64 */
+            return 0;
+        }
+        int bits = nc_type_bits(base);
+        unsigned op = 0x29, align = 3; /* i64.load 默认 */
+        if (bits == 8 || bits == 16 || bits == 32) {
+            align = 0;
+            op = nc_type_unsigned(base)
+                ? (bits == 8 ? 0x31 : bits == 16 ? 0x33 : 0x35)
+                : (bits == 8 ? 0x30 : bits == 16 ? 0x32 : 0x34);
+        }
+        ncb_put8(&w->w, op); w_u32(&w->w, align); w_u32(&w->w, 0);
+        return 0;
+    }
     case EXPR_BINARY: {
         TokenType op = e->u.binary.op;
         /* 字符串比较 */
@@ -2417,15 +2565,16 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 VarType vt = s->u.create.vars[i].ts.type;
                 int idx = nw_local(w, s->u.create.vars[i].name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
-                uint32_t li = (uint32_t)w->locals[idx].idx;
                 if (vt == TYPE_BOX) {
                     wi_call(&w->w, NW_HBASE + WH_BOX_CREATE);
-                    wi_set(&w->w, li);
+                    nw_vset(w, idx, 0);
                 } else if (nc_is_strtype(vt)) {
-                    wi_i64c(&w->w, 0); wi_set(&w->w, li);
-                    wi_i64c(&w->w, 0); wi_set(&w->w, li + 1);
+                    wi_i64c(&w->w, 0); nw_vset(w, idx, 0);
+                    wi_i64c(&w->w, 0); nw_vset(w, idx, 1);
                 } else if (nc_is_f64(vt)) {
-                    w_f64_0(&w->w); wi_set(&w->w, li);
+                    if (w->frame_mode) wi_i64c(&w->w, 0); /* 0.0 的位模式即 0 */
+                    else w_f64_0(&w->w);
+                    nw_vset(w, idx, 0);
                 }
             }
             break;
@@ -2435,17 +2584,17 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             int idx = nw_local(w, s->u.assign.name, vt);
             if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
             Expr *val = s->u.assign.value;
-            uint32_t li = (uint32_t)w->locals[idx].idx;
             if (nc_is_strtype(w->locals[idx].type)) {
                 if (nw_str_expr(w, val, err, errsz)) return 1;
-                wi_set(&w->w, li + 1); wi_set(&w->w, li);
+                nw_vset(w, idx, 1); nw_vset(w, idx, 0);
             } else if (nc_is_f64(w->locals[idx].type)) {
                 if (nw_f64_operand(w, val, err, errsz)) return 1;
-                wi_set(&w->w, li);
+                if (w->frame_mode) wi_op(&w->w, 0xBD); /* i64.reinterpret_f64 */
+                nw_vset(w, idx, 0);
             } else {
                 if (nw_expr(w, val, err, errsz)) return 1;
                 if (!nw_is_f64(val)) nw_trunc_type(w, w->locals[idx].type);
-                wi_set(&w->w, li);
+                nw_vset(w, idx, 0);
             }
             break;
         }
@@ -2454,27 +2603,46 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < w->nlocals; i++)
                 if (strcmp(w->locals[i].name, s->u.index_assign.name) == 0) { idx = i; break; }
             if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (索引赋值找不到人)", s->u.index_assign.name); return 1; }
-            uint32_t li = (uint32_t)w->locals[idx].idx;
             if (w->locals[idx].type == TYPE_BOX) {
-                wi_get(&w->w, li);
+                nw_vget(w, idx, 0);
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
                 wi_call(&w->w, NW_HBASE + WH_BOX_SET);
             } else if (nc_is_strtype(w->locals[idx].type)) {
-                wi_get(&w->w, li); wi_get(&w->w, li + 1);
+                nw_vget(w, idx, 0); nw_vget(w, idx, 1);
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
                 wi_call(&w->w, NW_HBASE + WH_STR_SET_AT);
-                wi_gget(&w->w, 1); wi_set(&w->w, li + 1); wi_set(&w->w, li);
+                wi_gget(&w->w, 1); nw_vset(w, idx, 1); nw_vset(w, idx, 0);
             } else {
                 snprintf(err, errsz, "这个类型不支持下标赋值 (编译器小姐耸了耸肩)");
                 return 1;
             }
             break;
         }
-        case STMT_DEREF_ASSIGN:
-            snprintf(err, errsz, "WASM 后端玩不转指针解引用赋值 → 走 C 模式 (备选)");
-            return 1;
+        case STMT_DEREF_ASSIGN: {
+            /* *(type)(ptr) <== val: 地址先压栈, 再求值, 再 store (栈序 [addr, val]) */
+            if (nw_expr(w, s->u.deref_assign.ptr, err, errsz)) return 1;
+            wi_addr32(&w->w); /* i32 地址 */
+            VarType base = s->u.deref_assign.explicit_base;
+            if (base == TYPE_UNKNOWN || base == 0) base = s->u.deref_assign.ptr->ptr_base;
+            if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
+            if (nc_is_f64(base)) {
+                if (nw_f64_operand(w, s->u.deref_assign.value, err, errsz)) return 1;
+                wi_op(&w->w, 0xBD); /* i64.reinterpret_f64 */
+                wi_i64store(&w->w, 0);
+            } else {
+                if (nw_expr(w, s->u.deref_assign.value, err, errsz)) return 1;
+                if (!nw_is_f64(s->u.deref_assign.value)) nw_trunc_type(w, base);
+                else wi_op(&w->w, 0xAA); /* i64.trunc_f64_s */
+                int bits = nc_type_bits(base);
+                if (bits == 8) wi_u8store(&w->w, 0);       /* i64.store8  0x3C */
+                else if (bits == 16) { ncb_put8(&w->w, 0x3D); w_u32(&w->w, 1); w_u32(&w->w, 0); }
+                else if (bits == 32) { ncb_put8(&w->w, 0x3E); w_u32(&w->w, 2); w_u32(&w->w, 0); }
+                else wi_i64store(&w->w, 0);
+            }
+            break;
+        }
         case STMT_RETURN:
             if (nc_is_f64(w->cur_ret_type)) {
                 /* 返回 f64: 整数表达式自动 convert, 无返回值补 0.0 */
@@ -2486,6 +2654,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                     if (nw_is_f64(s->u.ret.value)) wi_op(&w->w, 0xAA); /* i64.trunc_f64_s */
                 } else wi_i64c(&w->w, 0);
             }
+            if (w->frame_mode) nw_frame_leave(w); /* 归还帧栈, 不影响栈顶返回值 */
             ncb_put8(&w->w, 0x0F); /* return */
             break;
         case STMT_OUT:
@@ -2734,18 +2903,20 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
     /* memory section: 至少 2 页 (堆 64KB + 字符串常量) */
+    w.mem_size = (int)((((w.data_len + 131072) / 65536) + 1) * 65536);
     {
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,1);
         ncb_put8(&sec,0x00); /* 无上限 */
-        w_u32(&sec, (uint32_t)(((w.data_len + 131072) / 65536) + 1));
+        w_u32(&sec, (uint32_t)(w.mem_size / 65536));
         ncb_put8(wasm,5); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
-    /* global section: 0=heap_ptr(i32 mutable) 1=last_len(i64 mutable) 2=len_tmp(i64 mutable) */
+    /* global section: 0=heap_ptr(i32 mutable) 1=last_len(i64 mutable)
+     * 2=len_tmp(i64 mutable) 3=frame_ptr(i32 mutable, 帧栈从内存顶向下增长) */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec, 3);
+        w_u32(&sec, 4);
         ncb_put8(&sec, 0x7F); ncb_put8(&sec, 0x01); /* i32 mutable */
         /* 堆起点: 字符串常量区之后, 8 字节对齐且至少为 8 (避免与空串 ptr=0 冲突) */
         ncb_put8(&sec, 0x41); w_s64(&sec, (int64_t)(((w.data_len + 15) & ~7)));
@@ -2754,6 +2925,8 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         wi_i64c(&sec, 0); ncb_put8(&sec, 0x0B);
         ncb_put8(&sec, 0x7E); ncb_put8(&sec, 0x01); /* i64 mutable */
         wi_i64c(&sec, 0); ncb_put8(&sec, 0x0B);
+        ncb_put8(&sec, 0x7F); ncb_put8(&sec, 0x01); /* i32 mutable: frame_ptr */
+        wi_i32c(&sec, (int32_t)(w.mem_size - 16)); ncb_put8(&sec, 0x0B);
         ncb_put8(wasm,6); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
@@ -2777,13 +2950,15 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
             if (s->type != STMT_FUNCTION) continue;
             w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
             w.cur_ret_type = s->u.func.ret_type.type;
+            w.frame_mode = nw_ptr_stmt(s->u.func.body);
             int pslot = 0;
             for (int i = 0; i < s->u.func.param_count; i++) {
                 if (w.nlocals >= NC_MAX_LOCALS) break;
                 VarType pt = s->u.func.params[i].ts.type;
                 w.locals[w.nlocals].name = s->u.func.params[i].name;
-                w.locals[w.nlocals].idx = pslot; /* 参数槽位按类型分布 (txt 占 2, double 占 1 f64) */
+                w.locals[w.nlocals].idx = w.frame_mode ? w.next_slot : pslot;
                 w.locals[w.nlocals].type = pt;
+                w.next_slot += w.frame_mode ? (nc_is_strtype(pt) ? 16 : 8) : 0;
                 pslot += nw_param_slots(pt);
                 w.nlocals++;
             }
@@ -2792,14 +2967,32 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
             NCBuf body; ncb_init(&body);
             NCBuf codebody; ncb_init(&codebody);
             NCBuf saved = w.w; w.w = codebody;
-            int rc = nw_stmt(&w, s->u.func.body, err, errsz);
+            int rc = 0;
+            if (w.frame_mode) {
+                nw_frame_enter(&w);
+                /* 把 WASM 参数槽转存到帧槽 (帧模式局部变量全部按帧内字节偏移寻址) */
+                int src = 0;
+                for (int i = 0; i < s->u.func.param_count; i++) {
+                    VarType pt = s->u.func.params[i].ts.type;
+                    int nsl = nw_param_slots(pt);
+                    for (int k = 0; k < nsl; k++) {
+                        wi_get(&w.w, (uint32_t)(src + k));
+                        if (nc_is_f64(pt)) wi_op(&w.w, 0xBD); /* i64.reinterpret_f64 */
+                        nw_fstore(&w, (uint32_t)(w.locals[i].idx + k * 8));
+                    }
+                    src += nsl;
+                }
+            }
+            if (!rc) rc = nw_stmt(&w, s->u.func.body, err, errsz);
             if (!rc) {
+                if (w.frame_mode) nw_frame_leave(&w);
                 if (nc_is_f64(w.cur_ret_type)) w_f64_0(&w.w); else wi_i64c(&w.w, 0);
                 wi_op(&w.w, 0x0B);
             }
             codebody = w.w; w.w = saved;
             if (rc) { free(body.buf); free(codebody.buf); free(sec.buf); return 1; }
-            nw_emit_user_locals(&body, w.i64_count, w.f64_count);
+            if (w.frame_mode) nw_emit_frame_locals(&body);
+            else nw_emit_user_locals(&body, w.i64_count, w.f64_count);
             ncb_write(&body, codebody.buf, codebody.len);
             w_u32(&sec,(uint32_t)body.len); ncb_write(&sec,body.buf,body.len);
             free(body.buf); free(codebody.buf);
@@ -2812,16 +3005,22 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
                 done = 1;
                 w.nlocals = 0; w.next_slot = 0; w.loop_depth = 0; w.depth = 0;
                 w.cur_ret_type = TYPE_INT; /* main 固定返回 i64 */
+                w.frame_mode = nw_ptr_stmt(s->u.mainn.body);
                 nw_collect_locals(&w, s->u.mainn.body);
                 nw_finalize_locals(&w, 0, 0);
                 NCBuf body; ncb_init(&body);
                 NCBuf codebody; ncb_init(&codebody);
                 NCBuf saved = w.w; w.w = codebody;
+                if (w.frame_mode) nw_frame_enter(&w);
                 int rc = nw_stmt(&w, s->u.mainn.body, err, errsz);
-                if (!rc) { wi_i64c(&w.w, 0); wi_op(&w.w, 0x0B); }
+                if (!rc) {
+                    if (w.frame_mode) nw_frame_leave(&w);
+                    wi_i64c(&w.w, 0); wi_op(&w.w, 0x0B);
+                }
                 codebody = w.w; w.w = saved;
                 if (rc) { free(body.buf); free(codebody.buf); free(sec.buf); return 1; }
-                nw_emit_user_locals(&body, w.i64_count, w.f64_count);
+                if (w.frame_mode) nw_emit_frame_locals(&body);
+                else nw_emit_user_locals(&body, w.i64_count, w.f64_count);
                 ncb_write(&body, codebody.buf, codebody.len);
                 w_u32(&sec,(uint32_t)body.len); ncb_write(&sec,body.buf,body.len);
                 free(body.buf); free(codebody.buf);
