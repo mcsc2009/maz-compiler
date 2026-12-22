@@ -101,7 +101,7 @@ typedef struct {
 
     NCFunc *funcs; int nfuncs;
     int helper_pi, helper_ps, helper_base;
-    int h_fn[16]; /* 各 maz_helper_code 函数入口标签, 索引为 MH_* 枚举 */
+    int h_fn[32]; /* 各 maz_helper_code 函数入口标签, 索引为 MH_* 枚举 */
 
     NCLocal *locals; int nlocals;
     int next_slot;   /* 下一个可用栈槽号(从1起); 字符串变量占2槽 */
@@ -541,6 +541,11 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
         break;
     case STMT_EXPR: nc_collect_expr(c, s->u.expr.expr); break;
     case STMT_BLOCK: nc_collect_stmt(c, s->u.block.body); break;
+    case STMT_READFILE: nc_add_string(c, s->u.readfile.path); break;
+    case STMT_WRITEFILE:
+        nc_add_string(c, s->u.writefile.path);
+        nc_collect_expr(c, s->u.writefile.value);
+        break;
     default: break;
     }
 }
@@ -729,6 +734,16 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
             if (nc_check_stmt(c, s->u.block.body, err, errsz)) return 1;
             break;
         case STMT_BREAK: case STMT_CONTINUE: break;
+        case STMT_IN: case STMT_READFILE: case STMT_WRITEFILE:
+            if (c->is_pe) {
+                /* PE 直译后端只内嵌了 Linux syscall 版 I/O helper, 且无 Win32 实机验证;
+                 * 走已验证的 C 运行时 (scan/int/readfile/writefile), 保证正确性 */
+                snprintf(err, errsz, "Windows 目标的输入/文件 I/O 暂走 C 工具链 (备选), 编译器小姐不敢拿没验证过的 Win32 机器码糊弄你");
+                return 1;
+            }
+            if (s->type == STMT_WRITEFILE &&
+                nc_check_expr(c, s->u.writefile.value, err, errsz)) return 1;
+            break;
         case STMT_GOTO: case STMT_LABEL:
             if (c->reject_goto) {
                 snprintf(err, errsz, "WASM 后端不认识 -goto/标签 (它在异世界) → 走 C 模式 (备选)");
@@ -1261,6 +1276,82 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             }
             break;
         }
+        case STMT_IN: {
+            /* 目标变量类型: 已声明者沿用, 否则按类型推断默认为 txt */
+            int idx = nl_find(c, s->u.in.var);
+            VarType vt = idx >= 0 ? c->locals[idx].type : TYPE_TXT;
+            if (idx < 0) {
+                idx = nl_add(c, s->u.in.var, vt);
+                if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
+            }
+            if (nc_is_strtype(vt)) {
+                ng_call_h(c, MH_IDX_SCAN_STR); /* rax=ptr, rdx=len */
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8, X_RDX);
+            } else {
+                ng_call_h(c, MH_IDX_SCAN_INT); /* rax=int64 */
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+            }
+            break;
+        }
+        case STMT_READFILE: {
+            int si = nc_add_string(c, s->u.readfile.path);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            int idx = nl_find(c, s->u.readfile.var);
+            if (idx < 0) {
+                idx = nl_add(c, s->u.readfile.var, TYPE_TXT);
+                if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
+            }
+            x_mov_rax_imm64(c, c->strs[si].addr); x_mov_r64_r64(c, X_RDI, X_RAX);
+            x_mov_r_imm32(c, X_RSI, c->strs[si].len);
+            ng_call_h(c, MH_IDX_READFILE); /* rax=ptr, rdx=len */
+            if (nc_is_strtype(c->locals[idx].type)) {
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8, X_RDX);
+            } else {
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+            }
+            break;
+        }
+        case STMT_WRITEFILE: {
+            int si = nc_add_string(c, s->u.writefile.path);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            x_mov_rax_imm64(c, c->strs[si].addr);
+            x_push(c, X_RAX); c->push_depth++; /* [rsp+8] = path ptr */
+            x_mov_r_imm32(c, X_RAX, c->strs[si].len);
+            x_push(c, X_RAX); c->push_depth++; /* [rsp]   = path len */
+            Expr *ve = s->u.writefile.value;
+            VarType vt = ve ? ve->value_type : TYPE_UNKNOWN;
+            if (ve && (nc_is_strtype(vt) || ve->type == EXPR_STRING)) {
+                if (ng_str_expr(c, ve, err, errsz)) return 1; /* rax=ptr, rdx=len */
+            } else if (ve && (nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int))) {
+                if (ng_expr(c, ve, err, errsz)) return 1;
+                x_movq_xmm_rax(c, 0);
+                x_mov_rax_imm64(c, c->ftoa_buf_addr);
+                x_mov_r64_r64(c, X_RDI, X_RAX);
+                ng_call_h(c, MH_IDX_FTOA);
+                x_mov_r64_r64(c, X_RDX, X_RAX); /* len */
+                x_mov_rax_imm64(c, c->ftoa_buf_addr); /* ptr */
+            } else {
+                if (ng_expr(c, ve, err, errsz)) return 1;
+                x_push(c, X_RAX); c->push_depth++; /* 暂存整数值 */
+                x_mov_rax_imm64(c, c->itoa_buf_addr);
+                x_mov_r64_r64(c, X_RSI, X_RAX);
+                x_pop(c, X_RDI); c->push_depth--;
+                ng_call_h(c, MH_IDX_ITOA); /* rax=ptr, rdx=len */
+            }
+            /* 栈: [rsp]=path_len, [rsp+8]=path_ptr; 参数 rdi=path, rsi=plen, rdx=val, rcx=vlen */
+            x_push(c, X_RDX); c->push_depth++; /* vlen */
+            x_push(c, X_RAX); c->push_depth++; /* val ptr */
+            x_pop(c, X_RDI); c->push_depth--;  /* rdi = val ptr */
+            x_pop(c, X_RCX); c->push_depth--;  /* rcx = vlen */
+            x_pop(c, X_RSI); c->push_depth--;  /* rsi = path len */
+            x_pop(c, X_R8);  c->push_depth--;  /* r8  = path ptr */
+            x_mov_r64_r64(c, X_RDX, X_RDI);    /* rdx = val ptr */
+            x_mov_r64_r64(c, X_RDI, X_R8);     /* rdi = path ptr */
+            ng_call_h(c, MH_IDX_WRITEFILE);
+            break;
+        }
         case STMT_IF: {
             int else_l = nc_new_label(c), end_l = nc_new_label(c);
             if (ng_expr(c, s->u.iff.cond, err, errsz)) return 1;
@@ -1714,7 +1805,8 @@ enum {
     WH_BOX_CREATE, WH_BOX_LEN, WH_BOX_AT, WH_BOX_SET, WH_BOX_PUSH,
     WH_BOX_POP, WH_BOX_CLEAR, WH_COUNT
 };
-#define NW_IMPORTS 4   /* print_i64, print_str, newline, print_f64 */
+#define NW_IMPORTS 11  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
+                        * 7 writefile, 8 itoa, 9 ftoa, 10 filesize */
 #define NW_HBASE   NW_IMPORTS
 
 typedef struct {
@@ -1840,6 +1932,16 @@ static void nw_collect_locals(NW *w, Stmt *s) {
             nw_collect_locals(w, s->u.forr.body);
             break;
         case STMT_BLOCK: nw_collect_locals(w, s->u.block.body); break;
+        case STMT_IN: {
+            int ex = -1;
+            for (int i = 0; i < w->nlocals; i++)
+                if (strcmp(w->locals[i].name, s->u.in.var) == 0) { ex = i; break; }
+            if (ex < 0) nw_local(w, s->u.in.var, TYPE_TXT);
+            break;
+        }
+        case STMT_READFILE:
+            nw_local(w, s->u.readfile.var, TYPE_TXT);
+            break;
         default: break;
         }
     }
@@ -2620,6 +2722,83 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             }
             break;
         }
+        case STMT_IN: {
+            int idx = -1;
+            for (int i = 0; i < w->nlocals; i++)
+                if (strcmp(w->locals[i].name, s->u.in.var) == 0) { idx = i; break; }
+            VarType vt = idx >= 0 ? w->locals[idx].type : TYPE_TXT;
+            if (idx < 0) {
+                idx = nw_local(w, s->u.in.var, vt);
+                if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
+            }
+            if (nc_is_strtype(vt)) {
+                /* buf = WH_ALLOC(1024); len = scan_str(buf, 1024); g1=len,g2=buf → 变量 [ptr,len] */
+                wi_i64c(&w->w, 1024); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+                wi_gget(&w->w, 2); wi_i64c(&w->w, 1024); wi_call(&w->w, 4); /* len */
+                wi_gset(&w->w, 1);
+                wi_gget(&w->w, 2); nw_vset(w, idx, 0);
+                wi_gget(&w->w, 1); nw_vset(w, idx, 1);
+            } else {
+                wi_call(&w->w, 5); /* scan_int -> i64 */
+                nw_vset(w, idx, 0);
+            }
+            break;
+        }
+        case STMT_READFILE: {
+            int si = nw_add_string(w, s->u.readfile.path);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            int idx = -1;
+            for (int i = 0; i < w->nlocals; i++)
+                if (strcmp(w->locals[i].name, s->u.readfile.var) == 0) { idx = i; break; }
+            if (idx < 0) {
+                idx = nw_local(w, s->u.readfile.var, TYPE_TXT);
+                if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
+            }
+            /* size = filesize(path,plen) (宿主保证 >=0); g1=size
+             * buf = WH_ALLOC(size+1); g2=buf; len = readfile(path,plen,buf,size); g1=len */
+            wi_i64c(&w->w, w->str_off[si]);
+            wi_i64c(&w->w, (int64_t)strlen(s->u.readfile.path));
+            wi_call(&w->w, 10);
+            wi_gset(&w->w, 1);
+            wi_gget(&w->w, 1); wi_i64c(&w->w, 1); wi_op(&w->w, 0x7C); /* size+1 */
+            wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+            wi_i64c(&w->w, w->str_off[si]);
+            wi_i64c(&w->w, (int64_t)strlen(s->u.readfile.path));
+            wi_gget(&w->w, 2);
+            wi_gget(&w->w, 1);
+            wi_call(&w->w, 6);
+            wi_gset(&w->w, 1);
+            if (nc_is_strtype(w->locals[idx].type)) {
+                wi_gget(&w->w, 2); nw_vset(w, idx, 0);
+                wi_gget(&w->w, 1); nw_vset(w, idx, 1);
+            } else {
+                wi_gget(&w->w, 2); nw_vset(w, idx, 0);
+            }
+            break;
+        }
+        case STMT_WRITEFILE: {
+            int si = nw_add_string(w, s->u.writefile.path);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            /* 栈序: [path, plen, vptr, vlen] → writefile */
+            wi_i64c(&w->w, w->str_off[si]);
+            wi_i64c(&w->w, (int64_t)strlen(s->u.writefile.path));
+            Expr *ve = s->u.writefile.value;
+            VarType vt = ve ? ve->value_type : TYPE_UNKNOWN;
+            if (ve && (nc_is_strtype(vt) || ve->type == EXPR_STRING)) {
+                if (nw_str_expr(w, ve, err, errsz)) return 1; /* [vptr, vlen] */
+            } else {
+                /* 数值: 求值时栈上已有 [path, plen], WH_ALLOC/itoa/ftoa 不改栈高;
+                 * 转字符串写入 g2=ptr,g1=len, 再压 [vptr,vlen] */
+                if (nw_expr(w, ve, err, errsz)) return 1; /* val(f64 或 i64) */
+                wi_i64c(&w->w, 64); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+                wi_gget(&w->w, 2); wi_i64c(&w->w, 64);
+                wi_call(&w->w, (nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int)) ? 9 : 8);
+                wi_gset(&w->w, 1);
+                wi_gget(&w->w, 2); wi_gget(&w->w, 1);
+            }
+            wi_call(&w->w, 7); /* writefile(path,plen,val,vlen) */
+            break;
+        }
         case STMT_DEREF_ASSIGN: {
             /* *(type)(ptr) <== val: 地址先压栈, 再求值, 再 store (栈序 [addr, val]) */
             if (nw_expr(w, s->u.deref_assign.ptr, err, errsz)) return 1;
@@ -2782,6 +2961,11 @@ static int nw_collect_strings(NW *w, Stmt *s) {
         case STMT_BLOCK:
             if (nw_collect_strings(w, s->u.block.body)) return 1;
             break;
+        case STMT_READFILE: nw_add_string(w, s->u.readfile.path); break;
+        case STMT_WRITEFILE:
+            nw_add_string(w, s->u.writefile.path);
+            nw_collect_expr(w, s->u.writefile.value);
+            break;
         default: break;
         }
     }
@@ -2833,7 +3017,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     /* type section (id 1) */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec, 22 + w.nfuncs); /* 0..21 预定义 + 每个用户函数一个类型 (22+fi) */
+        w_u32(&sec, 27 + w.nfuncs); /* 0..21 预定义 + 22..26 I/O + 每个用户函数一个类型 (27+fi) */
         ncb_put8(&sec,0x60); w_u32(&sec,1); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 0 (i64)->() */
         ncb_put8(&sec,0x60); w_u32(&sec,2); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 1 (i64,i64)->() print_str */
         ncb_put8(&sec,0x60); w_u32(&sec,0); w_u32(&sec,0); /* 2 ()->() */
@@ -2858,7 +3042,21 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         ncb_put8(&sec,0x60); w_u32(&sec,4); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
         /* 21: (i64,i64,i64,i64)->i64 (重复, 供 str_cmp 使用) */
         ncb_put8(&sec,0x60); w_u32(&sec,4); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
-        /* 22+fi: 用户函数按形参类型生成的签名 (txt/docx 展开为两个 i64, double 为 f64) */
+        /* 22: (i64,i64,i64,i64)->()  writefile: path,plen,val,vlen */
+        ncb_put8(&sec,0x60); w_u32(&sec,4);
+        ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,0);
+        /* 23: (i64,i64)->i64  scan_str(buf,cap)->len */
+        ncb_put8(&sec,0x60); w_u32(&sec,2); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
+        /* 24: (i64,i64,i64,i64)->i64  readfile(path,plen,buf,cap)->len */
+        ncb_put8(&sec,0x60); w_u32(&sec,4);
+        ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
+        /* 25: (i64,i64,i64)->i64  itoa(val,buf,cap)->len */
+        ncb_put8(&sec,0x60); w_u32(&sec,3);
+        ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
+        /* 26: (f64,i64,i64)->i64  ftoa(val,buf,cap)->len */
+        ncb_put8(&sec,0x60); w_u32(&sec,3);
+        ncb_put8(&sec,0x7C); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
+        /* 27+fi: 用户函数按形参类型生成的签名 (txt/docx 展开为两个 i64, double 为 f64) */
         for (int i = 0; i < w.nfuncs; i++) {
             Stmt *fs = w.funcs[i].stmt;
             ncb_put8(&sec, 0x60);
@@ -2880,14 +3078,21 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
     static const uint32_t htype[WH_COUNT] = {
         12, 13, 13, 14, 13, 15, 12,  5, 18, 17, 16, 16
     };
-    /* import section: env.print_i64 / print_str / newline / print_f64 */
+    /* import section: 0..3 print; 4 scan_str, 5 scan_int, 6 readfile, 7 writefile, 8 itoa, 9 ftoa */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec,4);
+        w_u32(&sec,11);
         w_name(&sec,"env"); w_name(&sec,"print_i64"); ncb_put8(&sec,0x00); w_u32(&sec,0);
         w_name(&sec,"env"); w_name(&sec,"print_str"); ncb_put8(&sec,0x00); w_u32(&sec,1);
         w_name(&sec,"env"); w_name(&sec,"newline"); ncb_put8(&sec,0x00); w_u32(&sec,2);
         w_name(&sec,"env"); w_name(&sec,"print_f64"); ncb_put8(&sec,0x00); w_u32(&sec,11);
+        w_name(&sec,"env"); w_name(&sec,"scan_str");  ncb_put8(&sec,0x00); w_u32(&sec,23); /* (buf,cap)->len */
+        w_name(&sec,"env"); w_name(&sec,"scan_int");  ncb_put8(&sec,0x00); w_u32(&sec,15); /* ()->i64 */
+        w_name(&sec,"env"); w_name(&sec,"readfile");  ncb_put8(&sec,0x00); w_u32(&sec,24); /* (path,plen,buf,cap)->len */
+        w_name(&sec,"env"); w_name(&sec,"writefile"); ncb_put8(&sec,0x00); w_u32(&sec,22); /* (path,plen,val,vlen)->() */
+        w_name(&sec,"env"); w_name(&sec,"itoa");      ncb_put8(&sec,0x00); w_u32(&sec,25); /* (val,buf,cap)->len */
+        w_name(&sec,"env"); w_name(&sec,"ftoa");      ncb_put8(&sec,0x00); w_u32(&sec,26); /* (f64,buf,cap)->len */
+        w_name(&sec,"env"); w_name(&sec,"filesize");  ncb_put8(&sec,0x00); w_u32(&sec,23); /* (path,plen)->size */
         ncb_put8(wasm,2); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
@@ -2896,7 +3101,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,(uint32_t)(WH_COUNT + w.nfuncs + 2));
         for (int i = 0; i < WH_COUNT; i++) w_u32(&sec, htype[i]);
-        for (int i = 0; i < w.nfuncs; i++) w_u32(&sec, (uint32_t)(22 + i));
+        for (int i = 0; i < w.nfuncs; i++) w_u32(&sec, (uint32_t)(27 + i));
         w_u32(&sec, 15); /* main: ()->i64 */
         w_u32(&sec, 10); /* wrapper: ()->i32 */
         ncb_put8(wasm,3); w_u32(wasm,(uint32_t)sec.len);

@@ -27,6 +27,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
   - **字符串增强**：拼接 (`+`)、比较 (`==` `!=` `<` `>` `<=` `>=`)、`len`、`s[i]` 下标读写
   - **指针**：取地址 `&x`、解引用 `*p` 与解引用赋值 (ELF/PE/WASM 三目标均原生支持, 可作函数参数传递)
   - **类型化函数 ABI**：`double`/`txt`/`docx`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
+  - **输入与文件 I/O**：`in <== x`（按目标类型读整数/整行字符串）、`readfile "path" <== s`、`writefile "path" ==> expr`（ELF 用 Linux syscall、WASM 用宿主 import，均零外部依赖；Windows PE 走 C 工具链）
   - 注：返回字符串的函数暂走 C 工具链 (多值返回); `-goto`/标签仅 ELF/PE 支持
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
 - LLVM IR / OBJ / C 模式保留为备选 (需 clang/gcc)

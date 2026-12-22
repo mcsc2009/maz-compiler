@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# 将 maz_native_helpers.o 的 .text.mh_* 与 .rodata* 拼成一段无重定位的字节数组,
+# 解析所有 PC32/PLT32 重定位, 生成 maz_native_helpers.h
+import struct, sys
+
+obj = sys.argv[1]
+out = sys.argv[2]
+data = open(obj, 'rb').read()
+assert data[:4] == b'\x7fELF' and data[4] == 2
+
+e_shoff, = struct.unpack_from('<Q', data, 0x28)
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', data, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, stype, flags, addr, offset, size, link, info, align, entsize = struct.unpack_from('<IIQQQQIIQQ', data, off)
+    secs.append(dict(name=name, type=stype, offset=offset, size=size, link=link, info=info, entsize=entsize))
+shstr = secs[e_shstrndx]
+def sname(s):
+    p = shstr['offset'] + s['name']
+    e = data.index(b'\0', p)
+    return data[p:e].decode()
+
+for s in secs: s['sname'] = sname(s)
+symtab = next(s for s in secs if s['sname'] == '.symtab')
+strtab = secs[symtab['link']]
+syms = []
+for off in range(symtab['offset'], symtab['offset'] + symtab['size'], 24):
+    nm, info, other, shndx, val, sz = struct.unpack_from('<IBBHQQ', data, off)
+    p = strtab['offset'] + nm
+    e = data.index(b'\0', p)
+    syms.append((data[p:e].decode(), shndx, val, sz))
+
+ORDER = [
+    'mh_alloc', 'mh_str_concat', 'mh_str_cmp', 'mh_str_at',
+    'mh_str_set_at', 'mh_str_dup_n', 'mh_box_create', 'mh_box_len',
+    'mh_box_at', 'mh_box_set', 'mh_box_push', 'mh_box_pop',
+    'mh_box_clear', 'mh_ftoa', 'mh_itoa',
+    'mh_scan_str', 'mh_scan_int', 'mh_readfile', 'mh_writefile',
+]
+text_secs = {s['sname'][6:]: s for s in secs if s['sname'].startswith('.text.mh_')}
+rodata_secs = [s for s in secs if s['sname'].startswith('.rodata')]
+
+blob = bytearray()
+func_off = {}
+for fn in ORDER:
+    s = text_secs[fn]
+    func_off[fn] = len(blob)
+    blob += data[s['offset']:s['offset'] + s['size']]
+rodata_off = {}
+for s in rodata_secs:
+    rodata_off[s['sname']] = len(blob)
+    pad = (-len(blob)) % 8
+    blob += b'\0' * pad
+    rodata_off[s['sname']] = len(blob)
+    blob += data[s['offset']:s['offset'] + s['size']]
+code_end = len(blob)
+
+def sym_addr(idx, addend):
+    nm, shndx, val, sz = syms[idx]
+    if nm in func_off: return func_off[nm]
+    if shndx < len(secs):
+        s = secs[shndx]
+        if s['sname'] in rodata_off:
+            return rodata_off[s['sname']] + val + addend
+    raise RuntimeError(f'unresolved sym {nm} shndx={shndx} addend={addend}')
+
+reloc_count = 0
+for s in secs:
+    if s['sname'] not in ['.rela.text.' + x for x in text_secs] : continue
+    target_name = s['sname'][11:]
+    base = func_off[target_name]
+    for off in range(s['offset'], s['offset'] + s['size'], 24):
+        r_offset, r_info, r_addend = struct.unpack_from('<QQq', data, off)
+        rtype = r_info & 0xFFFFFFFF
+        rsym = r_info >> 32
+        assert rtype in (1, 2, 4), f'bad rtype {rtype}'  # PC32, PLT32, PLT32
+        S = sym_addr(rsym, r_addend)
+        P = base + r_offset
+        val = (S - P) & 0xFFFFFFFF
+        struct.pack_into('<I', blob, P, val)
+        reloc_count += 1
+
+lines = ['/* 由 maz_native_helpers.c 自动生成, 请勿手改 */',
+         '#ifndef MAZ_NATIVE_HELPERS_H', '#define MAZ_NATIVE_HELPERS_H',
+         'enum {']
+for fn in ORDER:
+    lines.append(f'    MH_{fn[3:].upper()} = {func_off[fn]},')
+lines += ['};', 'enum {']
+for i, fn in enumerate(ORDER):
+    lines.append(f'    MH_IDX_{fn[3:].upper()} = {i},')
+lines += [f'    MH_COUNT = {len(ORDER)},', '};', f'#define MAZ_HELPER_CODE_SIZE {len(blob)}',
+          'static const unsigned char maz_helper_code[] = {']
+for i in range(0, len(blob), 16):
+    lines.append('    ' + ','.join(str(b) for b in blob[i:i+16]) + ',')
+lines += ['};', 'static const uint32_t maz_helper_offs[MH_COUNT] = {']
+lines.append('    ' + ','.join(str(func_off[fn]) for fn in ORDER) + ',')
+lines += ['};', '#endif', '']
+open(out, 'w').write('\n'.join(lines))
+print(f'generated {out}: {len(blob)} bytes, {len(ORDER)} funcs, {reloc_count} relocs patched')

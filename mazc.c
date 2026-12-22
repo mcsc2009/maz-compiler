@@ -3694,11 +3694,15 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         }
         break;
     }
+    case STMT_WRITEFILE:
+        infer_expr(s->u.writefile.value, sc, ft);
+        break;
     case STMT_IN: {
         SymEntry *v = scope_lookup(sc, s->u.in.var, TYPE_UNKNOWN);
         if (!v) {
             scope_add(sc, s->u.in.var, TYPE_TXT);
-        } else if (v->type == TYPE_UNKNOWN || v->type == 0) {
+        } else if (v->type == TYPE_UNKNOWN) {
+            /* 保留已声明类型: int 变量按整数读入, txt 变量按整行读入 */
             v->type = TYPE_TXT;
         }
         break;

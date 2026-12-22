@@ -8,6 +8,7 @@
  * 约束 (必须保持, 否则无法安全嵌入):
  *   - 不得调用任何外部函数 (含 memcpy/memset/printf/libgcc)
  *   - 不得引用全局变量/符号 (绝对数据地址用宏编译时写死)
+ *   - 仅允许 Linux x86-64 syscall 内联汇编 (ELF 侧 I/O; PE 侧用 IAT 覆盖)
  *   - 编译选项: -O2 -fno-builtin -fno-stack-protector -fno-pic -mno-red-zone
  *   - 编译后目标文件必须无重定位 (objdump -r 为空)
  *
@@ -157,4 +158,109 @@ __attribute__((used, noinline)) uint64_t mh_ftoa(double v, uint64_t buf_addr) {
         for (int i = 0; i < k; i++) out[p++] = fbuf[i];
     }
     return (uint64_t)p;
+}
+
+/* 整数转字符串, 写入 buf_addr 起的 32 字节缓冲, 返回 [ptr,len] */
+__attribute__((used, noinline)) MazStr mh_itoa(int64_t v, uint64_t buf_addr) {
+    char *end = (char *)buf_addr + 32;
+    char *p = end;
+    uint64_t uv = (v < 0) ? (uint64_t)(-(v + 1)) + 1ull : (uint64_t)v;
+    do { *--p = (char)('0' + (int)(uv % 10)); uv /= 10; } while (uv);
+    if (v < 0) *--p = '-';
+    MazStr r; r.ptr = (uint64_t)p; r.len = (uint64_t)(end - p);
+    return r;
+}
+
+/* ---- I/O (Linux x86-64 syscall, 零 libc; PE 侧运行时以 IAT 版覆盖) ---- */
+#define SYS_READ  0
+#define SYS_WRITE 1
+#define SYS_OPEN  2
+#define SYS_CLOSE 3
+#define SYS_LSEEK 8
+
+static inline long mh_sys3(long n, long a, long b, long c) {
+    long ret;
+    __asm__ volatile ("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c)
+                      : "rcx", "r11", "memory");
+    return ret;
+}
+
+/* 从 stdin 读一行 (去掉 \r\n), 堆分配, 返回 [ptr,len] */
+__attribute__((used, noinline)) MazStr mh_scan_str(void) {
+    char buf[1024];
+    uint64_t n = 0;
+    while (n < sizeof(buf) - 1) {
+        char ch;
+        long r = mh_sys3(SYS_READ, 0, (long)&ch, 1);
+        if (r <= 0) break;
+        if (ch == '\n') break;
+        buf[n++] = ch;
+    }
+    while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+    uint64_t p = mh_alloc(n + 1);
+    char *d = (char *)p;
+    for (uint64_t i = 0; i < n; i++) d[i] = buf[i];
+    d[n] = 0;
+    MazStr r; r.ptr = p; r.len = n;
+    return r;
+}
+
+/* 从 stdin 读一行, 解析十进制整数 (atoi 语义) */
+__attribute__((used, noinline)) int64_t mh_scan_int(void) {
+    MazStr s = mh_scan_str();
+    const char *p = (const char *)s.ptr;
+    uint64_t i = 0;
+    while (i < s.len && (p[i] == ' ' || p[i] == '\t')) i++;
+    int neg = 0;
+    if (i < s.len && (p[i] == '-' || p[i] == '+')) { neg = (p[i] == '-'); i++; }
+    int64_t v = 0;
+    for (; i < s.len && p[i] >= '0' && p[i] <= '9'; i++) v = v * 10 + (p[i] - '0');
+    return neg ? -v : v;
+}
+
+/* 读整个文件到堆, 返回 [ptr,len]; 失败返回空串 */
+__attribute__((used, noinline)) MazStr mh_readfile(uint64_t path, uint64_t plen) {
+    char pbuf[512];
+    uint64_t n = plen < sizeof(pbuf) - 1 ? plen : sizeof(pbuf) - 1;
+    const char *src = (const char *)path;
+    for (uint64_t i = 0; i < n; i++) pbuf[i] = src[i];
+    pbuf[n] = 0;
+    long fd = mh_sys3(SYS_OPEN, (long)pbuf, 0, 0);
+    if (fd < 0) { MazStr r; r.ptr = 0; r.len = 0; return r; }
+    long sz = mh_sys3(SYS_LSEEK, fd, 0, 2); /* SEEK_END */
+    if (sz < 0) sz = 0;
+    mh_sys3(SYS_LSEEK, fd, 0, 0);           /* SEEK_SET */
+    uint64_t p = mh_alloc((uint64_t)sz + 1);
+    char *d = (char *)p;
+    uint64_t got = 0;
+    while (got < (uint64_t)sz) {
+        long r = mh_sys3(SYS_READ, fd, (long)(d + got), (long)((uint64_t)sz - got));
+        if (r <= 0) break;
+        got += (uint64_t)r;
+    }
+    d[got] = 0;
+    mh_sys3(SYS_CLOSE, fd, 0, 0);
+    MazStr r; r.ptr = p; r.len = got;
+    return r;
+}
+
+/* 写字符串到文件 (覆盖) */
+__attribute__((used, noinline)) void mh_writefile(uint64_t path, uint64_t plen,
+                                                  uint64_t val, uint64_t vlen) {
+    char pbuf[512];
+    uint64_t n = plen < sizeof(pbuf) - 1 ? plen : sizeof(pbuf) - 1;
+    const char *src = (const char *)path;
+    for (uint64_t i = 0; i < n; i++) pbuf[i] = src[i];
+    pbuf[n] = 0;
+    /* O_WRONLY|O_CREAT|O_TRUNC = 1|0x40|0x200 = 0x241, mode 0644 = 0x1A4 */
+    long fd = mh_sys3(SYS_OPEN, (long)pbuf, 0x241, 0x1A4);
+    if (fd < 0) return;
+    const char *d = (const char *)val;
+    uint64_t off = 0;
+    while (off < vlen) {
+        long r = mh_sys3(SYS_WRITE, fd, (long)(d + off), (long)(vlen - off));
+        if (r <= 0) break;
+        off += (uint64_t)r;
+    }
+    mh_sys3(SYS_CLOSE, fd, 0, 0);
 }
