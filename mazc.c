@@ -977,6 +977,14 @@ static void *arena_calloc(Arena *a, size_t n) {
     return p;
 }
 
+/* 数组在 arena 上倍增扩容: 旧块不回收, 内容复制到新块。
+ * 用于语法元素数量不设硬上限的解析 (create 变量 / out 项等), 避免定长数组写越界。 */
+static void *arena_grow(Arena *a, void *ptr, size_t old_n, size_t new_n) {
+    void *p = arena_alloc(a, new_n);
+    if (ptr && old_n) memcpy(p, ptr, old_n);
+    return p;
+}
+
 /* ========== 结构体定义跟踪 ========== */
 typedef struct StructDef {
     char *name;
@@ -1615,7 +1623,7 @@ static void borrow_check_add(const char *var_name, int is_mut, int line, int col
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
             if (g_borrows[i].is_mut || is_mut) {
                 fprintf(stderr, "编译器小姐[E1012][%d:%d]: 借用冲突! 变量 '%s' 已经被%s借用了, 不能再%s借用\n",
-                    line, var_name,
+                    line, col > 0 ? col : 1, var_name,
                     g_borrows[i].is_mut ? "可变" : "不可变",
                     is_mut ? "可变" : "不可变");
                 exit(1);
@@ -1680,12 +1688,19 @@ static Stmt *parse_statement(void) {
         case TOK_CREATE: {
             get_token();
             Stmt *s = new_stmt(STMT_CREATE);
-            s->u.create.vars = arena_alloc(&g_arena, MAX_PARAMS * sizeof(s->u.create.vars[0]));
+            int cap = MAX_PARAMS;
+            s->u.create.vars = arena_alloc(&g_arena, cap * sizeof(s->u.create.vars[0]));
             int i = 0;
             do {
                 Token n = get_token();
                 if (n.type != TOK_IDENT) lex_error("create 总得给个变量名吧, 编译器小姐没法凭空变出个名字");
                 TypeSpec ts = parse_optional_type_suffix();
+                if (i >= cap) {
+                    int old_cap = cap;
+                    cap *= 2;
+                    s->u.create.vars = arena_grow(&g_arena, s->u.create.vars,
+                        old_cap * sizeof(s->u.create.vars[0]), cap * sizeof(s->u.create.vars[0]));
+                }
                 s->u.create.vars[i].name = arena_strdup(&g_arena, n.text);
                 s->u.create.vars[i].ts = ts;
                 i++;
@@ -1745,7 +1760,8 @@ static Stmt *parse_statement(void) {
         case TOK_OUT: {
             get_token();
             Stmt *s = new_stmt(STMT_OUT);
-            s->u.out.items = arena_alloc(&g_arena, MAX_PARAMS * sizeof(s->u.out.items[0]));
+            int cap = MAX_PARAMS;
+            s->u.out.items = arena_alloc(&g_arena, cap * sizeof(s->u.out.items[0]));
             s->u.out.count = 0;
             /* 消费 out 后的第一个箭头（强制 ==>） */
             TokenType first_arrow = peek_type();
@@ -1754,6 +1770,12 @@ static Stmt *parse_statement(void) {
             while (1) {
                 Token n = peek_token();
                 if (n.type == TOK_DOT) break;
+                if (s->u.out.count >= cap) {
+                    int old_cap = cap;
+                    cap *= 2;
+                    s->u.out.items = arena_grow(&g_arena, s->u.out.items,
+                        old_cap * sizeof(s->u.out.items[0]), cap * sizeof(s->u.out.items[0]));
+                }
                 if (n.type == TOK_STRING) {
                     get_token();
                     s->u.out.items[s->u.out.count].kind = OUT_STRING;
@@ -1929,7 +1951,8 @@ static Stmt *parse_statement(void) {
             if (n.type != TOK_IDENT) lex_error("struct 总得有个名字, 编译器小姐没法给无名氏建模");
             s->u.struct_def.name = arena_strdup(&g_arena, n.text);
             expect(TOK_LBRACE);
-            s->u.struct_def.fields = arena_alloc(&g_arena, MAX_PARAMS * sizeof(s->u.struct_def.fields[0]));
+            int scap = MAX_PARAMS;
+            s->u.struct_def.fields = arena_alloc(&g_arena, scap * sizeof(s->u.struct_def.fields[0]));
             s->u.struct_def.count = 0;
             while (peek_type() != TOK_RBRACE && peek_type() != TOK_EOF) {
                 Token fn = get_token();
@@ -1937,11 +1960,15 @@ static Stmt *parse_statement(void) {
                 expect(TOK_LPAREN);
                 TypeSpec fts = parse_type_specifier();
                 expect(TOK_RPAREN);
-                if (s->u.struct_def.count < MAX_PARAMS) {
-                    s->u.struct_def.fields[s->u.struct_def.count].name = arena_strdup(&g_arena, fn.text);
-                    s->u.struct_def.fields[s->u.struct_def.count].ts = fts;
-                    s->u.struct_def.count++;
+                if (s->u.struct_def.count >= scap) {
+                    int old_cap = scap;
+                    scap *= 2;
+                    s->u.struct_def.fields = arena_grow(&g_arena, s->u.struct_def.fields,
+                        old_cap * sizeof(s->u.struct_def.fields[0]), scap * sizeof(s->u.struct_def.fields[0]));
                 }
+                s->u.struct_def.fields[s->u.struct_def.count].name = arena_strdup(&g_arena, fn.text);
+                s->u.struct_def.fields[s->u.struct_def.count].ts = fts;
+                s->u.struct_def.count++;
                 expect(TOK_DOT);
             }
             expect(TOK_RBRACE);
@@ -2537,11 +2564,11 @@ static Stmt *parse_statement(void) {
                         lex_error("extern 参数需要名字");
                     pts = parse_optional_type_suffix();
                     if (pts.type == TYPE_UNKNOWN) pts.type = TYPE_INT;
-                    if (s->u.extern_func.param_count < MAX_PARAMS) {
-                        s->u.extern_func.params[s->u.extern_func.param_count].name = arena_strdup(&g_arena, p.text);
-                        s->u.extern_func.params[s->u.extern_func.param_count].ts = pts;
-                        s->u.extern_func.param_count++;
-                    }
+                    if (s->u.extern_func.param_count >= MAX_PARAMS)
+                        lex_error("extern 参数超过 16 个了, 编译器小姐的名片只印得下这么多");
+                    s->u.extern_func.params[s->u.extern_func.param_count].name = arena_strdup(&g_arena, p.text);
+                    s->u.extern_func.params[s->u.extern_func.param_count].ts = pts;
+                    s->u.extern_func.param_count++;
                 }
             }
             expect(TOK_RPAREN);
@@ -3177,7 +3204,7 @@ static FuncEntry *ft_add(FuncTable *ft, const char *name,
     e = arena_calloc(&g_arena, sizeof(FuncEntry));
     e->name = arena_strdup(&g_arena, name);
     e->param_count = np;
-    for (int i = 0; i < np; i++) e->param_types[i] = ptypes[i];
+    for (int i = 0; i < np && i < MAX_PARAMS; i++) e->param_types[i] = ptypes[i];
     e->ret_type = ret;
     e->defined = defined;
     e->next = ft->head;
@@ -3416,7 +3443,7 @@ static void collect_functions(Stmt *prog, FuncTable *ft) {
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
             VarType ptypes[MAX_PARAMS];
-            for (int i = 0; i < s->u.func.param_count; i++) {
+            for (int i = 0; i < s->u.func.param_count && i < MAX_PARAMS; i++) {
                 TypeSpec *ts = &s->u.func.params[i].ts;
                 ptypes[i] = (ts->type != TYPE_UNKNOWN && ts->type != 0) ? ts->type : TYPE_INT;
                 ts->type = ptypes[i];
