@@ -128,13 +128,20 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc --help                    # 全部选项
 ```
 
-### Windows I/O 等价性验证
+### Windows I/O 等价性验证（零 Wine）
 
-`in` 输入与文件读写在 Linux ELF（syscall）、Windows PE（Win32 API）、WebAssembly（宿主 import）三目标均原生直译完成，零外部工具链。可用对比脚本核验 Windows 原生 PE 与 Windows C 回退产物的 I/O 行为完全重合（Linux 下借助 mingw-w64 + Wine 交叉验证，Windows 真机直接运行）：
+`in` 输入与文件读写在 Linux ELF（syscall）、Windows PE（Win32 API）、WebAssembly（宿主 import）三目标均原生直译完成，零外部工具链。Wine 是给 Linux 跑 `.exe` 用的，Windows 用户本就不需要它；而 Linux 用户想确认「直译产物 `.exe`」与「C 回退产物 `.exe`」等价也不必装 Wine。对比脚本默认用三段证据链做零 Wine 确认：
+
+1. 同一源码的直译 ELF 与 C 回退 ELF 在 Linux 上真实执行，比对退出码 / stdout / 写出文件；
+2. 直译 ELF 与直译 PE 的数据段逐字节一致（共用 `nc_layout_data`）；
+3. 直译 PE 的 Win32 I/O 导入齐备（kernel32 6 项，零 CRT）。
 
 ```bash
-python3 tools/compare_win_io.py
+python3 tools/compare_win_io.py              # 零 Wine 等价确认（默认）
+python3 tools/compare_win_io.py --with-wine  # 可选：装了 Wine 时追加实测两份 .exe
 ```
+
+Linux 交叉验证需 `x86_64-w64-mingw32-gcc`；Windows 真机直接用本机 gcc，均不依赖 Wine。
 
 若修改了 helper 源码，需重新生成内嵌机器码：
 
