@@ -207,14 +207,23 @@ out ==> arr[0] ==> len(arr).
 
 ## 结构体
 
-`struct` 定义结构体，字段访问用 `.`：
+`struct` 定义结构体，字段访问用 `.`，字段赋值用 `p.x <== 值.`（类型由定义决定，无需重复标注）：
 
 ```text
 struct Point {
     x(int).
-    y(int).
+    y(double).
 }.
+
+main {
+    create p(Point).
+    p.x <== 10.
+    p.y <== 2.5.
+    out ==> p.x ==> "," ==> p.y.
+}
 ```
+
+结构体在 C 回退与 ELF / PE / WASM 三套直译后端均原生支持，字段按 8 字节槽线性布局（字段 `i` 偏移 `i*8`）。直译后端字段限定为标量类型（`int` / `long` / `double` / `char` / 固定宽度整数 / `box` / 指针）；含 `txt` / `docx` 字段或嵌套 struct 时自动回退 C 工具链。WASM 侧结构体访问启用线性内存帧。
 
 ## 关键字一览
 

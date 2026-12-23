@@ -708,7 +708,7 @@ struct Expr {
         struct { Expr *expr; } len;
         struct { char *name; VarType base; } addr;
         struct { Expr *ptr; VarType explicit_base; } deref;  /* explicit_base: *(type) 类型标注, TYPE_UNKNOWN 表示无标注 */
-        struct { Expr *base; char *name; } field;
+        struct { Expr *base; char *name; int idx; char *struct_name; } field;
         struct { Expr *expr; } try_mark;  /* ? 操作符 */
     } u;
 };
@@ -719,6 +719,7 @@ typedef enum {
     STMT_ASSIGN,
     STMT_INDEX_ASSIGN,
     STMT_DEREF_ASSIGN,
+    STMT_FIELD_ASSIGN,  /* p.x <== val. */
     STMT_KILL,
     STMT_RETURN,
     STMT_SIMPLE_CMD,   /* remember/forget/clean */
@@ -789,6 +790,11 @@ struct Stmt {
             Expr *value;
             VarType explicit_base;  /* *(type) 标注, TYPE_UNKNOWN 表示无标注 */
         } deref_assign;
+        struct { /* FIELD_ASSIGN */
+            char *base;   /* 结构体变量名 */
+            char *field;  /* 字段名 */
+            Expr *value;
+        } field_assign;
         struct { /* KILL */
             char *name;  /* NULL 表示 kill. */
             TypeSpec explicit_type;
@@ -994,6 +1000,7 @@ typedef struct StructDef {
 } StructDef;
 
 static StructDef *g_structs = NULL;
+static void precollect_struct_names(const char *src);
 
 /* 内核开发编译选项 */
 static int g_freestanding = 0;
@@ -1070,9 +1077,14 @@ static int struct_lookup_exists(const char *name) {
 static void struct_collect(Stmt *prog) {
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_STRUCT) {
-            if (struct_lookup(s->u.struct_def.name)) continue;
-            StructDef *sd = arena_calloc(&g_arena, sizeof(StructDef));
-            sd->name = s->u.struct_def.name;
+            StructDef *sd = struct_lookup(s->u.struct_def.name);
+            if (sd && sd->count > 0) continue;  /* 已填过字段表 */
+            if (!sd) {
+                sd = arena_calloc(&g_arena, sizeof(StructDef));
+                sd->name = s->u.struct_def.name;
+                sd->next = g_structs;
+                g_structs = sd;
+            }
             sd->count = s->u.struct_def.count;
             sd->fields = arena_alloc(&g_arena, sd->count * sizeof(sd->fields[0]));
             for (int i = 0; i < sd->count; i++) {
@@ -1081,10 +1093,51 @@ static void struct_collect(Stmt *prog) {
                 if (sd->fields[i].type == TYPE_UNKNOWN || sd->fields[i].type == 0)
                     sd->fields[i].type = TYPE_INT;
             }
-            sd->next = g_structs;
-            g_structs = sd;
         }
     }
+}
+
+/* 预扫描源码里的 struct 名称, 供 string_to_type 在解析阶段即识别自定义类型。
+ * 只需记录名字, 字段表仍由 struct_collect 在 AST 建好后填充。 */
+static void precollect_struct_names(const char *src) {
+    size_t n = strlen(src);
+    for (size_t i = 0; i + 6 < n; i++) {
+        if (strncmp(src + i, "struct", 6) != 0) continue;
+        if (i > 0 && (isalnum((unsigned char)src[i - 1]) || src[i - 1] == '_')) continue;
+        size_t j = i + 6;
+        while (j < n && isspace((unsigned char)src[j])) j++;
+        if (j >= n || !(isalpha((unsigned char)src[j]) || src[j] == '_')) continue;
+        size_t k = j;
+        while (k < n && (isalnum((unsigned char)src[k]) || src[k] == '_')) k++;
+        size_t m = k;
+        while (m < n && isspace((unsigned char)src[m])) m++;
+        if (m < n && src[m] == '{') {
+            char nm[128];
+            size_t len = k - j;
+            if (len >= sizeof(nm)) len = sizeof(nm) - 1;
+            memcpy(nm, src + j, len); nm[len] = 0;
+            if (!struct_lookup_exists(nm)) {
+                StructDef *sd = arena_calloc(&g_arena, sizeof(StructDef));
+                sd->name = arena_strdup(&g_arena, nm);
+                sd->fields = NULL; sd->count = 0;
+                sd->next = g_structs; g_structs = sd;
+            }
+        }
+        i = k;
+    }
+}
+
+/* 结构体字段查询: 给定结构体名与字段名, 返回字段索引; 找不到返回 -1。
+ * 同时通过 out_type 回填字段类型。 */
+static int struct_field_lookup(const char *struct_name, const char *field, VarType *out_type) {
+    StructDef *sd = struct_lookup(struct_name);
+    if (!sd) return -1;
+    for (int i = 0; i < sd->count; i++)
+        if (strcmp(sd->fields[i].name, field) == 0) {
+            if (out_type) *out_type = (VarType)sd->fields[i].type;
+            return i;
+        }
+    return -1;
 }
 
 /* ========== AST 构造函数 ========== */
@@ -1557,6 +1610,24 @@ static char *namespace_lookup_alias(const char *name);
 
 static Stmt *parse_assignment_or_call_inner(Token name_tok, int require_dot) {
     char *name = arena_strdup(&g_arena, name_tok.text);
+
+    /* 字段赋值: p.x <== val.  (p 后紧跟 . 标识符 且之后是 <==) */
+    if (peek_type() == TOK_DOT) {
+        SrcState saved = save_src_state();
+        get_token(); /* 消费 . */
+        Token fld = get_token();
+        if (fld.type == TOK_IDENT && peek_type() == TOK_ARROW_L) {
+            get_token(); /* 消费 <== */
+            Expr *val = parse_expression();
+            Stmt *s = new_stmt(STMT_FIELD_ASSIGN);
+            s->u.field_assign.base = name;
+            s->u.field_assign.field = arena_strdup(&g_arena, fld.text);
+            s->u.field_assign.value = val;
+            return s;
+        }
+        restore_src_state(saved);
+    }
+
     TypeSpec ts = parse_optional_type_suffix();
 
     if (peek_type() == TOK_COLON) {
@@ -3140,6 +3211,7 @@ typedef struct SymEntry {
     char *name;
     VarType type;
     VarType ptr_base;      /* 指针基类型 (type==TYPE_POINTER 时有效) */
+    char *struct_name;   /* 结构体类型名 (type==TYPE_STRUCT 时有效) */
     int alloca_reg;      /* LLVM alloca 寄存器编号 */
     int line;            /* 声明行号 */
     int is_param;
@@ -3173,6 +3245,7 @@ static SymEntry *scope_add(Scope *sc, const char *name, VarType type) {
     e->name = arena_strdup(&g_arena, name);
     e->type = type;
     e->ptr_base = TYPE_UNKNOWN;
+    e->struct_name = NULL;
     e->alloca_reg = -1;
     e->next = sc->entries;
     sc->entries = e;
@@ -3367,6 +3440,16 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
             scope_check_expr(s->u.deref_assign.ptr, vars, nvars);
             scope_check_expr(s->u.deref_assign.value, vars, nvars);
             break;
+        case STMT_FIELD_ASSIGN: {
+            int found = 0;
+            for (int j = 0; j < *nvars; j++)
+                if (strcmp(vars[j], s->u.field_assign.base) == 0) { found = 1; break; }
+            if (!found)
+                err_at(s->line, s->col, 1042,
+                    "变量 '%s' 查无此人, 字段赋值找不到落脚点", s->u.field_assign.base);
+            scope_check_expr(s->u.field_assign.value, vars, nvars);
+            break;
+        }
         case STMT_OUT:
             for (int i = 0; i < s->u.out.count; i++)
                 if (s->u.out.items[i].kind == OUT_EXPR)
@@ -3571,7 +3654,24 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
     }
     case EXPR_FIELD: {
         infer_expr(e->u.field.base, sc, ft);
-        e->value_type = TYPE_INT;  /* 默认, 类型推断阶段保守 */
+        /* 从基变量查结构体名, 再查字段类型与索引 */
+        char *sname = NULL;
+        if (e->u.field.base->type == EXPR_IDENT) {
+            SymEntry *v = scope_lookup(sc, e->u.field.base->u.ident.name, TYPE_UNKNOWN);
+            if (v && v->type == TYPE_STRUCT) sname = v->struct_name;
+        } else if (e->u.field.base->type == EXPR_FIELD) {
+            sname = e->u.field.base->u.field.struct_name;
+        }
+        if (sname) {
+            VarType ft = TYPE_INT;
+            int idx = struct_field_lookup(sname, e->u.field.name, &ft);
+            e->u.field.idx = idx;
+            e->u.field.struct_name = sname;
+            e->value_type = (idx >= 0) ? ft : TYPE_INT;
+        } else {
+            e->u.field.idx = -1;
+            e->value_type = TYPE_INT;
+        }
         break;
     }
     case EXPR_TRY_MARK: {
@@ -3608,8 +3708,13 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
                 SymEntry *v = scope_add(sc, s->u.create.vars[i].name, t);
                 if (t == TYPE_POINTER)
                     v->ptr_base = s->u.create.vars[i].ts.base;
-            } else if (t == TYPE_POINTER) {
-                exist->ptr_base = s->u.create.vars[i].ts.base;
+                if (t == TYPE_STRUCT)
+                    v->struct_name = s->u.create.vars[i].ts.struct_name;
+            } else {
+                if (t == TYPE_POINTER)
+                    exist->ptr_base = s->u.create.vars[i].ts.base;
+                if (t == TYPE_STRUCT)
+                    exist->struct_name = s->u.create.vars[i].ts.struct_name;
             }
         }
         break;
@@ -3628,6 +3733,25 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
             v = scope_add(sc, s->u.assign.name, at);
             if (at == TYPE_POINTER)
                 v->ptr_base = s->u.assign.value->ptr_base;
+        }
+        if (at == TYPE_STRUCT && s->u.assign.explicit_type.struct_name)
+            v->struct_name = s->u.assign.explicit_type.struct_name;
+        break;
+    }
+    case STMT_FIELD_ASSIGN: {
+        SymEntry *v = scope_lookup(sc, s->u.field_assign.base, TYPE_UNKNOWN);
+        if (v && v->struct_name) {
+            VarType fty = TYPE_INT;
+            int idx = struct_field_lookup(v->struct_name, s->u.field_assign.field, &fty);
+            if (idx >= 0) {
+                VarType vt = infer_expr(s->u.field_assign.value, sc, ft);
+                if (vt == TYPE_UNKNOWN || vt == 0) vt = fty;
+                s->u.field_assign.value->value_type = vt;
+            } else {
+                infer_expr(s->u.field_assign.value, sc, ft);
+            }
+        } else {
+            infer_expr(s->u.field_assign.value, sc, ft);
         }
         break;
     }
@@ -6730,6 +6854,17 @@ static const char *c_type_str(VarType t) {
     }
 }
 
+/* 发射所有 struct 的 C 类型定义 (放在函数/全局变量之前) */
+static void c_emit_struct_defs(FILE *out) {
+    for (StructDef *sd = g_structs; sd; sd = sd->next) {
+        if (sd->count == 0) continue;
+        fprintf(out, "typedef struct {\n");
+        for (int i = 0; i < sd->count; i++)
+            fprintf(out, "    %s %s;\n", c_type_str((VarType)sd->fields[i].type), sd->fields[i].name);
+        fprintf(out, "} %s;\n", sd->name);
+    }
+}
+
 /* C 后端变量名修饰: 同名不同型变量加上类型后缀避免 C 代码冲突 */
 static const char *c_var_name(const char *name, VarType type) {
     if (type == TYPE_UNKNOWN)
@@ -6974,12 +7109,18 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         for (int i = 0; i < s->u.create.count; i++) {
             VarType vt = s->u.create.vars[i].ts.type;
             if (vt == TYPE_UNKNOWN) vt = TYPE_INT;
-            fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(s->u.create.vars[i].name, vt));
-            if (vt == TYPE_BOX) fprintf(out, "maz_box_create()");
-            else if (vt == TYPE_TXT || vt == TYPE_DOCX) fprintf(out, "maz_str_dup(\"\")");
-            else if (vt == TYPE_DOUBLE) fprintf(out, "0.0");
-            else fprintf(out, "0");
-            fprintf(out, ";\n");
+            if (vt == TYPE_STRUCT) {
+                const char *sn = s->u.create.vars[i].ts.struct_name;
+                fprintf(out, "%s %s = {0};\n", sn ? sn : "int",
+                        c_var_name(s->u.create.vars[i].name, vt));
+            } else {
+                fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(s->u.create.vars[i].name, vt));
+                if (vt == TYPE_BOX) fprintf(out, "maz_box_create()");
+                else if (vt == TYPE_TXT || vt == TYPE_DOCX) fprintf(out, "maz_str_dup(\"\")");
+                else if (vt == TYPE_DOUBLE) fprintf(out, "0.0");
+                else fprintf(out, "0");
+                fprintf(out, ";\n");
+            }
             /* 标记为已声明 */
             SymEntry *sv = scope_lookup(sc, s->u.create.vars[i].name, vt);
             if (sv) sv->alloca_reg = 1;
@@ -6999,6 +7140,14 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             fprintf(out, "%s = ", c_var_name(s->u.assign.name, vt));
         }
         c_gen_expr(out, s->u.assign.value, sc);
+        fprintf(out, ";\n");
+        break;
+    }
+    case STMT_FIELD_ASSIGN: {
+        SymEntry *v = scope_lookup(sc, s->u.field_assign.base, TYPE_UNKNOWN);
+        fprintf(out, "%s.%s = ", c_var_name(s->u.field_assign.base, v ? v->type : TYPE_UNKNOWN),
+                s->u.field_assign.field);
+        c_gen_expr(out, s->u.field_assign.value, sc);
         fprintf(out, ";\n");
         break;
     }
@@ -7424,6 +7573,7 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
     fprintf(out, "int maz_error_flag = 0;\n");
     fprintf(out, "int64_t maz_error_code = 0;\n");
     fprintf(out, "\n");
+    c_emit_struct_defs(out);
 
     static int has_static_emitted = 0;
     /* 静态变量 */
@@ -7563,7 +7713,10 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     g_lex.src = src;
     g_lex.size = size;
     g_lex.line = 1; g_lex.col = 0;
+    g_structs = NULL;              /* 每次编译重置 struct 表, 避免 GUI 多次调用残留 */
+    precollect_struct_names(src);  /* 解析前识别自定义 struct 类型名 */
     Stmt *prog = parse_program();
+    struct_collect(prog);
     if (g_error_count > 0) {
         fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
         free(src);
@@ -7625,8 +7778,11 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     g_lex.src = src;
     g_lex.size = size;
     g_lex.line = 1; g_lex.col = 0;
+    g_structs = NULL;              /* 每次编译重置 struct 表, 避免 GUI 多次调用残留 */
+    precollect_struct_names(src);  /* 解析前识别自定义 struct 类型名 */
 
     Stmt *prog = parse_program();
+    struct_collect(prog);
 
     /* 生成 C 代码 */
     if (scope_check_program(prog) != 0) {
@@ -7744,8 +7900,11 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     g_lex.src = src;
     g_lex.size = size;
     g_lex.line = 1; g_lex.col = 0;
+    g_structs = NULL;              /* 每次编译重置 struct 表, 避免 GUI 多次调用残留 */
+    precollect_struct_names(src);  /* 解析前识别自定义 struct 类型名 */
 
     Stmt *prog = parse_program();
+    struct_collect(prog);
 
     if (g_error_count > 0) {
         fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
@@ -8254,8 +8413,11 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     g_lex.src = src;
     g_lex.size = size;
     g_lex.line = 1; g_lex.col = 0;
+    g_structs = NULL;              /* 每次编译重置 struct 表, 避免 GUI 多次调用残留 */
+    precollect_struct_names(src);  /* 解析前识别自定义 struct 类型名 */
 
     Stmt *prog = parse_program();
+    struct_collect(prog);
 
     if (scope_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);

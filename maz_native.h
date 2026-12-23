@@ -95,7 +95,7 @@ typedef struct { size_t pos; int label; } NCFix;
 
 typedef struct { const char *s; int len; uint64_t addr; } NCStr;
 typedef struct { const char *name; int label; int nparams; int narg_slots; Stmt *stmt; } NCFunc;
-typedef struct { const char *name; int off; VarType type; } NCLocal;
+typedef struct { const char *name; int off; VarType type; const char *struct_name; } NCLocal;
 typedef struct { const char *name; int label; } NCGoto;
 
 typedef struct {
@@ -515,6 +515,7 @@ static void nc_collect_expr(NC *c, Expr *e) {
     else if (e->type == EXPR_INDEX) { nc_collect_expr(c, e->u.index.base); nc_collect_expr(c, e->u.index.index); }
     else if (e->type == EXPR_LEN) nc_collect_expr(c, e->u.len.expr);
     else if (e->type == EXPR_DEREF) nc_collect_expr(c, e->u.deref.ptr);
+    else if (e->type == EXPR_FIELD) nc_collect_expr(c, e->u.field.base);
     else if (e->type == EXPR_CALL) { for (int i = 0; i < e->u.call.argc; i++) nc_collect_expr(c, e->u.call.args[i]); }
 }
 
@@ -535,6 +536,9 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
     case STMT_DEREF_ASSIGN:
         nc_collect_expr(c, s->u.deref_assign.ptr);
         nc_collect_expr(c, s->u.deref_assign.value);
+        break;
+    case STMT_FIELD_ASSIGN:
+        nc_collect_expr(c, s->u.field_assign.value);
         break;
     case STMT_RETURN: if (s->u.ret.value) nc_collect_expr(c, s->u.ret.value); break;
     case STMT_IF:
@@ -567,7 +571,7 @@ static int nl_find(NC *c, const char *name) {
         if (strcmp(c->locals[i].name, name) == 0) return i;
     return -1;
 }
-static int nl_add(NC *c, const char *name, VarType type) {
+static int nl_add_ex(NC *c, const char *name, VarType type, int nslots) {
     int ex = nl_find(c, name);
     if (ex >= 0) return ex;
     if (c->nlocals >= NC_MAX_LOCALS) return -1;
@@ -575,9 +579,41 @@ static int nl_add(NC *c, const char *name, VarType type) {
     /* off 必须从 -8 开始: off=0 会写 [rbp+0], 覆盖调用者保存的 rbp (参见 prologue) */
     c->locals[c->nlocals].off = -((c->next_slot + 1) * 8);
     c->locals[c->nlocals].type = type;
-    /* txt 字符串变量占 2 槽: [off]=ptr, [off-8]=len */
-    c->next_slot += (type == TYPE_TXT || type == TYPE_DOCX) ? 2 : 1;
+    c->locals[c->nlocals].struct_name = NULL;
+    if (nslots < 1) nslots = 1;
+    c->next_slot += nslots;
     return c->nlocals++;
+}
+static int nl_add(NC *c, const char *name, VarType type) {
+    int nsl = (type == TYPE_TXT || type == TYPE_DOCX) ? 2 : 1;
+    return nl_add_ex(c, name, type, nsl);
+}
+/* 结构体变量占 nfields 个 8 字节槽, 字段 i 位于 [off - 8*i] */
+static int nc_struct_slots(const char *sname) {
+    StructDef *sd = sname ? struct_lookup(sname) : NULL;
+    return sd && sd->count > 0 ? sd->count : 1;
+}
+/* 8 字节槽线性布局仅支持标量字段; txt/docx 占双槽, 暂回退 C */
+static int nc_struct_ok(const char *sname) {
+    StructDef *sd = sname ? struct_lookup(sname) : NULL;
+    if (!sd || sd->count <= 0) return 0;
+    for (int i = 0; i < sd->count; i++) {
+        VarType ft = (VarType)sd->fields[i].type;
+        /* txt/docx 占双槽, struct 嵌套暂不支持, 均回退 C */
+        if (ft == TYPE_TXT || ft == TYPE_DOCX || ft == TYPE_STRUCT) return 0;
+        if (!(ft >= TYPE_INT && ft <= TYPE_S64)) return 0;
+    }
+    return 1;
+}
+/* 给定局部变量槽位与字段名, 返回字段在栈帧中的偏移和类型; 失败返回 -1 */
+static int nc_field_offset(NC *c, int lidx, const char *field, int32_t *out_off, VarType *out_fty) {
+    const char *sname = c->locals[lidx].struct_name;
+    VarType fty = TYPE_INT;
+    int fidx = struct_field_lookup(sname, field, &fty);
+    if (fidx < 0) return -1;
+    if (out_off) *out_off = c->locals[lidx].off - 8 * fidx;
+    if (out_fty) *out_fty = fty;
+    return fidx;
 }
 static int nc_is_strtype(VarType t) { return t == TYPE_TXT || t == TYPE_DOCX; }
 static int nc_is_f64(VarType t) { return t == TYPE_DOUBLE; }
@@ -608,7 +644,7 @@ static int nc_type_ok(VarType t) {
            t == TYPE_U8 || t == TYPE_U16 || t == TYPE_U32 || t == TYPE_U64 ||
            t == TYPE_S8 || t == TYPE_S16 || t == TYPE_S32 || t == TYPE_S64 ||
            t == TYPE_CHAR || t == TYPE_DOUBLE || t == TYPE_BOX || t == TYPE_POINTER ||
-           t == TYPE_TXT || t == TYPE_DOCX;
+           t == TYPE_TXT || t == TYPE_DOCX || t == TYPE_STRUCT;
 }
 
 static int nc_check_expr(NC *c, Expr *e, char *err, int errsz);
@@ -650,6 +686,15 @@ static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_DEREF:
         return nc_check_expr(c, e->u.deref.ptr, err, errsz);
+    case EXPR_FIELD:
+        /* 字段访问: 仅支持 p.x 形式(基为标识符), 字段类型需直译后端支持 */
+        if (e->u.field.base->type != EXPR_IDENT ||
+            e->u.field.idx < 0 || !e->u.field.struct_name ||
+            !nc_type_ok(e->value_type)) {
+            snprintf(err, errsz, "字段 '%s' 的构造直译后端还没学会 → 走 C 模式 (备选)", e->u.field.name);
+            return 1;
+        }
+        return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
             for (int i = 0; i < e->u.call.argc; i++)
@@ -696,11 +741,18 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
     {
         switch (s->type) {
         case STMT_CREATE:
-            for (int i = 0; i < s->u.create.count; i++)
-                if (!nc_type_ok(s->u.create.vars[i].ts.type) && s->u.create.vars[i].ts.type != TYPE_UNKNOWN) {
+            for (int i = 0; i < s->u.create.count; i++) {
+                VarType vt = s->u.create.vars[i].ts.type;
+                if (!nc_type_ok(vt) && vt != TYPE_UNKNOWN) {
                     snprintf(err, errsz, "这个类型直译后端不认识 (通讯录里没这人) → 走 C 模式 (备选)");
                     return 1;
                 }
+                if (vt == TYPE_STRUCT && !nc_struct_ok(s->u.create.vars[i].ts.struct_name)) {
+                    snprintf(err, errsz, "结构体 %s 含直译后端暂不支持的字段(字符串/嵌套) → 走 C 模式 (备选)",
+                             s->u.create.vars[i].ts.struct_name ? s->u.create.vars[i].ts.struct_name : "?");
+                    return 1;
+                }
+            }
             break;
         case STMT_ASSIGN:
             if (nc_check_expr(c, s->u.assign.value, err, errsz)) return 1;
@@ -712,6 +764,9 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_DEREF_ASSIGN:
             if (nc_check_expr(c, s->u.deref_assign.ptr, err, errsz)) return 1;
             if (nc_check_expr(c, s->u.deref_assign.value, err, errsz)) return 1;
+            break;
+        case STMT_FIELD_ASSIGN:
+            if (nc_check_expr(c, s->u.field_assign.value, err, errsz)) return 1;
             break;
         case STMT_RETURN:
             if (s->u.ret.value && nc_check_expr(c, s->u.ret.value, err, errsz)) return 1;
@@ -904,6 +959,20 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         int idx = nl_find(c, e->u.addr.name);
         if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (取地址时找不到人)", e->u.addr.name); return 1; }
         x_lea_rax_rbp(c, c->locals[idx].off);
+        return 0;
+    }
+    case EXPR_FIELD: {
+        if (e->u.field.base->type != EXPR_IDENT) {
+            snprintf(err, errsz, "字段访问只支持 p.x 形式 (编译器小姐还没学会套娃)");
+            return 1;
+        }
+        int idx = nl_find(c, e->u.field.base->u.ident.name);
+        if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (字段访问找不到人)", e->u.field.base->u.ident.name); return 1; }
+        int32_t foff; VarType fty;
+        if (nc_field_offset(c, idx, e->u.field.name, &foff, &fty) < 0) {
+            snprintf(err, errsz, "结构体里找不到字段 '%s'", e->u.field.name); return 1;
+        }
+        nc_load_typed(c, foff, fty);
         return 0;
     }
     case EXPR_DEREF: {
@@ -1146,7 +1215,13 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++) {
                 VarType vt = s->u.create.vars[i].ts.type;
-                int idx = nl_add(c, s->u.create.vars[i].name, vt);
+                int idx;
+                if (vt == TYPE_STRUCT) {
+                    idx = nl_add_ex(c, s->u.create.vars[i].name, vt,
+                                    nc_struct_slots(s->u.create.vars[i].ts.struct_name));
+                    if (idx >= 0) c->locals[idx].struct_name = s->u.create.vars[i].ts.struct_name;
+                } else
+                    idx = nl_add(c, s->u.create.vars[i].name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
                 if (vt == TYPE_BOX) {
                     ng_call_h(c, MH_IDX_BOX_CREATE);
@@ -1233,6 +1308,22 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (base == TYPE_UNKNOWN || base == 0) base = s->u.deref_assign.ptr->ptr_base;
             if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
             x_store_to_rdi(c, nc_type_bits(base));
+            break;
+        }
+        case STMT_FIELD_ASSIGN: {
+            int idx = nl_find(c, s->u.field_assign.base);
+            if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (字段赋值找不到人)", s->u.field_assign.base); return 1; }
+            int32_t foff; VarType fty;
+            if (nc_field_offset(c, idx, s->u.field_assign.field, &foff, &fty) < 0) {
+                snprintf(err, errsz, "结构体里找不到字段 '%s'", s->u.field_assign.field); return 1;
+            }
+            if (ng_expr(c, s->u.field_assign.value, err, errsz)) return 1;
+            /* double 字段: 整数值需转 IEEE754 位模式 */
+            if (nc_is_f64(fty) && s->u.field_assign.value &&
+                !nc_is_f64(s->u.field_assign.value->value_type) &&
+                !(s->u.field_assign.value->type == EXPR_NUMBER && !s->u.field_assign.value->u.num.is_int))
+                x_int_to_double_bits(c);
+            nc_store_typed(c, foff, fty);
             break;
         }
         case STMT_RETURN:
@@ -1851,7 +1942,7 @@ typedef struct {
     int frame_size;       /* 帧字节数 */
     int mem_size;         /* 线性内存总字节数 (= 页数 * 65536) */
     int base_local, saved_local, tmp_local; /* 帧模式下附加 local: 帧基(i32)/旧sp(i32)/暂存(i64) */
-    struct { const char *name; int idx; VarType type; } locals[NC_MAX_LOCALS];
+    struct { const char *name; int idx; VarType type; const char *struct_name; } locals[NC_MAX_LOCALS];
     int nlocals;
     int next_slot;   /* 逻辑槽号; 字符串变量占2个, 代码生成前重排为真实 local 索引 */
     int i64_count, f64_count;
@@ -1914,21 +2005,25 @@ static int nw_find_func(NW *w, const char *name) {
         if (strcmp(w->funcs[i].name, name) == 0) return i;
     return -1;
 }
-static int nw_local(NW *w, const char *name, VarType type) {
+static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname) {
     for (int i = 0; i < w->nlocals; i++)
         if (strcmp(w->locals[i].name, name) == 0) return i; /* 返回数组下标; 槽号/帧偏移用 locals[idx].idx */
     if (w->nlocals >= NC_MAX_LOCALS) return -1;
     w->locals[w->nlocals].name = name;
     w->locals[w->nlocals].type = type;
+    w->locals[w->nlocals].struct_name = sname;
     if (w->frame_mode) {
-        /* 帧模式: idx 为帧内字节偏移 (8 字节对齐), str 占 16 字节 (ptr@off, len@off+8) */
+        /* 帧模式: idx 为帧内字节偏移 (8 字节对齐), str 占 16 字节, struct 占 nfields*8 字节 */
         w->locals[w->nlocals].idx = w->next_slot;
-        w->next_slot += nc_is_strtype(type) ? 16 : 8;
+        w->next_slot += nc_is_strtype(type) ? 16 : (type == TYPE_STRUCT ? nc_struct_slots(sname) * 8 : 8);
     } else {
         w->locals[w->nlocals].idx = w->next_slot;
         w->next_slot += (nc_is_strtype(type) || nc_is_f64(type)) ? 2 : 1;
     }
     return w->nlocals++;
+}
+static int nw_local(NW *w, const char *name, VarType type) {
+    return nw_local_ex(w, name, type, NULL);
 }
 /* 预扫描函数/块内所有局部变量, 使类型已知后再分配真实 local 索引 (i64 组在前, f64 组在后) */
 static int nw_collect_locals_stmt(NW *w, Stmt *s);
@@ -1938,7 +2033,8 @@ static void nw_collect_locals(NW *w, Stmt *s) {
         switch (s->type) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
-                nw_local(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.type);
+                nw_local_ex(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.type,
+                            s->u.create.vars[i].ts.struct_name);
             break;
         case STMT_ASSIGN: {
             VarType vt = s->u.assign.explicit_type.type;
@@ -2039,6 +2135,7 @@ static int nw_ptr_expr(Expr *e) {
     }
     case EXPR_INDEX: return nw_ptr_expr(e->u.index.base) || nw_ptr_expr(e->u.index.index);
     case EXPR_LEN: return nw_ptr_expr(e->u.len.expr);
+    case EXPR_FIELD: return 1; /* 结构体字段访问需要线性内存帧 */
     default: return 0;
     }
 }
@@ -2047,6 +2144,11 @@ static int nw_ptr_stmt(Stmt *s) {
         if (!s) break;
         switch (s->type) {
         case STMT_DEREF_ASSIGN: return 1;
+        case STMT_FIELD_ASSIGN: return 1; /* 结构体字段赋值需要线性内存帧 */
+        case STMT_CREATE:
+            for (int i = 0; i < s->u.create.count; i++)
+                if (s->u.create.vars[i].ts.type == TYPE_STRUCT) return 1;
+            break;
         case STMT_ASSIGN: if (nw_ptr_expr(s->u.assign.value)) return 1; break;
         case STMT_INDEX_ASSIGN:
             if (nw_ptr_expr(s->u.index_assign.index) || nw_ptr_expr(s->u.index_assign.value)) return 1;
@@ -2111,6 +2213,19 @@ static void nw_vget(NW *w, int idx, int slot) {
 static void nw_vset(NW *w, int idx, int slot) {
     if (w->frame_mode) nw_fstore(w, (uint32_t)(w->locals[idx].idx + slot * 8));
     else wi_set(&w->w, (uint32_t)(w->locals[idx].idx + slot));
+}
+/* 结构体字段的帧内字节偏移; 返回 locals 下标, 失败返回 -1 */
+static int nw_field_offset(NW *w, const char *var, const char *field, uint32_t *out_off, VarType *out_fty) {
+    int idx = -1;
+    for (int i = 0; i < w->nlocals; i++)
+        if (strcmp(w->locals[i].name, var) == 0) { idx = i; break; }
+    if (idx < 0) return -1;
+    VarType fty = TYPE_INT;
+    int fidx = struct_field_lookup(w->locals[idx].struct_name, field, &fty);
+    if (fidx < 0) return -1;
+    if (out_off) *out_off = (uint32_t)(w->locals[idx].idx + 8 * fidx);
+    if (out_fty) *out_fty = fty;
+    return idx;
 }
 
 /* ========== WASM 运行时 helper 字节码 ==========
@@ -2464,6 +2579,21 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             wi_op(&w->w, 0x1A); /* drop ptr */
             wi_gget(&w->w, 2); /* 压回 len */
         }
+        return 0;
+    }
+    case EXPR_FIELD: {
+        if (!w->frame_mode) { snprintf(err, errsz, "WASM 结构体需要内存帧 (内部错误)"); return 1; }
+        if (e->u.field.base->type != EXPR_IDENT) {
+            snprintf(err, errsz, "字段访问只支持 p.x 形式 (编译器小姐还没学会套娃)");
+            return 1;
+        }
+        uint32_t foff; VarType fty;
+        if (nw_field_offset(w, e->u.field.base->u.ident.name, e->u.field.name, &foff, &fty) < 0) {
+            snprintf(err, errsz, "结构体里找不到字段 '%s'", e->u.field.name); return 1;
+        }
+        nw_fload(w, foff);
+        if (nc_is_f64(fty)) wi_op(&w->w, 0xBF); /* f64.reinterpret_i64 */
+        else nw_extend_type(w, fty);
         return 0;
     }
     case EXPR_ADDRESSOF: {
@@ -2844,6 +2974,24 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 else if (bits == 16) { ncb_put8(&w->w, 0x3D); w_u32(&w->w, 1); w_u32(&w->w, 0); }
                 else if (bits == 32) { ncb_put8(&w->w, 0x3E); w_u32(&w->w, 2); w_u32(&w->w, 0); }
                 else wi_i64store(&w->w, 0);
+            }
+            break;
+        }
+        case STMT_FIELD_ASSIGN: {
+            if (!w->frame_mode) { snprintf(err, errsz, "WASM 结构体需要内存帧 (内部错误)"); return 1; }
+            uint32_t foff; VarType fty;
+            if (nw_field_offset(w, s->u.field_assign.base, s->u.field_assign.field, &foff, &fty) < 0) {
+                snprintf(err, errsz, "结构体里找不到字段 '%s'", s->u.field_assign.field); return 1;
+            }
+            if (nc_is_f64(fty)) {
+                if (nw_f64_operand(w, s->u.field_assign.value, err, errsz)) return 1;
+                wi_op(&w->w, 0xBD); /* i64.reinterpret_f64 */
+                nw_fstore(w, foff);
+            } else {
+                if (nw_expr(w, s->u.field_assign.value, err, errsz)) return 1;
+                if (!nw_is_f64(s->u.field_assign.value)) nw_trunc_type(w, fty);
+                else wi_op(&w->w, 0xAA); /* i64.trunc_f64_s */
+                nw_fstore(w, foff);
             }
             break;
         }
