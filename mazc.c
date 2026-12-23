@@ -7147,7 +7147,9 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     }
     case STMT_READFILE: {
         int sid = c_get_string(s->u.readfile.path);
-        fprintf(out, "%s = maz_readfile(__maz_cstr_%d);\n", s->u.readfile.var, sid);
+        SymEntry *v = scope_lookup(sc, s->u.readfile.var, TYPE_UNKNOWN);
+        VarType vt = v ? v->type : TYPE_TXT;
+        fprintf(out, "%s = maz_readfile(__maz_cstr_%d);\n", c_var_name(s->u.readfile.var, vt), sid);
         break;
     }
     case STMT_WRITEFILE: {
@@ -7928,6 +7930,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -g             生成调试信息\n");
     fprintf(stderr, "  -O<级别>       优化级别 (0-3，默认1)\n");
     fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64)\n");
+    fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --freestanding  独立环境模式 (不链接运行时, 不生成 main)\n");
     fprintf(stderr, "  -e <函数名>     指定入口函数 (自动启用 freestanding)\n");
     fprintf(stderr, "  -T <脚本>       指定链接器脚本\n");
@@ -7976,6 +7979,8 @@ int main(int argc, char **argv) {
                 if (opt_level < 0 || opt_level > 3) opt_level = 1;
             } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
                 target_str = argv[++i];
+            } else if (strcmp(argv[i], "--force-c") == 0) {
+                g_maz_force_c_backend = 1;
             } else if (strcmp(argv[i], "--freestanding") == 0 || strcmp(argv[i], "-ffreestanding") == 0) {
                 g_freestanding = 1;
             } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {

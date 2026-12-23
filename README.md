@@ -27,7 +27,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
   - **字符串增强**：拼接 (`+`)、比较 (`==` `!=` `<` `>` `<=` `>=`)、`len`、`s[i]` 下标读写
   - **指针**：取地址 `&x`、解引用 `*p` 与解引用赋值 (ELF/PE/WASM 三目标均原生支持, 可作函数参数传递)
   - **类型化函数 ABI**：`double`/`txt`/`docx`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
-  - **输入与文件 I/O**：`in <== x`（按目标类型读整数/整行字符串）、`readfile "path" <== s`、`writefile "path" ==> expr`（ELF 用 Linux syscall、WASM 用宿主 import，均零外部依赖；Windows PE 走 C 工具链）
+  - **输入与文件 I/O**：`in <== x`（按目标类型读整数/整行字符串）、`readfile "path" <== s`、`writefile "path" ==> expr`（ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖，Windows 无需 Wine / C 工具链）
   - 注：返回字符串的函数暂走 C 工具链 (多值返回); `-goto`/标签仅 ELF/PE 支持
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
 - LLVM IR / OBJ / C 模式保留为备选 (需 clang/gcc)
@@ -52,6 +52,11 @@ maz/
 ├── mazc_gui_api.h           GUI 调用的编译器接口
 ├── maz_runtime.c / .h       类型化运行时库（字符串/列表/I/O/网络/线程等）
 ├── maz_portable.h           跨平台兼容层（临时目录、getpid、管道等）
+├── maz_native_helpers.c       Linux syscall 运行时 helper 源码
+├── maz_native_helpers_win.c   Windows Win32 API 运行时 helper 源码
+├── maz_native_helpers.h / _win.h  预编译 helper 机器码 (由下面脚本生成)
+├── gen_helpers.py / _win.py  从 helper 目标文件生成机器码数组
+├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
 ├── build.sh                 Linux 一键构建
 ├── build_msys2.sh           Windows（MSYS2/MinGW）一键构建
 ├── build_windows.bat        Windows 双击构建入口
@@ -119,7 +124,27 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc -O2 input.txt -o output   # 优化级别 0~3
 ./mazc a.txt b.txt -o output     # 多文件编译链接
 ./mazc --target linux-aarch64 input.txt -o output   # 交叉编译
+./mazc --force-c input.txt -o output # 强制走 C 工具链回退 (用于对比验证)
 ./mazc --help                    # 全部选项
+```
+
+### Windows I/O 等价性验证
+
+`in` 输入与文件读写在 Linux ELF（syscall）、Windows PE（Win32 API）、WebAssembly（宿主 import）三目标均原生直译完成，零外部工具链。可用对比脚本核验 Windows 原生 PE 与 Windows C 回退产物的 I/O 行为完全重合（Linux 下借助 mingw-w64 + Wine 交叉验证，Windows 真机直接运行）：
+
+```bash
+python3 tools/compare_win_io.py
+```
+
+若修改了 helper 源码，需重新生成内嵌机器码：
+
+```bash
+gcc -c -O2 -fno-builtin -fno-stack-protector -fno-pic -mno-red-zone \
+    -ffunction-sections -fdata-sections maz_native_helpers.c -o /tmp/h.o
+python3 gen_helpers.py /tmp/h.o maz_native_helpers.h
+x86_64-w64-mingw32-gcc -c -O2 -fno-builtin -fno-stack-protector \
+    -ffunction-sections -fdata-sections maz_native_helpers_win.c -o /tmp/hw.o
+python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 ```
 
 ### 图形界面
