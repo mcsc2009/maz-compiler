@@ -128,6 +128,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc --target wasm input.txt -o output.bin        # 输出目标显式指定, 不靠后缀
 ./mazc hello.anything -o output     # 输入不限后缀与魔数 (任意可读源码均可)
 ./mazc --force-c input.txt -o output # 强制走 C 工具链回退 (用于对比验证)
+./mazc --trust-me input.txt -o output # 信任程序员模式 (关闭所有检查, 默认关闭)
 ./mazc --help                    # 全部选项
 ```
 
@@ -185,6 +186,21 @@ maz **不规定文件后缀，也不要求魔数**——哲学是「内容优于
 
 ```bash
 python3 tools/test_no_suffix_magic.py   # 任意后缀/无后缀/BOM/目标文件嗅探/--target wasm 全回归
+```
+
+## 信任程序员开关
+
+C 语言同款哲学：默认仍保留全部检查（作用域、借用、路径安全、堆越界保护），加上 `--trust-me`（别名 `--unchecked`）后一次性关闭全部检查，把越界与未定义行为的责任交还程序员：
+
+| 检查 | 默认（关闭开关） | `--trust-me` |
+|---|---|---|
+| 作用域检查（未声明/重复变量 E1042/E1043） | 编译期拦截 | 放行 |
+| 借用检查器（借用冲突/未释放 E1011–E1015） | 编译期拦截 | 放行 |
+| 路径安全检查（shell 元字符 E3008） | 拒绝危险路径 | 放行 |
+| 堆越界保护（`mh_alloc` 越界返回 0、helper 安全退化） | 开启 | 关闭，回归裸指针 UB |
+
+```bash
+python3 tools/test_trust_me.py   # 两态行为对照全回归 (14 项)
 ```
 
 ## 一个例子

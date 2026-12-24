@@ -509,6 +509,8 @@ static void nc_layout_data(NC *c) {
     /* itoa / ftoa / written / newline 缓冲 (偏移 8..0x98, 索引 136 为 '\n') */
     unsigned char scratch[144]; memset(scratch, 0, sizeof(scratch)); scratch[136] = '\n';
     ncb_write(&c->data, scratch, sizeof(scratch));
+    /* 偏移 0x98: 堆越界保护开关 (1=保护, 0=信任程序员), 与 maz_native_helpers.c 的 HEAP_CHECK 一致 */
+    ncb_put8(&c->data, g_maz_trust_programmer ? 0 : 1);
     /* 字符串常量从 NC_STR_BASE 开始 */
     size_t str_start = (size_t)(NC_STR_BASE - NC_DATA_ADDR);
     while (c->data.len < str_start) ncb_put8(&c->data, 0);
@@ -2320,11 +2322,14 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         wi_gget(&b, 0); wi_set(&b, 1); /* old = heap_ptr */
         wi_gget(&b, 0); wi_get(&b, 0); wi_i64c(&b, 7); REP(0x7C); wi_i64c(&b, -8); REP(0x83);
         wi_addr32(&b); REP(0x6A); wi_set(&b, 2); /* new = (old + size + 7) & -8 */
-        /* 越界或加法溢出 → 返回 0 (调用方必须检查, 绝不写空地址) */
-        wi_get(&b, 2); wi_i32c(&b, NW_HEAP_LIMIT); REP(0x4B); /* i32.gt_u: new > limit */
-        REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
-        wi_get(&b, 2); wi_get(&b, 1); REP(0x49); /* i32.lt_u: new < old → 溢出 */
-        REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
+        /* 越界或加法溢出 → 返回 0 (调用方必须检查, 绝不写空地址);
+         * --trust-me 时跳过全部边界检查, 回归裸指针 UB 语义 */
+        if (!g_maz_trust_programmer) {
+            wi_get(&b, 2); wi_i32c(&b, NW_HEAP_LIMIT); REP(0x4B); /* i32.gt_u: new > limit */
+            REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
+            wi_get(&b, 2); wi_get(&b, 1); REP(0x49); /* i32.lt_u: new < old → 溢出 */
+            REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
+        }
         wi_get(&b, 2); wi_gset(&b, 0);
         wi_get(&b, 1); REP(0xAD);
         break;

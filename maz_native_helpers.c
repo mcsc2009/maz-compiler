@@ -27,6 +27,7 @@
 #endif
 
 #define HEAP_PTR_ADDR  (*(uint64_t *)0x404000ull)
+#define HEAP_CHECK     (*(uint8_t *)0x404098ull) /* 1=启用堆越界保护, 0=信任程序员(不检查) */
 #define HEAP_BASE      0x414000ull
 #define HEAP_LIMIT     0x2414000ull  /* HEAP_BASE + 32MB */
 
@@ -37,7 +38,7 @@ typedef struct { int64_t *items; int64_t size; int64_t cap; } MazBox;
 __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
     uint64_t p = HEAP_PTR_ADDR;
     uint64_t n = (p + size + 7ull) & ~7ull;
-    if (p < HEAP_BASE || n < p || n > HEAP_LIMIT) return 0;
+    if (HEAP_CHECK && (p < HEAP_BASE || n < p || n > HEAP_LIMIT)) return 0;
     HEAP_PTR_ADDR = n;
     return p;
 }

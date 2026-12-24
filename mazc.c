@@ -1003,6 +1003,10 @@ typedef struct StructDef {
 static StructDef *g_structs = NULL;
 static void precollect_struct_names(const char *src);
 
+/* 「信任程序员」开关: 打开后关闭全部编译期检查 (作用域/借用/路径),
+ * 默认关闭, 保留的所有护栏与既有行为完全一致。C 语言同款哲学。 */
+static int g_maz_trust_programmer = 0;
+
 /* 内核开发编译选项 */
 static int g_freestanding = 0;
 static char g_entry_name[128] = "";
@@ -1686,6 +1690,7 @@ static void borrow_check_reset(void) {
 }
 
 static void borrow_check_add(const char *var_name, int is_mut, int line, int col) {
+    if (g_maz_trust_programmer) return;
     if (g_borrow_count >= MAX_BORROWS) {
         fprintf(stderr, "编译器小姐[E1011][%d:%d]: 借用太多啦, 脑子装不下了 (最多 %d 个)\n", line, col > 0 ? col : 1, MAX_BORROWS);
         exit(1);
@@ -1709,6 +1714,7 @@ static void borrow_check_add(const char *var_name, int is_mut, int line, int col
 }
 
 static void borrow_check_remove(const char *var_name, int line, int col) {
+    if (g_maz_trust_programmer) return;
     int found = 0;
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
@@ -1727,6 +1733,7 @@ static void borrow_check_remove(const char *var_name, int line, int col) {
 
 /* 检查变量是否被借用 (用于 kill 时) */
 static void borrow_check_before_kill(const char *var_name, int line, int col) {
+    if (g_maz_trust_programmer) return;
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
             fprintf(stderr, "编译器小姐[E1014][%d:%d]: 借用冲突! 变量 '%s' 在第 %d 行被借用了, 不能 kill\n",
@@ -1738,6 +1745,7 @@ static void borrow_check_before_kill(const char *var_name, int line, int col) {
 
 /* 检查函数结束时所有借用是否已释放 */
 static void borrow_check_verify_all_freed(int line, int col) {
+    if (g_maz_trust_programmer) return;
     if (g_borrow_count > 0) {
         fprintf(stderr, "编译器小姐[E1015][%d:%d]: 函数结束时还有 %d 个借用没有释放:\n", line, col > 0 ? col : 1, g_borrow_count);
         for (int i = 0; i < g_borrow_count; i++) {
@@ -6651,6 +6659,7 @@ static const char *find_runtime_lib(void) {
 
 /* 校验路径是否安全（不含 shell 元字符），防止命令注入 */
 static int path_is_safe(const char *path) {
+    if (g_maz_trust_programmer) return 1;
     if (!path) return 0;
     /* 拒绝包含 shell 危险字符的路径 */
     const char *dangerous = "|&;`$(){}[]<>!?*~'\"\\\n\r\t";
@@ -7753,7 +7762,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
         free(src);
         return 1;
     }
-    if (scope_check_program(prog) != 0) {
+    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
@@ -7818,7 +7827,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     struct_collect(prog);
 
     /* 生成 C 代码 */
-    if (scope_check_program(prog) != 0) {
+    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
@@ -7944,7 +7953,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
         free(src);
         return 1;
     }
-    if (scope_check_program(prog) != 0) {
+    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
@@ -8123,6 +8132,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -O<级别>       优化级别 (0-3，默认1)\n");
     fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64/wasm)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
+    fprintf(stderr, "  --trust-me      信任程序员模式: 关闭全部编译期检查 (默认关闭)\n");
     fprintf(stderr, "  --freestanding  独立环境模式 (不链接运行时, 不生成 main)\n");
     fprintf(stderr, "  -e <函数名>     指定入口函数 (自动启用 freestanding)\n");
     fprintf(stderr, "  -T <脚本>       指定链接器脚本\n");
@@ -8178,6 +8188,8 @@ int main(int argc, char **argv) {
                 }
             } else if (strcmp(argv[i], "--force-c") == 0) {
                 g_maz_force_c_backend = 1;
+            } else if (strcmp(argv[i], "--trust-me") == 0 || strcmp(argv[i], "--unchecked") == 0) {
+                g_maz_trust_programmer = 1;
             } else if (strcmp(argv[i], "--freestanding") == 0 || strcmp(argv[i], "-ffreestanding") == 0) {
                 g_freestanding = 1;
             } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
@@ -8461,7 +8473,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     Stmt *prog = parse_program();
     struct_collect(prog);
 
-    if (scope_check_program(prog) != 0) {
+    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         gui_capture_stop();
