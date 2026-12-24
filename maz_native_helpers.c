@@ -14,8 +14,10 @@
  *
  * 数据段布局 (ELF/PE 均为 NC_DATA_ADDR = 0x404000):
  *   0x404000              : heap_ptr (uint64, 当前堆顶)
- *   0x404008 .. 0x41E008  : 堆空间 (~120KB, bump allocator)
- *   0x41E008 ..           : 字符串常量区
+ *   0x404008 .. 0x404098  : itoa/ftoa/written/nl 缓冲
+ *   0x4040A0 .. 0x414000  : 字符串常量区 (~64KB, 写在文件里)
+ *   0x414000 .. 0x2414000 : 堆空间 (32MB, BSS 零填充, 不撑大输出文件)
+ * 堆从常量区之后开始, 越界时 mh_alloc 返回 0, 各 helper 安全退化而不写空指针。
  * ============================================================ */
 #include <stdint.h>
 
@@ -25,17 +27,17 @@
 #endif
 
 #define HEAP_PTR_ADDR  (*(uint64_t *)0x404000ull)
-#define HEAP_BASE      0x404008ull
-#define HEAP_LIMIT     0x41E000ull
+#define HEAP_BASE      0x414000ull
+#define HEAP_LIMIT     0x2414000ull  /* HEAP_BASE + 32MB */
 
 typedef struct { uint64_t ptr, len; } MazStr;
 typedef struct { int64_t *items; int64_t size; int64_t cap; } MazBox;
 
-/* 8 字节对齐的 bump 分配; 越界返回 0 */
+/* 8 字节对齐的 bump 分配; 越界或溢出返回 0 (调用方必须检查) */
 __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
     uint64_t p = HEAP_PTR_ADDR;
     uint64_t n = (p + size + 7ull) & ~7ull;
-    if (n > HEAP_LIMIT) return 0;
+    if (p < HEAP_BASE || n < p || n > HEAP_LIMIT) return 0;
     HEAP_PTR_ADDR = n;
     return p;
 }
@@ -44,6 +46,7 @@ __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
 __attribute__((used, noinline)) MAZ_ABI MazStr mh_str_concat(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
     uint64_t total = alen + blen;
     uint64_t p = mh_alloc(total + 1);
+    if (!p) { MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     const char *sa = (const char *)a, *sb = (const char *)b;
     for (uint64_t i = 0; i < alen; i++) d[i] = sa[i];
@@ -75,6 +78,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_str_set_at(uint64_t a, uint64_
     uint64_t i = (uint64_t)idx;
     uint64_t nlen = (i >= alen) ? (i + 1) : alen;
     uint64_t p = mh_alloc(nlen + 1);
+    if (!p) { MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     const char *sa = (const char *)a;
     for (uint64_t k = 0; k < alen; k++) d[k] = sa[k];
@@ -87,6 +91,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_str_set_at(uint64_t a, uint64_
 
 __attribute__((used, noinline)) MAZ_ABI MazStr mh_str_dup_n(uint64_t a, uint64_t alen) {
     uint64_t p = mh_alloc(alen + 1);
+    if (!p) { MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     const char *sa = (const char *)a;
     for (uint64_t i = 0; i < alen; i++) d[i] = sa[i];
@@ -98,32 +103,38 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_str_dup_n(uint64_t a, uint64_t
 /* ---- Box (动态列表) ---- */
 __attribute__((used, noinline)) MAZ_ABI uint64_t mh_box_create(void) {
     uint64_t p = mh_alloc(24);
+    if (!p) return 0;
     MazBox *b = (MazBox *)p;
     b->items = 0; b->size = 0; b->cap = 0;
     return p;
 }
 
 __attribute__((used, noinline)) MAZ_ABI int64_t mh_box_len(uint64_t box) {
+    if (!box) return 0;
     return ((MazBox *)box)->size;
 }
 
 __attribute__((used, noinline)) MAZ_ABI int64_t mh_box_at(uint64_t box, int64_t idx) {
+    if (!box) return 0;
     MazBox *b = (MazBox *)box;
     if (idx < 0 || idx >= b->size) return 0;
     return b->items[idx];
 }
 
 __attribute__((used, noinline)) MAZ_ABI void mh_box_set(uint64_t box, int64_t idx, int64_t val) {
+    if (!box) return;
     MazBox *b = (MazBox *)box;
     if (idx < 0 || idx >= b->size) return;
     b->items[idx] = val;
 }
 
 __attribute__((used, noinline)) MAZ_ABI void mh_box_push(uint64_t box, int64_t val) {
+    if (!box) return;
     MazBox *b = (MazBox *)box;
     if (b->size >= b->cap) {
         int64_t ncap = b->cap ? b->cap * 2 : 8;
         int64_t *ni = (int64_t *)mh_alloc((uint64_t)ncap * 8ull);
+        if (!ni) return;
         for (int64_t i = 0; i < b->size; i++) ni[i] = b->items[i];
         b->items = ni; b->cap = ncap;
     }
@@ -131,11 +142,13 @@ __attribute__((used, noinline)) MAZ_ABI void mh_box_push(uint64_t box, int64_t v
 }
 
 __attribute__((used, noinline)) MAZ_ABI void mh_box_pop(uint64_t box) {
+    if (!box) return;
     MazBox *b = (MazBox *)box;
     if (b->size > 0) b->size--;
 }
 
 __attribute__((used, noinline)) MAZ_ABI void mh_box_clear(uint64_t box) {
+    if (!box) return;
     ((MazBox *)box)->size = 0;
 }
 
@@ -204,6 +217,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_scan_str(void) {
     }
     while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
     uint64_t p = mh_alloc(n + 1);
+    if (!p) { MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     for (uint64_t i = 0; i < n; i++) d[i] = buf[i];
     d[n] = 0;
@@ -237,6 +251,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_readfile(uint64_t path, uint64
     if (sz < 0) sz = 0;
     mh_sys3(SYS_LSEEK, fd, 0, 0);           /* SEEK_SET */
     uint64_t p = mh_alloc((uint64_t)sz + 1);
+    if (!p) { mh_sys3(SYS_CLOSE, fd, 0, 0); MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     uint64_t got = 0;
     while (got < (uint64_t)sz) {

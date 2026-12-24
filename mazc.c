@@ -6883,11 +6883,12 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
         if (e->u.num.is_int)
             fprintf(out, "%lldLL", e->u.num.ival);
         else {
-            /* 双精度: 确保输出可解析的格式 */
+            /* 双精度: %.17g 保证 IEEE754 round-trip, 避免 %g 的 6 位有效数字
+             * 把 13214226602.56652 悄悄截断成 1.32142e+10 (直译/C 回退路径等价) */
             char buf[64];
-            snprintf(buf, sizeof(buf), "%g", e->u.num.dval);
+            snprintf(buf, sizeof(buf), "%.17g", e->u.num.dval);
             /* 确保包含小数点或科学计数法 */
-            if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'n'))
+            if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E') && !strchr(buf, 'n'))
                 strcat(buf, ".0");
             fprintf(out, "%s", buf);
         }

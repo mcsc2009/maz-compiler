@@ -25,6 +25,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#  include <sys/stat.h>
+#endif
 #include "maz_native_helpers.h"
 #include "maz_native_helpers_win.h"
 
@@ -44,15 +47,21 @@ enum {
 };
 #define NC_PE_IAT(n) (NC_IMAGE_BASE + NC_PE_IAT_RVA + (uint64_t)(n) * 8)
 #define NC_MAX_CODE_SIZE (15 * 1024)   /* 受代码段(0x400100)到数据段(0x404000)间距硬约束 */
-#define NC_MAX_DATA_SIZE (62 * 1024)
-/* 数据段布局: 0x404000=堆顶指针, +8..+0x1DF00=堆空间, +0x1E000=字符串常量,
- * +0x1DF00=itoa缓冲, +0x1DF40=ftoa缓冲 (与 maz_native_helpers.c 一致) */
+#define NC_MAX_DATA_SIZE (64 * 1024)   /* 文件内实际数据段大小 (字符串常量 + 缓冲) */
+/* 数据段布局 (与 maz_native_helpers.c 一致):
+ *   0x404000        : heap_ptr
+ *   +0x8..+0x98     : itoa/ftoa/written/nl 缓冲
+ *   +0xA0..+0x10000 : 字符串常量区 (~64KB)
+ *   +0x10000        : 堆基址 0x414000, 堆上限 0x2414000 (32MB, BSS 零填充)
+ * 堆放在文件数据之后, 由 ELF p_memsz / PE VirtualSize 声明为 BSS,
+ * 因此 32MB 堆不会撑大输出文件; 越界时 mh_alloc 返回 0, 不会写空指针。 */
 #define NC_HEAP_PTR_ADDR NC_DATA_ADDR
-#define NC_HEAP_BASE     (NC_DATA_ADDR + 8ull)
-#define NC_HEAP_LIMIT    (NC_DATA_ADDR + 0x1DF00ull)
-#define NC_STR_BASE      (NC_DATA_ADDR + 0x1E000ull)
-#define NC_ITOA_BUF_OFF  0x1DF00ull
-#define NC_FTOA_BUF_OFF  0x1DF40ull
+#define NC_ITOA_BUF_OFF  0x8ull
+#define NC_FTOA_BUF_OFF  0x48ull
+#define NC_STR_BASE      (NC_DATA_ADDR + 0xA0ull)
+#define NC_HEAP_BASE     (NC_DATA_ADDR + 0x10000ull)
+#define NC_HEAP_LIMIT    (NC_DATA_ADDR + 0x2010000ull)
+#define NC_DATA_FILE_END NC_HEAP_BASE
 /* 以下为编译器内部表容量, 均堆分配 (见 NC), 提高上限不会撑爆栈 */
 #define NC_MAX_LOCALS    2048
 #define NC_MAX_FUNCS     256
@@ -121,6 +130,7 @@ typedef struct {
     NCGoto *goto_labels; int ngoto;
     int reject_goto;   /* WASM: 不支持任意跳转 */
     int goto_seen;
+    VarType cur_ret_type; /* 当前函数的返回类型 (STMT_RETURN 截断用) */
 } NC;
 
 static void nc_init(NC *c, int is_pe, uint64_t code_addr) {
@@ -240,6 +250,16 @@ static void nc_load_width(NC *c, int32_t disp, int bits, int unsign) {
         else { ncb_put8(&c->code, 0x0F); ncb_put8(&c->code, 0xBE); }        /* movsx rax, byte */
         ncb_put8(&c->code, 0x40 | (X_RAX<<3) | (X_RBP&7)); ncb_put8(&c->code, disp & 0xFF);
     }
+}
+/* 把 rax 按 32 位有符号截断并符号扩展到 64 位: movsxd rax, eax (48 63 C0) */
+static void x_ext32_rax(NC *c) {
+    ncb_put8(&c->code, 0x48); ncb_put8(&c->code, 0x63); ncb_put8(&c->code, 0xC0);
+}
+/* 把任意寄存器 r 按 32 位有符号截断: movsxd r64, r32 (REX.W 63 /r) */
+static void x_ext32_reg(NC *c, int r) {
+    int rex = 0x48; if (r >= 8) rex |= 0x41;
+    ncb_put8(&c->code, rex); ncb_put8(&c->code, 0x63);
+    ncb_put8(&c->code, 0xC0 | ((r&7)<<3) | (r&7));
 }
 static void x_push(NC *c, int r) { if (r >= 8) ncb_put8(&c->code, 0x41); ncb_put8(&c->code, 0x50 + (r&7)); }
 static void x_pop(NC *c, int r)  { if (r >= 8) ncb_put8(&c->code, 0x41); ncb_put8(&c->code, 0x58 + (r&7)); }
@@ -478,19 +498,16 @@ static void nc_layout_data(NC *c) {
     c->heap_base = NC_HEAP_BASE;
     c->itoa_buf_addr = NC_DATA_ADDR + NC_ITOA_BUF_OFF;
     c->ftoa_buf_addr = NC_DATA_ADDR + NC_FTOA_BUF_OFF;
-    c->written_addr = NC_DATA_ADDR + NC_ITOA_BUF_OFF + 64;
-    c->nl_addr = NC_DATA_ADDR + NC_ITOA_BUF_OFF + 72;
+    /* itoa 占 64B, ftoa 占 64B (最长 1+19+1+6=27B);
+     * written / nl 必须放在 ftoa 之后, 否则长浮点输出会踩坏换行符缓冲 */
+    c->written_addr = NC_DATA_ADDR + NC_ITOA_BUF_OFF + 128;
+    c->nl_addr = NC_DATA_ADDR + NC_ITOA_BUF_OFF + 136;
     /* 偏移 0: 堆顶指针初值 = 堆基址 */
     unsigned char hp[8]; uint64_t hb = c->heap_base;
     for (int i = 0; i < 8; i++) hp[i] = (unsigned char)(hb >> (i*8));
     ncb_write(&c->data, hp, 8);
-    /* 堆空间零填充直到 itoa 缓冲 */
-    size_t heap_sz = (size_t)(NC_ITOA_BUF_OFF - 8);
-    unsigned char *heap_zeros = (unsigned char *)calloc(heap_sz, 1);
-    ncb_write(&c->data, heap_zeros, heap_sz);
-    free(heap_zeros);
-    /* itoa / ftoa / written / newline 缓冲 */
-    unsigned char scratch[80]; memset(scratch, 0, sizeof(scratch)); scratch[72] = '\n';
+    /* itoa / ftoa / written / newline 缓冲 (偏移 8..0x98, 索引 136 为 '\n') */
+    unsigned char scratch[144]; memset(scratch, 0, sizeof(scratch)); scratch[136] = '\n';
     ncb_write(&c->data, scratch, sizeof(scratch));
     /* 字符串常量从 NC_STR_BASE 开始 */
     size_t str_start = (size_t)(NC_STR_BASE - NC_DATA_ADDR);
@@ -501,6 +518,9 @@ static void nc_layout_data(NC *c) {
         off += (size_t)c->strs[i].len;
         ncb_write(&c->data, c->strs[i].s, (size_t)c->strs[i].len);
     }
+    /* 补齐到堆基址: 文件内不含 32MB 堆, 其余由 OS 零填充为 BSS */
+    size_t file_end = (size_t)(NC_DATA_FILE_END - NC_DATA_ADDR);
+    while (c->data.len < file_end) ncb_put8(&c->data, 0);
 }
 
 /* 预扫描收集字符串 */
@@ -617,13 +637,15 @@ static int nc_field_offset(NC *c, int lidx, const char *field, int32_t *out_off,
 }
 static int nc_is_strtype(VarType t) { return t == TYPE_TXT || t == TYPE_DOCX; }
 static int nc_is_f64(VarType t) { return t == TYPE_DOUBLE; }
-/* 固定宽度整数的位宽（0 表示平台默认 64 位） */
+/* 固定宽度整数的位宽（0 表示平台默认 64 位）。
+ * int 与 s32 一致按 32 位有符号处理, 与语言文档、C 回退 int、LLVM IR i32 对齐,
+ * 避免同一份 maz 在直译后端与 C 回退产生不同的整数溢出结果。 */
 static int nc_type_bits(VarType t) {
     switch (t) {
     case TYPE_U8: case TYPE_S8: case TYPE_CHAR: return 8;
     case TYPE_U16: case TYPE_S16: return 16;
-    case TYPE_U32: case TYPE_S32: return 32;
-    default: return 0; /* int/long/u64/s64/double/box/pointer/unknown: 64 位 */
+    case TYPE_INT: case TYPE_U32: case TYPE_S32: return 32;
+    default: return 0; /* long/u64/s64/double/box/pointer/unknown: 64 位 */
     }
 }
 /* 是否无符号类型 */
@@ -1111,6 +1133,8 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         else if (arith == 8) { x_xchg_rax_rcx(c); x_shl_rax_cl(c); }
         else if (arith == 9) { x_xchg_rax_rcx(c); x_sar_rax_cl(c); }
         else ng_emit_cmp(c, cc);
+        /* int 为 32 位有符号: 算术结果须按结果类型截断, 与 C 回退 int 一致 */
+        if (nc_type_bits(e->value_type) == 32) x_ext32_rax(c);
         return 0;
     }
     case EXPR_UNARY:
@@ -1139,6 +1163,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         if (e->u.unary.op == TOK_NOT) { x_test_r64_r64(c, X_RAX, X_RAX); x_setcc(c, 0); x_movzx_rax_al(c); }
         else if (e->u.unary.op == TOK_BIT_NOT) x_not_rax(c);
         else x_neg_rax(c);
+        if (nc_type_bits(e->value_type) == 32) x_ext32_rax(c);
         return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
@@ -1183,6 +1208,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
             x_call_label(c, c->funcs[fi].label);
             ng_call_unpad(c, 0);
         }
+        if (nc_type_bits(c->funcs[fi].stmt->u.func.ret_type.type) == 32) x_ext32_rax(c);
         return 0;
     }
     default:
@@ -1327,7 +1353,10 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_RETURN:
-            if (s->u.ret.value) { if (ng_expr(c, s->u.ret.value, err, errsz)) return 1; }
+            if (s->u.ret.value) {
+                if (ng_expr(c, s->u.ret.value, err, errsz)) return 1;
+                if (nc_type_bits(c->cur_ret_type) == 32) x_ext32_rax(c);
+            }
             else x_mov_r_imm32(c, X_RAX, 0);
             x_ret_like(c);
             break;
@@ -1368,6 +1397,8 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                         continue;
                     }
                     if (ng_expr(c, oe, err, errsz)) return 1;
+                    /* int 是 32 位: 直接输出表达式也要截断, 与 C 回退 maz_print_int(int) 一致 */
+                    if (oe && nc_type_bits(oe->value_type) == 32) x_ext32_rax(c);
                     x_mov_r64_r64(c, X_RDI, X_RAX);
                 }
                 x_call_label(c, kind == OUT_EXPR ? c->helper_pi : c->helper_ps);
@@ -1721,6 +1752,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
         if (s->type == STMT_FUNCTION) {
             int fi = nc_find_func(&c, s->u.func.name);
             nc_bind(&c, c.funcs[fi].label);
+            c.cur_ret_type = s->u.func.ret_type.type;
             size_t sub_pos;
             ng_prologue(&c, &sub_pos);
             int nparams = s->u.func.param_count;
@@ -1736,10 +1768,14 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
                     int32_t off = c.locals[idx].off - 8 * k;
                     if (is_pe) {
                         static const int wregs[4] = { X_RCX, X_RDX, X_R8, X_R9 };
-                        x_mov_rm64_r64(&c, X_RBP, off, wregs[slot + k]);
+                        int reg = wregs[slot + k];
+                        if (k == 0 && nc_type_bits(pt) == 32) x_ext32_reg(&c, reg);
+                        x_mov_rm64_r64(&c, X_RBP, off, reg);
                     } else {
                         static const int lregs[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
-                        x_mov_rm64_r64(&c, X_RBP, off, lregs[slot + k]);
+                        int reg = lregs[slot + k];
+                        if (k == 0 && nc_type_bits(pt) == 32) x_ext32_reg(&c, reg);
+                        x_mov_rm64_r64(&c, X_RBP, off, reg);
                     }
                 }
                 slot += nsl;
@@ -1803,6 +1839,8 @@ static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, 
     uint64_t entry = NC_ELF_CODE_ADDR + entry_pos;
     uint64_t code_off = 0x100, data_off = 0x4000;
     uint64_t filesz = data_off + data->len;
+    /* p_memsz 覆盖 32MB 堆 (BSS), p_filesz 只含实际数据段, 不撑大 ELF 文件 */
+    uint64_t memsz = NC_HEAP_LIMIT - NC_IMAGE_BASE;
     memcpy(eh + 24, &entry, 8);
     uint64_t phoff = 64; memcpy(eh + 32, &phoff, 8);
     uint32_t ehsize = 64; memcpy(eh + 52, &ehsize, 4);
@@ -1815,7 +1853,7 @@ static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, 
     uint64_t vaddr = NC_IMAGE_BASE;
     memcpy(ph + 16, &vaddr, 8); memcpy(ph + 24, &vaddr, 8);
     memcpy(ph + 32, &filesz, 8);
-    memcpy(ph + 40, &filesz, 8);
+    memcpy(ph + 40, &memsz, 8);
     uint64_t align = 0x1000; memcpy(ph + 48, &align, 8);
     fwrite(ph, 1, 56, out);
     for (uint64_t i = 120; i < code_off; i++) fputc(0, out);
@@ -1823,6 +1861,9 @@ static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, 
     for (uint64_t i = code_off + code->len; i < data_off; i++) fputc(0, out);
     fwrite(data->buf, 1, data->len, out);
     fclose(out);
+#if !defined(_WIN32)
+    chmod(out_path, 0755); /* 直译 ELF 直接可执行, 不必再手动 chmod +x */
+#endif
     return 0;
 }
 
@@ -1832,7 +1873,9 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     size_t text_len = code->len + 0x200;
     size_t text_raw = (text_len + 0x1FF) & ~(size_t)0x1FF;
     size_t data_raw = (data->len + 0x1FF) & ~(size_t)0x1FF;
-    uint32_t size_of_image = (uint32_t)(((0x4000 + data_raw) + 0xFFF) & ~(uint32_t)0xFFF);
+    /* .data VirtualSize 覆盖 32MB 堆 (BSS), SizeOfRawData 只含实际数据段 */
+    uint32_t data_vsize = (uint32_t)(NC_HEAP_LIMIT - NC_DATA_ADDR);
+    uint32_t size_of_image = (uint32_t)(((0x4000 + data_vsize) + 0xFFF) & ~(uint32_t)0xFFF);
 
     unsigned char dos[64]; memset(dos, 0, 64);
     dos[0] = 'M'; dos[1] = 'Z';
@@ -1877,7 +1920,7 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     fwrite(sh, 1, 40, out);
     memset(sh, 0, 40);
     memcpy(sh + 0, ".data\0\0\0", 8);
-    vsize = (uint32_t)data->len; vaddr = 0x4000;
+    vsize = data_vsize; vaddr = 0x4000;
     rsize = (uint32_t)data_raw; roff = 0x200 + (uint32_t)text_raw;
     memcpy(sh + 8, &vsize, 4); memcpy(sh + 12, &vaddr, 4);
     memcpy(sh + 16, &rsize, 4); memcpy(sh + 20, &roff, 4);
@@ -1924,6 +1967,7 @@ enum {
 #define NW_IMPORTS 11  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
                         * 7 writefile, 8 itoa, 9 ftoa, 10 filesize */
 #define NW_HBASE   NW_IMPORTS
+#define NW_HEAP_LIMIT (8 * 1024 * 1024)  /* WASM 堆上限 8MB, 之上留给帧栈; 越界返回 0 */
 
 typedef struct {
     NCBuf w;                     /* 整个模块 */
@@ -2271,17 +2315,24 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
     } while (0)
 
     switch (idx) {
-    case WH_ALLOC: { /* params: 0=size; locals: 1=p(i32) */
-        nw_emit_body_begin(&b, 0, 1);
-        wi_gget(&b, 0); wi_set(&b, 1);
+    case WH_ALLOC: { /* params: 0=size(i64); locals: 1=old(i32), 2=new(i32) */
+        nw_emit_body_begin(&b, 0, 2);
+        wi_gget(&b, 0); wi_set(&b, 1); /* old = heap_ptr */
         wi_gget(&b, 0); wi_get(&b, 0); wi_i64c(&b, 7); REP(0x7C); wi_i64c(&b, -8); REP(0x83);
-        wi_addr32(&b); REP(0x6A); wi_gset(&b, 0);
+        wi_addr32(&b); REP(0x6A); wi_set(&b, 2); /* new = (old + size + 7) & -8 */
+        /* 越界或加法溢出 → 返回 0 (调用方必须检查, 绝不写空地址) */
+        wi_get(&b, 2); wi_i32c(&b, NW_HEAP_LIMIT); REP(0x4B); /* i32.gt_u: new > limit */
+        REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
+        wi_get(&b, 2); wi_get(&b, 1); REP(0x49); /* i32.lt_u: new < old → 溢出 */
+        REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
+        wi_get(&b, 2); wi_gset(&b, 0);
         wi_get(&b, 1); REP(0xAD);
         break;
     }
     case WH_BOX_CREATE: { /* locals: 0=p */
         nw_emit_body_begin(&b, 1, 0);
         wi_i64c(&b, 24); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 0);
+        wi_get(&b, 0); REP(0x50); REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
         for (uint32_t off = 0; off <= 16; off += 8) {
             wi_get(&b, 0); wi_addr32(&b); wi_i64c(&b, 0); wi_i64store(&b, off);
         }
@@ -2314,6 +2365,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
             REP(0x05); wi_get(&b, 3); wi_i64c(&b, 1); REP(0x86);
             REP(0x0B); wi_set(&b, 4);
             wi_get(&b, 4); wi_i64c(&b, 3); REP(0x86); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
+            wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40); REP(0x0F); REP(0x0B); /* 堆耗尽: 放弃扩容 */
             wi_i64c(&b, 0); wi_set(&b, 6);
             REP(0x02); REP(0x40); REP(0x03); REP(0x40);
                 wi_get(&b, 6); wi_get(&b, 2); REP(0x59); wi_op(&b,0x0D); w_u32(&b,1);
@@ -2351,6 +2403,9 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         wi_get(&b, 1); wi_get(&b, 3); REP(0x7C); wi_set(&b, 4);
         wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
         wi_get(&b, 4); wi_gset(&b, 1);
+        /* 堆耗尽: p==0 时安全返回空串 (len 已置 0), 不写线性内存 0 地址 */
+        wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40);
+            wi_i64c(&b, 0); wi_gset(&b, 1); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
         COPY_LOOP(wi_get(&b, 5), wi_i64c(&b, 0), wi_get(&b, 0), wi_i64c(&b, 0), 1, 6);
         COPY_LOOP(wi_get(&b, 5), wi_get(&b, 1), wi_get(&b, 2), wi_i64c(&b, 0), 3, 6);
         wi_get(&b, 5); wi_get(&b, 4); REP(0x7C); wi_addr32(&b); wi_i64c(&b, 0); wi_u8store(&b, 0);
@@ -2399,6 +2454,9 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         REP(0x0B); wi_set(&b, 4);
         wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
         wi_get(&b, 4); wi_gset(&b, 1);
+        /* 堆耗尽: p==0 时安全返回空串 (len 已置 0), 不写线性内存 0 地址 */
+        wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40);
+            wi_i64c(&b, 0); wi_gset(&b, 1); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
         COPY_LOOP(wi_get(&b, 5), wi_i64c(&b, 0), wi_get(&b, 0), wi_i64c(&b, 0), 1, 6);
         wi_get(&b, 1); wi_set(&b, 6); /* i = alen, 填充 [alen, nlen) */
         REP(0x02); REP(0x40); REP(0x03); REP(0x40);
@@ -2716,6 +2774,8 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         case TOK_GE: wi_op(&w->w, 0x59); goto iextend;
         default: snprintf(err, errsz, "这个二元运算符直译后端没配对成功 → 走 C 模式 (备选)"); return 1;
         }
+        /* int 为 32 位有符号: 整数运算结果按类型截断, 与 C 回退一致 */
+        nw_trunc_type(w, e->value_type);
         return 0;
     iextend:
         wi_op(&w->w, 0xAD);
@@ -2741,9 +2801,12 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         if (e->u.unary.op == TOK_BIT_NOT) {
             if (nw_expr(w, e->u.unary.operand, err, errsz)) return 1;
             wi_i64c(&w->w, -1); wi_op(&w->w, 0x85);
+            nw_trunc_type(w, e->value_type);
             return 0;
         }
-        return nw_neg(w, e->u.unary.operand, err, errsz);
+        if (nw_neg(w, e->u.unary.operand, err, errsz)) return 1;
+        nw_trunc_type(w, e->value_type);
+        return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
             int hidx = -1;
@@ -2808,6 +2871,8 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
             return 0;
         }
         if (nw_expr(w, ex, err, errsz)) return 1;
+        /* int 为 32 位: 直接输出整数也要截断, 与 C 回退 maz_print_int(int) 一致 */
+        if (ex) nw_trunc_type(w, ex->value_type);
         wi_call(&w->w, 0);
     }
     return 0;
@@ -3004,6 +3069,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 if (s->u.ret.value) {
                     if (nw_expr(w, s->u.ret.value, err, errsz)) return 1;
                     if (nw_is_f64(s->u.ret.value)) wi_op(&w->w, 0xAA); /* i64.trunc_f64_s */
+                    else nw_trunc_type(w, w->cur_ret_type);
                 } else wi_i64c(&w->w, 0);
             }
             if (w->frame_mode) nw_frame_leave(w); /* 归还帧栈, 不影响栈顶返回值 */
@@ -3280,8 +3346,8 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
         ncb_put8(wasm,3); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
-    /* memory section: 至少 2 页 (堆 64KB + 字符串常量) */
-    w.mem_size = (int)((((w.data_len + 131072) / 65536) + 1) * 65536);
+    /* memory section: 8MB 堆 + 64KB 帧栈余量 + 字符串常量 */
+    w.mem_size = (int)((((w.data_len + NW_HEAP_LIMIT + 65536) / 65536) + 1) * 65536);
     {
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,1);

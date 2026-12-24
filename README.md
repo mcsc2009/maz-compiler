@@ -143,6 +143,18 @@ python3 tools/compare_win_io.py --with-wine  # 可选：装了 Wine 时追加实
 
 Linux 交叉验证需 `x86_64-w64-mingw32-gcc`；Windows 真机直接用本机 gcc，均不依赖 Wine。
 
+### 直译后端与 C 回退的路径等价
+
+benchmark 加强度后曾暴露出两条路径之间的三处裂缝，现已统一：
+
+| 项目 | 统一行为 |
+|------|----------|
+| `int` 宽度 | **32 位有符号**（与 `s32` 一致）；直译 ELF/PE/WASM 对变量、算术结果、字面量输出、函数参数与返回值做 32 位符号截断，与 C 回退 `int`、LLVM IR `i32` 对齐。`long` / `u64` / `s64` 仍为 64 位 |
+| `double` 输出 | 定点最多 6 位小数、去尾零（`\|v\|>1e18` 输出 `inf`，NaN 输出 `nan`）；C 回退字面量改用 `%.17g` 发射以保 IEEE754 round-trip，避免 `%g` 的 6 位有效数字把 `13214226602.56652` 悄悄截断 |
+| 堆边界 | ELF/PE 数据段之后 32MB BSS 堆（不撑大输出文件）、WASM 8MB 线性内存堆；`mh_alloc` 越界返回 0，字符串/box/I/O helper 安全退化而不写空指针，消除大 n 拼接 segfault |
+
+`int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。字符串拼接仍为 bump 分配、逐次复制累计 O(n²) 字节，单次运行默认堆上限 32MB（ELF/PE）/ 8MB（WASM），超出时安全退化为空串而非崩溃；需要超长拼接请用 `box` 或走 C 回退。
+
 若修改了 helper 源码，需重新生成内嵌机器码：
 
 ```bash
@@ -158,6 +170,10 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 
 运行 `mazc_gui` 后，左侧文件浏览器选择源码文件（显示目录下所有文件），右侧选择编译模式（EXE / IR / OBJ）、调试与优化选项，点击编译即可在输出面板查看结果。
 
+## 源码文件约定
+
+maz **不规定文件后缀，也不要求魔数**——哲学是「内容优于后缀与魔数」：只要内容合乎 maz 语法就可以编译，后缀只是给人类看的，魔数只是给电脑看的，maz 只看合不合乎语法。官方推荐后缀为 `.txt`，因为随时随地都能打开，对所有设备的兼容性也最好。
+
 ## 一个例子
 
 ```text
@@ -171,7 +187,7 @@ out ==> a ==> b.
 
 ## 已知限制
 
-- **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式，二者零外部依赖。
+- **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式，二者零外部依赖。直译 ELF 生成时自动加可执行权限，可直接运行。
 - **Windows 下的 HTTPS / TLS 功能**：由于 MinGW-w64 通常不附带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现（`https_get` / `https_post` / TLS 系列返回空值或错误），其余功能（字符串、列表、I/O、socket 网络、线程等）完整可用。Linux 版保留完整 HTTPS / TLS 支持。
 - IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe。
 - 内核开发、SMP、Arena/借用检查等特性仍在实验阶段，接口可能变化。

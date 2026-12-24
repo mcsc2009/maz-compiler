@@ -659,7 +659,29 @@ char* maz_https_post(const char *url, const char *body) {
 
 void maz_print_int(int v)      { printf("%d", v); }
 void maz_print_long(long long v) { printf("%lld", v); }
-void maz_print_double(double v) { printf("%g", v); }
+/* 与直译后端 mh_ftoa 保持逐字一致: 定点最多 6 位小数、去尾零;
+ * |v|>1e18 输出 inf, NaN 输出 nan。不用 %g (6 位有效数字会丢大数精度)。 */
+void maz_print_double(double v) {
+    if (v != v) { fputs("nan", stdout); return; }
+    if (v < 0.0) { putchar('-'); v = -v; }
+    if (v > 1e18) { fputs("inf", stdout); return; }
+    unsigned long long ip = (unsigned long long)v;
+    double frac = v - (double)ip;
+    char tmp[24]; int t = 0;
+    if (ip == 0) tmp[t++] = '0';
+    while (ip > 0) { tmp[t++] = (char)('0' + (int)(ip % 10)); ip /= 10; }
+    while (t > 0) putchar(tmp[--t]);
+    unsigned long long fp = (unsigned long long)(frac * 1000000.0 + 0.5);
+    if (fp >= 1000000ull) fp -= 1000000ull;
+    if (fp > 0) {
+        putchar('.');
+        char fbuf[6];
+        for (int i = 0; i < 6; i++) { fbuf[5 - i] = (char)('0' + (int)(fp % 10)); fp /= 10; }
+        int k = 6;
+        while (k > 0 && fbuf[k - 1] == '0') k--;
+        for (int i = 0; i < k; i++) putchar(fbuf[i]);
+    }
+}
 void maz_print_char(int c)     { putchar(c); }
 void maz_print_str(const char *s) { printf("%s", s ? s : ""); }
 void maz_println(void)         { putchar('\n'); }

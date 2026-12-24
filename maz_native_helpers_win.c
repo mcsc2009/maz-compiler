@@ -30,6 +30,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_scan_str(void) {
     }
     while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
     uint64_t p = mh_alloc(n + 1);
+    if (!p) { MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     for (uint64_t i = 0; i < n; i++) d[i] = buf[i];
     d[n] = 0;
@@ -63,6 +64,7 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_readfile(uint64_t path, uint64
     DWORD sz = GetFileSize(h, NULL);
     if (sz == INVALID_FILE_SIZE) sz = 0;
     uint64_t p = mh_alloc((uint64_t)sz + 1);
+    if (!p) { CloseHandle(h); MazStr r; r.ptr = 0; r.len = 0; return r; }
     char *d = (char *)p;
     DWORD got = 0;
     while (got < sz) {
