@@ -7741,7 +7741,7 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
 #include "maz_native.h"   /* 主力后端: 直接代码生成 (ELF/PE/WASM), 零外部依赖 */
 
 /* 直译后端编译入口: 解析源码 → 直接生成目标 */
-static int compile_native_mode(const char *input, const char *output, MazNativeKind kind) {
+static int compile_native_mode(const char *input, const char *output, MazNativeKind kind, int opt_level) {
     long size;
     char *src = read_file(input, &size);
     if (!src) {
@@ -7770,7 +7770,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     /* 直译后端依赖 AST 上的 value_type / ptr_base 做浮点与指针分派 */
     infer_program(prog, &g_ft);
     char nerr[512];
-    int rc = maz_native_compile_program(prog, output, kind, nerr, sizeof(nerr));
+    int rc = maz_native_compile_program(prog, output, kind, opt_level, nerr, sizeof(nerr));
     if (rc == 0) {
         const char *kname = (kind == MAZ_NATIVE_WASM) ? "WebAssembly" :
                             (kind == MAZ_NATIVE_PE) ? "Windows PE" : "Linux ELF";
@@ -7800,7 +7800,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
             nkind = MAZ_NATIVE_PE;
         else
             nkind = MAZ_NATIVE_ELF;
-        if (compile_native_mode(input, output, nkind) == 0)
+        if (compile_native_mode(input, output, nkind, opt_level) == 0)
             return 0;
         if (g_error_count > 0)
             return 1; /* 真报错 (作用域/解析错误), 不回退 — 案发现场已经定位 */
@@ -8129,7 +8129,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -S             仅生成 LLVM IR (.ll)\n");
     fprintf(stderr, "  -C             生成 C 代码作为后备 (使用 cc/gcc 编译)\n");
     fprintf(stderr, "  -g             生成调试信息\n");
-    fprintf(stderr, "  -O<级别>       优化级别 (0-3，默认1)\n");
+    fprintf(stderr, "  -O<级别>       优化级别 (0-3, 默认 1 保守; -O2/-O3 激进但严格等价)\n");
     fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64/wasm)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --trust-me      信任程序员模式: 关闭全部编译期检查 (默认关闭)\n");
@@ -8177,6 +8177,8 @@ int main(int argc, char **argv) {
                 emit_c = 1;
             } else if (strcmp(argv[i], "-g") == 0) {
                 debug = 1;
+            } else if (strcmp(argv[i], "-Ofast") == 0) {
+                opt_level = 3; /* 激进档: 严格等价, 不放宽浮点以保三路径一致 */
             } else if (strncmp(argv[i], "-O", 2) == 0) {
                 opt_level = argv[i][2] - '0';
                 if (opt_level < 0 || opt_level > 3) opt_level = 1;

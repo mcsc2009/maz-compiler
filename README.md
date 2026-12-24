@@ -122,7 +122,8 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc -S input.txt              # 只生成 LLVM IR (.ll)
 ./mazc -C input.txt -o output    # 转译 C 代码并编译
 ./mazc -g input.txt -o output    # 生成调试信息
-./mazc -O2 input.txt -o output   # 优化级别 0~3
+./mazc -O2 input.txt -o output   # 优化级别 0~3 (默认 -O1 保守, -O2/-O3 激进)
+./mazc -Ofast input.txt -o output # 激进档 (= -O3, 严格等价, 不放宽浮点)
 ./mazc a.txt b.txt -o output     # 多文件编译链接
 ./mazc --target linux-aarch64 input.txt -o output   # 交叉编译
 ./mazc --target wasm input.txt -o output.bin        # 输出目标显式指定, 不靠后缀
@@ -158,6 +159,18 @@ benchmark 加强度后曾暴露出两条路径之间的三处裂缝，现已统�
 | 堆边界 | ELF/PE 数据段之后 32MB BSS 堆（不撑大输出文件）、WASM 8MB 线性内存堆；`mh_alloc` 越界返回 0，字符串/box/I/O helper 安全退化而不写空指针，消除大 n 拼接 segfault |
 
 `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。字符串拼接仍为 bump 分配、逐次复制累计 O(n²) 字节，单次运行默认堆上限 32MB（ELF/PE）/ 8MB（WASM），超出时安全退化为空串而非崩溃；需要超长拼接请用 `box` 或走 C 回退。
+
+### 优化档位
+
+编译只进行一次、运行会反复进行，因此支持在编译期选择更激进的优化：
+
+| 档位 | 前端 | 直译后端 (ELF/PE) | C 回退 |
+|------|------|-------------------|--------|
+| `-O0` | 关闭 | 栈机直出 | `-O0` |
+| `-O1`（默认，保守） | 常量折叠 + 死代码消除 | 栈机直出 | `-O1` |
+| `-O2` / `-O3` / `-Ofast`（激进） | 同上 | 右操作数叶子直传寄存器，消除 `push/pop` 栈往返 | `-O2` / `-O3` |
+
+所有档位**严格等价、不放宽浮点**，五 workload 四档 × 三路径输出逐字一致。热点循环实测 `-O3` 相对 `-O1` 提速约 1.2–1.3×（`int_loop`、`ptr_scan`）。默认 `-O1` 保守，需要压榨运行速度时加 `-O3`。
 
 若修改了 helper 源码，需重新生成内嵌机器码：
 

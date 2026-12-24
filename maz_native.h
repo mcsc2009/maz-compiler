@@ -131,6 +131,7 @@ typedef struct {
     int reject_goto;   /* WASM: 不支持任意跳转 */
     int goto_seen;
     VarType cur_ret_type; /* 当前函数的返回类型 (STMT_RETURN 截断用) */
+    int opt_level; /* 优化档位: >=2 启用生成期激进优化 (严格等价) */
 } NC;
 
 static void nc_init(NC *c, int is_pe, uint64_t code_addr) {
@@ -926,6 +927,36 @@ static int ng_str_expr(NC *c, Expr *e, char *err, int errsz) {
     }
 }
 
+/* 纯叶子整数表达式: 求值只写 rax、不碰 rcx、不产生栈操作、不调用 helper。
+ * 用于 -O2+ 消除二元运算的 push/pop 栈往返 (严格等价)。 */
+static int ng_int_leaf(NC *c, Expr *e) {
+    if (!e) return 1;
+    switch (e->type) {
+    case EXPR_NUMBER:
+        return e->u.num.is_int; /* 浮点立即数走 movabs rax, 也不碰 rcx, 但仅用于整数路径 */
+    case EXPR_IDENT: {
+        int idx = nl_find(c, e->u.ident.name);
+        if (idx < 0) return 0;
+        VarType t = c->locals[idx].type;
+        return !nc_is_strtype(t) && !nc_is_f64(t);
+    }
+    case EXPR_ADDRESSOF: {
+        int idx = nl_find(c, e->u.addr.name);
+        return idx >= 0; /* lea rax, [rbp+off] */
+    }
+    case EXPR_FIELD:
+        if (e->u.field.base->type != EXPR_IDENT) return 0;
+        return nl_find(c, e->u.field.base->u.ident.name) >= 0;
+    case EXPR_UNARY:
+        if (nc_is_f64(e->value_type) || nc_is_f64(e->u.unary.operand->value_type)) return 0;
+        if (e->u.unary.op == TOK_NOT || e->u.unary.op == TOK_BIT_NOT || e->u.unary.op == TOK_MINUS)
+            return ng_int_leaf(c, e->u.unary.operand);
+        return 0;
+    default:
+        return 0;
+    }
+}
+
 static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
     if (!e) { x_mov_r_imm32(c, X_RAX, 0); return 0; }
     switch (e->type) {
@@ -1118,10 +1149,19 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         case TOK_GE: cc = 5; break;
         default: snprintf(err, errsz, "这个二元运算符直译后端没配对成功 → 走 C 模式 (备选)"); return 1;
         }
+        /* 激进优化 (-O2+): 右操作数为纯叶子时, 用 mov rcx,rax 替代 push/pop 栈往返。
+         * 叶子求值只写 rax、不碰 rcx、不产生栈操作, 故进入运算时仍是 rcx=左、rax=右,
+         * 与栈机路径完全等价, 三路径输出逐字一致。 */
+        int leaf_right = (c->opt_level >= 2 && ng_int_leaf(c, e->u.binary.right));
         if (ng_expr(c, e->u.binary.left, err, errsz)) return 1;
-        x_push(c, X_RAX); c->push_depth++;
-        if (ng_expr(c, e->u.binary.right, err, errsz)) return 1;
-        x_pop(c, X_RCX); c->push_depth--;
+        if (leaf_right) {
+            x_mov_r64_r64(c, X_RCX, X_RAX);
+            if (ng_expr(c, e->u.binary.right, err, errsz)) return 1;
+        } else {
+            x_push(c, X_RAX); c->push_depth++;
+            if (ng_expr(c, e->u.binary.right, err, errsz)) return 1;
+            x_pop(c, X_RCX); c->push_depth--;
+        }
         if (arith == 0) x_add_r64_r64(c, X_RAX, X_RCX);
         else if (arith == 1) { x_sub_r64_r64(c, X_RCX, X_RAX); x_mov_r64_r64(c, X_RAX, X_RCX); }
         else if (arith == 2) x_imul_r64_r64(c, X_RAX, X_RCX);
@@ -1737,10 +1777,11 @@ static int nc_prepare(NC *c, Stmt *prog, char *err, int errsz) {
 
 /* ========== ELF / PE 生成 ========== */
 static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *data,
-                         size_t *entry_pos, char *err, int errsz) {
+                         size_t *entry_pos, int opt_level, char *err, int errsz) {
     NC c;
     int is_pe = (kind == MAZ_NATIVE_PE);
     nc_init(&c, is_pe, is_pe ? NC_PE_CODE_ADDR : NC_ELF_CODE_ADDR);
+    c.opt_level = opt_level;
     if (nc_prepare(&c, prog, err, errsz)) { nc_free(&c, 0); return 1; }
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) nc_collect_stmt_one(&c, s->u.func.body);
@@ -1995,6 +2036,7 @@ typedef struct {
     int brk_stack[NC_MAX_LOOPDEPTH], cnt_stack[NC_MAX_LOOPDEPTH];
     int loop_depth;
     int depth;                   /* 当前 block/loop/if 嵌套深度 */
+    int opt_level;               /* 优化档位 */
     char errx[1];
 } NW;
 
@@ -3216,9 +3258,10 @@ static int nw_collect_strings(NW *w, Stmt *s) {
     return 0;
 }
 
-static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz) {
+static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *err, int errsz) {
     NW w; memset(&w, 0, sizeof(w));
     ncb_init(&w.w);
+    w.opt_level = opt_level;
     w.data_len = 0; /* 字符串常量从地址 0 起; 堆起点由 global 0 指定 */
 
     /* 预检 (复用 NC) */
@@ -3510,13 +3553,13 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, char *err, int errsz)
 
 /* ========== 统一入口 ========== */
 static int maz_native_compile_program(Stmt *prog, const char *out_path, MazNativeKind kind,
-                                      char *err, int errsz) {
+                                      int opt_level, char *err, int errsz) {
     if (kind == MAZ_NATIVE_WASM)
-        return nc_write_wasm(prog, out_path, err, errsz);
+        return nc_write_wasm(prog, out_path, opt_level, err, errsz);
     err[0] = '\0';
     NCBuf code, data; ncb_init(&code); ncb_init(&data);
     size_t entry_pos = 0;
-    if (nc_gen_native(prog, kind, &code, &data, &entry_pos, err, errsz)) {
+    if (nc_gen_native(prog, kind, &code, &data, &entry_pos, opt_level, err, errsz)) {
         free(code.buf); free(data.buf);
         return 1;
     }
