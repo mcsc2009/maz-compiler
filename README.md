@@ -57,6 +57,7 @@ maz/
 ├── maz_native_helpers.h / _win.h  预编译 helper 机器码 (由下面脚本生成)
 ├── gen_helpers.py / _win.py  从 helper 目标文件生成机器码数组
 ├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
+├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
 ├── build.sh                 Linux 一键构建
 ├── build_msys2.sh           Windows（MSYS2/MinGW）一键构建
 ├── build_windows.bat        Windows 双击构建入口
@@ -124,6 +125,8 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc -O2 input.txt -o output   # 优化级别 0~3
 ./mazc a.txt b.txt -o output     # 多文件编译链接
 ./mazc --target linux-aarch64 input.txt -o output   # 交叉编译
+./mazc --target wasm input.txt -o output.bin        # 输出目标显式指定, 不靠后缀
+./mazc hello.anything -o output     # 输入不限后缀与魔数 (任意可读源码均可)
 ./mazc --force-c input.txt -o output # 强制走 C 工具链回退 (用于对比验证)
 ./mazc --help                    # 全部选项
 ```
@@ -173,6 +176,16 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 ## 源码文件约定
 
 maz **不规定文件后缀，也不要求魔数**——哲学是「内容优于后缀与魔数」：只要内容合乎 maz 语法就可以编译，后缀只是给人类看的，魔数只是给电脑看的，maz 只看合不合乎语法。官方推荐后缀为 `.txt`，因为随时随地都能打开，对所有设备的兼容性也最好。
+
+这不是文档口号，编译器在代码层面也是这么做的：
+
+- **输入分类只看字节内容，不看后缀**：`input_is_object()` 按内容嗅探 ELF/PE/COFF/Mach-O/ar/WASM 目标文件，只有本身已是目标文件的输入才走链接路径；`.o`/`.obj` 后缀但内容是 maz 源码照样编译，任意后缀的目标文件也能正确链接。
+- **不要求文件头魔数，也容忍文本魔数**：源码以 `main { ... }` 等语法起头即可，UTF-8 BOM（`EF BB BF`）会自动跳过；`lex_getc()` 按无符号字节读取，`0xFF` 不再被误判成 EOF。
+- **输出目标与输入后缀解耦**：产物格式（ELF/PE/WASM）由 `-o` 后缀或显式的 `--target wasm` 决定，与输入文件叫什么、开头是什么字节无关。
+
+```bash
+python3 tools/test_no_suffix_magic.py   # 任意后缀/无后缀/BOM/目标文件嗅探/--target wasm 全回归
+```
 
 ## 一个例子
 

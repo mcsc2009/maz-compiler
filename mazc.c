@@ -4,7 +4,7 @@
  *   1. 完整词法/语法分析，构建抽象语法树（AST）
  *   2. 静态类型推断，消除运行时类型检查
  *   3. 生成 LLVM IR 文本（.ll），获得跨平台与优化能力
- *   4. 支持独立编译单元：每个 .txt 可编译为 .o，多文件链接
+ *   4. 支持独立编译单元：任意源码文件 (不限后缀与魔数) 可编译为 .o，多文件链接
  *   5. 生成 DWARF 调试信息，支持 gdb 调试
  *
  * 编译本编译器：
@@ -242,7 +242,8 @@ static void err_at(int line, int col, int ecode, const char *fmt, ...) {
 
 static int lex_getc(void) {
     if (g_lex.pos >= g_lex.size) return EOF;
-    int c = g_lex.src[g_lex.pos++];
+    /* 按无符号字节读取: 0xFF 不再被误判为 EOF, 任意字节内容都交给语法判定 */
+    int c = (unsigned char)g_lex.src[g_lex.pos++];
     if (c == '\n') { g_lex.line++; g_lex.col = 0; }
     else g_lex.col++;
     return c;
@@ -6515,8 +6516,37 @@ static char *read_file(const char *path, long *size_out) {
     long nread = (long)fread(buf, 1, sz, f);
     buf[nread] = '\0';
     fclose(f);
+    /* 内容优于魔数: 容忍 UTF-8 BOM (EF BB BF), 不让文本编码标记挡住合法源码 */
+    if (nread >= 3 && (unsigned char)buf[0] == 0xEF &&
+        (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+        memmove(buf, buf + 3, (size_t)(nread - 2)); /* 连同结尾 '\0' 一起前移 */
+        nread -= 3;
+    }
     if (size_out) *size_out = nread;
     return buf;
+}
+
+/* 按内容识别二进制目标文件/归档。
+ * maz 源码不规定后缀与魔数, 因此输入分类只看字节内容, 绝不看文件名后缀;
+ * 只有本身就是目标文件 (ELF/PE/COFF/Mach-O/ar/WASM) 的输入才走链接路径。 */
+static int input_is_object(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char h[8] = {0};
+    size_t n = fread(h, 1, sizeof(h), f);
+    fclose(f);
+    if (n < 4) return 0;
+    if (h[0] == 0x7F && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') return 1; /* ELF */
+    if (h[0] == 0x00 && h[1] == 'a' && h[2] == 's' && h[3] == 'm') return 1; /* WASM */
+    if (n >= 8 && memcmp(h, "!<arch>\n", 8) == 0) return 1;                  /* ar 归档 */
+    if (h[0] == 'M' && h[1] == 'Z') return 1;                                 /* PE / DOS MZ */
+    unsigned int machine = (unsigned int)(h[0] | (h[1] << 8));                /* 裸 COFF */
+    if (machine == 0x014c || machine == 0x8664 || machine == 0xAA64 ||
+        machine == 0x01c0 || machine == 0x01c4 || machine == 0x0200) return 1;
+    if ((h[0] == 0xFE && h[1] == 0xED && h[2] == 0xFA) ||                    /* Mach-O */
+        (h[0] == 0xFA && h[1] == 0xED && h[2] == 0xFE) ||
+        (h[0] == 0xCA && h[1] == 0xFE && h[2] == 0xBA && h[3] == 0xBE)) return 1;
+    return 0;
 }
 
 /* 自动构建 libmaz.a 静态库 (如果源码存在但库不存在) */
@@ -7744,15 +7774,17 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
 }
 
 static int g_maz_force_c_backend = 0; /* GUI 备选模式: 强制走 C 工具链 */
+static int g_target_wasm = 0;         /* 显式指定 WASM 目标, 输出名不必带 .wasm 后缀 */
 
 static int compile_c_mode(const char *input, const char *output, int debug, int opt_level, Platform target) {
     /* ===== 主力路径: 直译后端 (零外部依赖) =====
-     * 输出 .wasm → WASM; 否则按目标平台生成 ELF/PE。
+     * 输出目标由 --target wasm 或输出名后缀 (.wasm/.exe) 决定, 均属输出约定;
+     * 输入源码本身不规定后缀与魔数, 只看内容合不合乎 maz 语法。
      * 不支持的语言构造 → 自动回退到下方 C 工具链路径 (备选)。 */
     if (!g_freestanding && !g_maz_force_c_backend) {
         MazNativeKind nkind;
         const char *ndot = strrchr(output ? output : "", '.');
-        if (ndot && strcmp(ndot, ".wasm") == 0)
+        if (g_target_wasm || (ndot && strcmp(ndot, ".wasm") == 0))
             nkind = MAZ_NATIVE_WASM;
         else if (target == PLATFORM_WINDOWS_X86_64 ||
                  (ndot && strcmp(ndot, ".exe") == 0))
@@ -8089,7 +8121,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -C             生成 C 代码作为后备 (使用 cc/gcc 编译)\n");
     fprintf(stderr, "  -g             生成调试信息\n");
     fprintf(stderr, "  -O<级别>       优化级别 (0-3，默认1)\n");
-    fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64)\n");
+    fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64/wasm)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --freestanding  独立环境模式 (不链接运行时, 不生成 main)\n");
     fprintf(stderr, "  -e <函数名>     指定入口函数 (自动启用 freestanding)\n");
@@ -8106,7 +8138,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s -g -O2 hello.txt -o hello     # 带调试和优化编译\n", prog);
     fprintf(stderr, "  %s --target windows hello.txt   # 交叉编译到 Windows\n", prog);
     fprintf(stderr, "  %s --freestanding -e _start kernel.txt -T linker.ld -o kernel.elf\n", prog);
-    fprintf(stderr, "  %s hello.txt -o hello           # 任意可读源文件均可编译\n", prog);
+    fprintf(stderr, "  %s hello.anything -o hello      # 输入不限后缀与魔数, 只看 maz 语法\n", prog);
+    fprintf(stderr, "  %s hello.txt --target wasm -o hello.bin  # 输出目标可显式指定, 不靠后缀\n", prog);
 }
 
 #ifndef MAZC_AS_LIBRARY
@@ -8139,6 +8172,10 @@ int main(int argc, char **argv) {
                 if (opt_level < 0 || opt_level > 3) opt_level = 1;
             } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
                 target_str = argv[++i];
+                if (strcmp(target_str, "wasm") == 0 || strcmp(target_str, "wasm32") == 0) {
+                    g_target_wasm = 1;
+                    target_str = NULL; /* WASM 不是 C 工具链宿主平台, 不向下传 --target */
+                }
             } else if (strcmp(argv[i], "--force-c") == 0) {
                 g_maz_force_c_backend = 1;
             } else if (strcmp(argv[i], "--freestanding") == 0 || strcmp(argv[i], "-ffreestanding") == 0) {
@@ -8176,11 +8213,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* 确定文件类型: 不再限定后缀名，任何非 .o/.obj 文件均视为源码 */
+    /* 确定文件类型: 只看内容, 不限后缀与魔数。
+     * 只有内容确实是目标文件/归档的才走链接路径, 其余一律视为 maz 源码。 */
     int has_src = 0, has_obj = 0;
     for (int i = 0; i < n_inputs; i++) {
-        char *dot = strrchr(input_files[i], '.');
-        if (dot && (strcmp(dot, ".o") == 0 || strcmp(dot, ".obj") == 0)) has_obj = 1;
+        if (input_is_object(input_files[i])) has_obj = 1;
         else has_src = 1;
     }
 
@@ -8192,8 +8229,13 @@ int main(int argc, char **argv) {
         }
         char *out = (char*)output;
         if (!out) {
-            out = strdup(input_files[0]);
-            char *dot = strrchr(out, '.');
+            size_t len = strlen(input_files[0]);
+            out = (char*)malloc(len + 4); /* 无后缀时追加 ".ll" 需要额外空间 */
+            strcpy(out, input_files[0]);
+            char *base = out;
+            for (char *p = out; *p; p++)
+                if (*p == '/' || *p == MAZ_PATH_SEP) base = p + 1;
+            char *dot = strrchr(base, '.');
             if (dot) strcpy(dot, ".ll");
             else strcat(out, ".ll");
         }
@@ -8230,8 +8272,7 @@ int main(int argc, char **argv) {
         char *obj_files[64];
         int n_objs = 0;
         for (int i = 0; i < n_inputs; i++) {
-            char *dot = strrchr(input_files[i], '.');
-            int is_obj = dot && (strcmp(dot, ".o") == 0 || strcmp(dot, ".obj") == 0);
+            int is_obj = input_is_object(input_files[i]);
             if (is_obj) {
                 /* 已有目标文件直接加入链接列表 */
                 obj_files[n_objs++] = input_files[i];

@@ -307,6 +307,8 @@ main {
 
 maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数，只要满足 maz 语法即可编译，后缀只是给人类看的，魔数只是给电脑看的。官方推荐 `.txt`，随时随地可打开、跨设备兼容性最好。
 
+代码层面同样如此：输入是源码还是已编译目标文件由内容嗅探（ELF/PE/COFF/Mach-O/ar/WASM）决定，不看 `.o`/`.obj` 后缀；UTF-8 BOM 自动跳过；产物格式（ELF/PE/WASM）由 `-o` 后缀或 `--target wasm` 显式指定，与输入后缀无关。例如 `./mazc hello.anything -o hello` 与 `./mazc hello.txt --target wasm -o hello.bin` 都合法。可用 `python3 tools/test_no_suffix_magic.py` 回归验证。
+
 直译后端（ELF / PE / WASM）与 C 回退在以下语义上保持一致：
 
 - `int` 为 32 位有符号，`long` / `u64` / `s64` 为 64 位；
