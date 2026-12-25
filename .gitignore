@@ -9,3 +9,5 @@ build-linux/
 .vscode/ipch/
 Thumbs.db
 .DS_Store
+__pycache__/
+*.pyc

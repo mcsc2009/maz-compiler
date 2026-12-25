@@ -1,0 +1,61 @@
+// maz WASM 宿主 (供 tools/test_kernel.py 等回归脚本使用)
+// 用法: node tools/run_wasm.js <module.wasm> [stdin...]
+const fs = require('fs');
+const file = process.argv[2];
+const buf = fs.readFileSync(file);
+let mem = null;
+let stdinBuf = null, stdinPos = 0;
+try { stdinBuf = fs.readFileSync(0); } catch (e) { stdinBuf = Buffer.alloc(0); }
+function readLine() {
+  if (stdinPos >= stdinBuf.length) return null;
+  let end = stdinPos;
+  while (end < stdinBuf.length && stdinBuf[end] !== 0x0A) end++;
+  let s = stdinBuf.slice(stdinPos, end).toString('utf8');
+  stdinPos = end < stdinBuf.length ? end + 1 : end;
+  if (s.endsWith('\r')) s = s.slice(0, -1);
+  return s;
+}
+function writeStr(addr, str) {
+  const b = Buffer.from(str, 'utf8');
+  b.copy(Buffer.from(mem.buffer), Number(addr));
+  return b.length;
+}
+const imports = { env: {
+  print_i64: (v) => process.stdout.write(String(BigInt.asIntN(64, v))),
+  print_str: (p, l) => process.stdout.write(Buffer.from(mem.buffer, Number(p), Number(l)).toString('utf8')),
+  newline: () => process.stdout.write('\n'),
+  print_f64: (v) => process.stdout.write(String(v)),
+  scan_str: (p, cap) => {
+    const line = readLine();
+    return line === null ? -1n : BigInt(writeStr(p, line));
+  },
+  scan_int: () => {
+    const line = readLine();
+    if (line === null) return 0n;
+    return BigInt.asIntN(64, BigInt(parseInt(line.trim(), 10) || 0));
+  },
+  readfile: (pp, pl, bp, cap) => {
+    const path = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
+    try {
+      const data = fs.readFileSync(path);
+      const n = Math.min(data.length, Number(cap));
+      data.slice(0, n).copy(Buffer.from(mem.buffer), Number(bp));
+      return BigInt(n);
+    } catch (e) { return -1n; }
+  },
+  writefile: (pp, pl, vp, vl) => {
+    const path = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
+    const val = Buffer.from(mem.buffer, Number(vp), Number(vl));
+    fs.writeFileSync(path, val);
+  },
+  itoa: (v, bp, cap) => BigInt(writeStr(bp, String(BigInt.asIntN(64, v)))),
+  ftoa: (v, bp, cap) => BigInt(writeStr(bp, String(v))),
+  filesize: (pp, pl) => {
+    const path = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
+    try { return BigInt(fs.statSync(path).size); } catch (e) { return 0n; }
+  },
+}};
+const mod = new WebAssembly.Module(buf);
+const inst = new WebAssembly.Instance(mod, imports);
+mem = inst.exports.memory;
+inst.exports.main();

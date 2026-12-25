@@ -4475,6 +4475,21 @@ static IRVal ir_convert(IRGen *g, IRVal v, VarType target, int line) {
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
         return r;
     }
+    /* 字符串指针 (i8*) ↔ 整数地址: 内核里字符串常量常作 int 地址传递 */
+    if ((target == TYPE_LONG_LONG || target == TYPE_INT) &&
+        (v.type == TYPE_TXT || v.type == TYPE_DOCX)) {
+        int reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = ptrtoint i8* %s to %s", reg, v.str,
+                   (target == TYPE_LONG_LONG) ? "i64" : "i32");
+        snprintf(r.str, sizeof(r.str), "%%r%d", reg);
+        return r;
+    }
+    if ((target == TYPE_TXT || target == TYPE_DOCX) && v.type == TYPE_LONG_LONG) {
+        int reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = inttoptr i64 %s to i8*", reg, v.str);
+        snprintf(r.str, sizeof(r.str), "%%r%d", reg);
+        return r;
+    }
     if (target == TYPE_INT && v.type == TYPE_LONG_LONG) {
         int reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = trunc i64 %s to i32", reg, v.str);
@@ -4605,13 +4620,18 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
     }
     case EXPR_STRING: {
         int sid = ir_get_string(g, e->u.str.s);
-        /* 堆拷贝以支持可变性 */
-        int reg = ir_newreg(g);
         char gep[256];
         ir_str_gep(g, sid, gep, sizeof(gep));
-        ir_emit_dbg(g, line, "%%r%d = call i8* @maz_str_dup(i8* %s)", reg, gep);
         IRVal r;
         r.type = TYPE_TXT;
+        if (g_freestanding) {
+            /* freestanding 内核无 libc: 字符串常量只读, 直接返回常量地址 */
+            snprintf(r.str, sizeof(r.str), "%s", gep);
+            return r;
+        }
+        /* 堆拷贝以支持可变性 */
+        int reg = ir_newreg(g);
+        ir_emit_dbg(g, line, "%%r%d = call i8* @maz_str_dup(i8* %s)", reg, gep);
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
         return r;
     }
@@ -4993,41 +5013,37 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
     }
     case EXPR_DEREF: {
         IRVal ptr = ir_gen_expr(g, e->u.deref.ptr);
+        ptr = ir_convert(g, ptr, TYPE_LONG_LONG, line); /* 地址可能是 i32, 统一扩到 i64 */
         VarType base = e->ptr_base;
         if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
-        const char *base_ty = ir_type_str(base);
+        /* 1 字节类型内存布局是 i8, 但 IR 值语义统一 i32: load i8 后扩展 */
+        int is_byte = (base == TYPE_CHAR || base == TYPE_U8 || base == TYPE_S8);
+        const char *mem_ty = is_byte ? "i8" : ir_type_str(base);
         int p2i_reg = ir_newreg(g);
-        ir_emit_nd(g, "%%r%d = inttoptr i64 %s to %s*", p2i_reg, ptr.str, base_ty);
+        ir_emit_nd(g, "%%r%d = inttoptr i64 %s to %s*", p2i_reg, ptr.str, mem_ty);
         int reg = ir_newreg(g);
-        ir_emit_dbg(g, line, "%%r%d = load %s, %s* %%r%d", reg, base_ty, base_ty, p2i_reg);
+        ir_emit_dbg(g, line, "%%r%d = load %s, %s* %%r%d", reg, mem_ty, mem_ty, p2i_reg);
         IRVal r;
-        r.type = base;
-        snprintf(r.str, sizeof(r.str), "%%r%d", reg);
+        if (is_byte) {
+            int ext_reg = ir_newreg(g);
+            ir_emit_nd(g, "%%r%d = %s i8 %%r%d to i32", ext_reg,
+                       (base == TYPE_S8) ? "sext" : "zext", reg);
+            r.type = TYPE_INT;
+            snprintf(r.str, sizeof(r.str), "%%r%d", ext_reg);
+        } else {
+            r.type = base;
+            snprintf(r.str, sizeof(r.str), "%%r%d", reg);
+        }
         return r;
     }
     case EXPR_FIELD: {
         /* 查找结构体定义 */
         IRVal base_v = ir_gen_expr(g, e->u.field.base);
-        /* 从基表达式中获取结构体名 */
-        /* 尝试从 ident 或 base 的 ptr_base 推断 struct 名 */
+        /* 从基表达式对应的符号表项取准确的 struct 名 (多 struct 时不能盲取第一个) */
         char *struct_name = NULL;
         if (e->u.field.base->type == EXPR_IDENT) {
-            /* 查找变量类型 */
             SymEntry *v = scope_lookup(g->scope, e->u.field.base->u.ident.name, TYPE_UNKNOWN);
-            if (v && v->ptr_base == TYPE_STRUCT) {
-                /* 需要找到 struct name */
-                for (StructDef *sd = g_structs; sd; sd = sd->next) {
-                    struct_name = sd->name;
-                    break;
-                }
-            }
-        }
-        /* 如果没有显式 struct 名, 尝试从 base 的 ptr_base 推断 */
-        if (!struct_name && e->u.field.base->ptr_base == TYPE_STRUCT) {
-            for (StructDef *sd = g_structs; sd; sd = sd->next) {
-                struct_name = sd->name;
-                break;
-            }
+            if (v && v->struct_name) struct_name = v->struct_name;
         }
         if (!struct_name) {
             fprintf(stderr, "编译器小姐[%d:1]: 字段访问 .%s 失败, 变量不是 struct 类型\n", line, e->u.field.name);
@@ -5126,27 +5142,29 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                 int sid = ir_get_string(g, "");
                 char gep[256];
                 ir_str_gep(g, sid, gep, sizeof(gep));
-                int reg = ir_newreg(g);
-                ir_emit_nd(g, "%%r%d = call i8* @maz_str_dup(i8* %s)", reg, gep);
-                ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
+                if (g_freestanding) {
+                    ir_emit_nd(g, "store i8* %s, i8** %%v%d", gep, v->alloca_reg);
+                } else {
+                    int reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%r%d = call i8* @maz_str_dup(i8* %s)", reg, gep);
+                    ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
+                }
             } else if (vt == TYPE_DOUBLE) {
                 ir_emit_nd(g, "store double 0.000000e+00, double* %%v%d", v->alloca_reg);
             } else if (vt == TYPE_LONG_LONG) {
                 ir_emit_nd(g, "store i64 0, i64* %%v%d", v->alloca_reg);
             } else if (vt == TYPE_STRUCT) {
-                /* 结构体变量: 分配 struct 内存并存储指针 */
+                /* 结构体变量: 栈上分配, 不依赖 libc malloc (freestanding 内核可用) */
                 char *sname = s->u.create.vars[i].ts.struct_name;
+                v->struct_name = sname;
                 if (!sname) {
                     ir_emit_nd(g, "store i8* null, i8** %%v%d", v->alloca_reg);
                 } else {
-                    int sz_reg = ir_newreg(g);
-                    /* 使用 llvm.getelementptr 计算大小: getelementptr %struct.X, %struct.X* null, i32 1 → i32 ptrtoint */
-                    ir_emit_nd(g, "%%r%d = getelementptr %%struct.%s, %%struct.%s* null, i32 1", sz_reg, sname, sname);
-                    int sz_i32 = ir_newreg(g);
-                    ir_emit_nd(g, "%%r%d = ptrtoint %%struct.%s* %%r%d to i32", sz_i32, sname, sz_reg);
-                    int alloc_reg = ir_newreg(g);
-                    ir_emit_nd(g, "%%r%d = call i8* @malloc(i32 %%r%d)", alloc_reg, sz_i32);
-                    ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", alloc_reg, v->alloca_reg);
+                    int obj_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%r%d = alloca %%struct.%s", obj_reg, sname);
+                    int cast_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%r%d = bitcast %%struct.%s* %%r%d to i8*", cast_reg, sname, obj_reg);
+                    ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", cast_reg, v->alloca_reg);
                 }
             } else if (vt == TYPE_U64 || vt == TYPE_S64) {
                 ir_emit_nd(g, "store i64 0, i64* %%v%d", v->alloca_reg);
@@ -5225,6 +5243,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     }
     case STMT_DEREF_ASSIGN: {
         IRVal ptr = ir_gen_expr(g, s->u.deref_assign.ptr);
+        ptr = ir_convert(g, ptr, TYPE_LONG_LONG, line); /* 地址可能是 i32, 统一扩到 i64 */
         /* 显式类型标注优先, 其次使用指针的 ptr_base */
         VarType base = s->u.deref_assign.explicit_base;
         if (base == TYPE_UNKNOWN || base == 0) base = s->u.deref_assign.ptr->ptr_base;
@@ -5235,6 +5254,32 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         int p2i_reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = inttoptr i64 %s to %s*", p2i_reg, ptr.str, base_ty);
         ir_emit_dbg(g, line, "store %s %s, %s* %%r%d", base_ty, val.str, base_ty, p2i_reg);
+        break;
+    }
+    case STMT_FIELD_ASSIGN: {
+        SymEntry *v = scope_lookup(g->scope, s->u.field_assign.base, TYPE_UNKNOWN);
+        char *sname = (v && v->struct_name) ? v->struct_name : NULL;
+        if (!sname || !v || v->alloca_reg < 0) {
+            fprintf(stderr, "编译器小姐[%d:1]: 字段赋值 .%s 失败, 变量不是 struct 类型\n", line, s->u.field_assign.field);
+            break;
+        }
+        VarType fty = TYPE_INT;
+        int idx = struct_field_lookup(sname, s->u.field_assign.field, &fty);
+        if (idx < 0) {
+            fprintf(stderr, "编译器小姐[%d:1]: struct '%s' 中不存在字段 '%s'\n", line, sname, s->u.field_assign.field);
+            break;
+        }
+        int obj_reg = ir_newreg(g);
+        ir_emit_dbg(g, line, "%%r%d = load i8*, i8** %%v%d", obj_reg, v->alloca_reg);
+        int cast_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = bitcast i8* %%r%d to %%struct.%s*", cast_reg, obj_reg, sname);
+        int gep_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = getelementptr inbounds %%struct.%s, %%struct.%s* %%r%d, i32 0, i32 %d",
+                   gep_reg, sname, sname, cast_reg, idx);
+        IRVal val = ir_gen_expr(g, s->u.field_assign.value);
+        val = ir_convert(g, val, fty, line);
+        const char *fty_str = ir_type_str(fty);
+        ir_emit_dbg(g, line, "store %s %s, %s* %%r%d", fty_str, val.str, fty_str, gep_reg);
         break;
     }
     case STMT_KILL: {
@@ -5648,7 +5693,9 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         ir_emit_nd(g, "br label %%bb%d", wait_bb);
         ir_emit_nd(g, "bb%d:", wait_bb);
         int status_reg = ir_newreg(g);
-        ir_emit_nd(g, "%%r%d = call i8 asm sideeffect \"inb $0, %[port]\", \"={al},N{0x3FD}\"()",
+        /* COM1 状态/数据端口 0x3FD/0x3F8 > 255, inb/outb 的 imm8 放不下, 必须经 dx 寻址;
+         * LLVM IR 内联汇编中 $$ 转义字面 $, \0A 为换行 */
+        ir_emit_nd(g, "%%r%d = call i8 asm sideeffect \"mov $$0x3FD, %%dx\\0Ainb %%dx, %%al\", \"={al},~{dx}\"()",
                     status_reg);
         int and_reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = and i8 %%r%d, 32", and_reg, status_reg);
@@ -5656,9 +5703,11 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         ir_emit_nd(g, "%%r%d = icmp eq i8 %%r%d, 0", cmp_reg, and_reg);
         ir_emit_nd(g, "br i1 %%r%d, label %%bb%d, label %%bb%d", cmp_reg, wait_bb, send_bb);
         ir_emit_nd(g, "bb%d:", send_bb);
-        /* 发送字符 */
-        ir_emit_dbg(g, line, "call void asm sideeffect \"outb %[data], $0\", \"N{0x3F8},r\"(i32 %s)",
-                    ch.str);
+        /* 发送字符: 先截到 i8 再经 al/dx 输出 */
+        int ch8 = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = trunc i32 %s to i8", ch8, ch.str);
+        ir_emit_dbg(g, line, "call void asm sideeffect \"mov $$0x3F8, %%dx\\0Aoutb %%al, %%dx\", \"{al},~{dx}\"(i8 %%r%d)",
+                    ch8);
         break;
     }
 
@@ -5687,7 +5736,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
             IRVal lock_var = ir_gen_expr(g, s->u.spinlock.lock_var);
             int pi_reg = ir_newreg(g);
             ir_emit_nd(g, "%%r%d = inttoptr i64 %s to i32*", pi_reg, lock_var.str);
-            ir_emit_dbg(g, line, "store atomic i32 0, i32* %%r%d seq_cst", pi_reg);
+            ir_emit_dbg(g, line, "store atomic i32 0, i32* %%r%d seq_cst, align 4", pi_reg);
         }
         break;
     }
@@ -5963,8 +6012,8 @@ static void ir_gen_main(IRGen *g, Stmt *main_stmt) {
 }
 
 /* 发出运行时声明 */
-static void ir_emit_runtime_decls(IRGen *g) {
-    /* 用户定义的结构体类型 */
+static void ir_emit_struct_types(IRGen *g) {
+    /* 用户定义的结构体类型 (freestanding 内核同样需要) */
     for (StructDef *sd = g_structs; sd; sd = sd->next) {
         fprintf(g->out, "%%struct.%s = type { ", sd->name);
         for (int i = 0; i < sd->count; i++) {
@@ -5993,7 +6042,9 @@ static void ir_emit_runtime_decls(IRGen *g) {
     if (g_structs) fprintf(g->out, "\n");
 
     fprintf(g->out, "%%struct.MazBox = type { i64*, i32, i32 }\n\n");
+}
 
+static void ir_emit_runtime_decls(IRGen *g) {
     fprintf(g->out, "; 运行时函数声明\n");
     fprintf(g->out, "declare void @maz_init()\n");
     fprintf(g->out, "declare void @maz_cleanup()\n");
@@ -6341,7 +6392,8 @@ static void ir_gen_program(IRGen *g, Stmt *prog, const char *filename, Platform 
     fprintf(g->out, "target datalayout = \"%s\"\n", platform_to_datalayout(target));
     fprintf(g->out, "target triple = \"%s\"\n\n", platform_to_triple(target));
 
-    /* 运行时声明 */
+    /* 结构体类型总是发射 (freestanding 内核也需要); 运行时函数声明仅非 freestanding */
+    ir_emit_struct_types(g);
     if (!g_freestanding)
         ir_emit_runtime_decls(g);
 
@@ -7468,9 +7520,13 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     }
     case STMT_DEBUG_OUT: {
         /* maz_putchar: 通过 COM1 输出字符 */
-        fprintf(out, "__asm__ volatile(\"1: inb $0x3FD, %%al; test $0x20, %%al; jz 1b; outb %%al, $0x3F8\" :: \"a\"((unsigned char)(");
+        /* COM1 端口 0x3FD/0x3F8 > 255 须经 dx; inb 会覆盖 al, 故先把待输出字符存到内存,
+         * 等发送缓冲区就绪后再载入 al, 避免输出状态字节而非字符本身 */
+        fprintf(out, "{ unsigned char __maz_ch = (unsigned char)(");
         c_gen_expr(out, s->u.debug_out.val, sc);
-        fprintf(out, ")) : \"memory\");\n");
+        fprintf(out, "); __asm__ volatile(\"1: mov $0x3FD, %%%%dx; inb %%%%dx, %%%%al; testb $0x20, %%%%al; jz 1b; "
+                     "movb %%0, %%%%al; mov $0x3F8, %%%%dx; outb %%%%al, %%%%dx\" :: \"m\"(__maz_ch) "
+                     ": \"ax\", \"dx\", \"memory\"); }\n");
         break;
     }
     case STMT_SPINLOCK: {
@@ -8150,6 +8206,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s --freestanding -e _start kernel.txt -T linker.ld -o kernel.elf\n", prog);
     fprintf(stderr, "  %s hello.anything -o hello      # 输入不限后缀与魔数, 只看 maz 语法\n", prog);
     fprintf(stderr, "  %s hello.txt --target wasm -o hello.bin  # 输出目标可显式指定, 不靠后缀\n", prog);
+    fprintf(stderr, "  %s --freestanding -e _start examples/kernel.txt -o kernel.elf  # 编译迷你内核\n", prog);
 }
 
 #ifndef MAZC_AS_LIBRARY
@@ -8221,6 +8278,15 @@ int main(int argc, char **argv) {
     }
 
     Platform target = parse_target(target_str);
+
+    /* WASM 是沙箱字节码, 没有端口 I/O / 控制寄存器 / cli·hlt 等特权指令;
+     * freestanding 内核走宿主 x86-64 ELF 路径, 不能把 ELF 改名成 .wasm 糊弄人 */
+    const char *odot = output ? strrchr(output, '.') : NULL;
+    if (g_freestanding && (g_target_wasm || (odot && strcmp(odot, ".wasm") == 0))) {
+        fprintf(stderr, "编译器小姐[E3010]: WASM 沙箱装不下 freestanding 内核 (端口 I/O / CR0 / cli·hlt 无对应指令), "
+                        "不会把 x86-64 ELF 伪装成 .wasm\n");
+        return 1;
+    }
 
     if (n_inputs == 0) {
         print_usage(argv[0]);

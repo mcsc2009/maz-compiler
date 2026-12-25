@@ -56,8 +56,13 @@ maz/
 ├── maz_native_helpers_win.c   Windows Win32 API 运行时 helper 源码
 ├── maz_native_helpers.h / _win.h  预编译 helper 机器码 (由下面脚本生成)
 ├── gen_helpers.py / _win.py  从 helper 目标文件生成机器码数组
+├── examples/kernel.txt       maz 迷你内核 (验证 freestanding 内核能力)
+├── examples/kernel_logic.txt 内核计算逻辑子集 (WASM 可运行版)
 ├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
 ├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
+├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
+├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
+├── tools/run_wasm.js         WASM 宿主 (供回归脚本使用)
 ├── build.sh                 Linux 一键构建
 ├── build_msys2.sh           Windows（MSYS2/MinGW）一键构建
 ├── build_windows.bat        Windows 双击构建入口
@@ -216,6 +221,20 @@ C 语言同款哲学：默认仍保留全部检查（作用域、借用、路径
 python3 tools/test_trust_me.py   # 两态行为对照全回归 (14 项)
 ```
 
+## 迷你内核（freestanding 内核能力）
+
+`examples/kernel.txt` 是一个不依赖 libc / 运行时的迷你内核，覆盖 `@entry` 入口、`asm volatile` 内联汇编、`struct`、`read_cr0`/`write_cr0`、`mb`/`rmb`/`wmb` 内存屏障、`atomic_add`/`atomic_xchg`、`spin_lock`/`spin_unlock`、`maz_putchar`（COM1 串口）、字符串常量与显式字节解引用 `*(u8)(p)`。
+
+```bash
+./mazc --freestanding -e _start examples/kernel.txt -o kernel.elf
+python3 tools/run_kernel.py kernel.elf 'MAZ-KERNEL-OK\n'  # 需 pip install unicorn
+python3 tools/test_kernel.py                              # 一键自包含回归
+```
+
+`run_kernel.py` 用 Unicorn 模拟执行内核 ELF，拦截 `in 0x3FD`（COM1 状态）与 `out 0x3F8`（COM1 数据），验证串口输出 `MAZ-KERNEL-OK\n` 逐字一致（191 条指令后 `hlt` 停机）。
+
+**WASM 边界**：WASM 是沙箱字节码，没有端口 I/O、控制寄存器、`cli`/`hlt` 等特权指令，因此完整内核无法编译为 WASM；`--freestanding` 搭配 `--target wasm` 或 `.wasm` 输出会明确报 `E3010`，不会把 x86-64 ELF 伪装成 `.wasm`。内核的纯计算子集（`examples/kernel_logic.txt`，struct/循环/字段读写）仍可经直译后端编译为**真 WASM**，输出与原生 ELF 逐字一致。
+
 ## 一个例子
 
 ```text
@@ -232,7 +251,8 @@ out ==> a ==> b.
 - **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式，二者零外部依赖。直译 ELF 生成时自动加可执行权限，可直接运行。
 - **Windows 下的 HTTPS / TLS 功能**：由于 MinGW-w64 通常不附带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现（`https_get` / `https_post` / TLS 系列返回空值或错误），其余功能（字符串、列表、I/O、socket 网络、线程等）完整可用。Linux 版保留完整 HTTPS / TLS 支持。
 - IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe。
-- 内核开发、SMP、Arena/借用检查等特性仍在实验阶段，接口可能变化。
+- 内核开发、SMP、Arena/借用检查等特性走 freestanding + LLVM IR 路径（依赖 `clang`），仍在实验阶段，接口可能变化；WASM 沙箱不支持内核特权指令，见上文「迷你内核」。
+- 内核里逐字符遍历字符串请用 `*(u8)(p)` 按字节解引用（IR 路径的 `char` 值语义为 32 位，直接 `*p` 会按 4 字节读取）。
 
 ## 许可
 

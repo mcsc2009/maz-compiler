@@ -1,0 +1,24 @@
+/* 内核计算逻辑子集 (去掉特权指令): 验证 WASM 目标可用
+ *
+ * WASM 是沙箱, 没有端口 I/O / CR0 / cli·hlt 等特权指令,
+ * 因此完整内核不能编译为 WASM; 但纯计算部分 (struct/循环/字段读写)
+ * 可以经直译后端编译为真 WASM 并与原生 ELF 输出一致。
+ */
+struct CpuState {
+  cr0(int).
+  tick(int).
+  counter(int).
+}.
+main {
+  create cpu(CpuState), i(int).
+  cpu.cr0 <== 16.
+  cpu.tick <== 0.
+  cpu.counter <== 0.
+  i(int) <== 0.
+  while (i < 8) {
+    cpu.tick <== cpu.tick + 1.
+    cpu.counter <== cpu.counter + cpu.cr0 + i.
+    i(int) <== i + 1.
+  }
+  out ==> cpu.tick ==> "," ==> cpu.counter ==> "," ==> cpu.cr0 ==> next.
+}

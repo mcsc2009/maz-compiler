@@ -318,3 +318,13 @@ maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数
 ### 信任程序员模式
 
 默认编译器保留全部护栏（作用域检查、借用检查、路径安全、堆越界保护）。若想按 C 语言「信任程序员」的哲学关闭所有检查，加 `--trust-me`（别名 `--unchecked`）：作用域、借用、路径检查全部放行，堆越界保护也一并关闭（越界回归裸指针未定义行为）。责任由程序员承担，默认行为不受影响。
+
+### 内核开发（freestanding）
+
+用 `@entry _start` 指定内核入口，配合 `--freestanding -e _start` 编译为不链接运行时/ libc 的独立 ELF。支持 `asm volatile("...")` 内联汇编、`read_cr0`~`read_cr4` / `write_cr0`~`write_cr4`、`rdmsr` / `wrmsr`、`mb` / `rmb` / `wmb`（无括号）、`atomic_add` / `atomic_xchg` / `atomic_cmpxchg`、`spin_lock` / `spin_unlock`、`maz_putchar(ch)`（COM1 串口 0x3F8）。`struct` 在栈上分配，不依赖 `malloc`。完整示例见 `examples/kernel.txt`，可用 `python3 tools/test_kernel.py` 一键回归（含 Unicorn 模拟执行验证串口输出）。
+
+注意：
+
+- 内存屏障写作 `mb.` / `rmb.` / `wmb.`（不带括号）；
+- 逐字符遍历字符串用 `*(u8)(p)` 按字节解引用（IR 中字符值语义为 32 位，直接 `*p` 会按 4 字节读取）；
+- WASM 是沙箱，不支持端口 I/O 与控制寄存器等特权指令，`--freestanding` 不能搭配 `--target wasm` / `.wasm` 输出（报 `E3010`，不会生成伪装的 ELF）；内核的纯计算子集仍可编译为真 WASM，见 `examples/kernel_logic.txt`。

@@ -1,0 +1,76 @@
+/* maz 迷你内核：验证 freestanding 内核能力
+ *
+ * 编译：
+ *   ./mazc --freestanding -e _start examples/kernel.txt -o kernel.elf
+ * 验证 COM1 输出（需 pip install unicorn）：
+ *   python3 tools/test_kernel.py
+ *
+ * 覆盖能力：@entry、asm volatile、struct、read_cr0/write_cr0、
+ * mb/rmb/wmb、atomic_add/atomic_xchg、spin_lock/spin_unlock、
+ * maz_putchar(COM1)、字符串常量、显式字节解引用 *(u8)(p)。
+ */
+@entry _start
+
+struct CpuState {
+  cr0(int).
+  tick(int).
+  counter(int).
+}.
+
+function k_puts(s(int)) {
+  create p(int), c(int).
+  p(int) <== s.
+  while (*(u8)(p) != 0) {
+    c(int) <== *(u8)(p).
+    maz_putchar(c).
+    p(int) <== p + 1.
+  }
+}
+
+function k_main() {
+  create cpu(CpuState), i(int), counter(int), lock(int).
+  cpu.cr0 <== 0.
+  cpu.tick <== 0.
+  cpu.counter <== 0.
+  counter(int) <== 0.
+  lock(int) <== 0.
+
+  /* 1. 内联汇编: 关中断 */
+  asm volatile("cli").
+
+  /* 2. 控制寄存器: 读 CR0 并保存到结构 */
+  cpu.cr0 <== read_cr0().
+  write_cr0(cpu.cr0).
+
+  /* 3. 内存屏障 */
+  mb.
+  rmb.
+  wmb.
+
+  /* 4. 原子操作 */
+  atomic_add(&counter, 1).
+  atomic_xchg(&counter, 3).
+
+  /* 5. spinlock 临界区 */
+  spin_lock(&lock).
+  counter(int) <== counter + 41.
+  spin_unlock(&lock).
+
+  cpu.counter <== counter.
+
+  /* 6. COM1 串口输出 "MAZ-KERNEL-OK" */
+  k_puts("MAZ-KERNEL-OK").
+  maz_putchar(10).
+
+  /* 7. 停机循环 */
+  i(int) <== 0.
+  while (i < 8) {
+    cpu.tick <== cpu.tick + 1.
+    i(int) <== i + 1.
+  }
+  asm volatile("hlt").
+}
+
+function _start() {
+  k_main().
+}
