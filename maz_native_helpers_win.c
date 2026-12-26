@@ -78,7 +78,10 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_readfile(uint64_t path, uint64
     return r;
 }
 
-/* 写字符串到文件 (覆盖) */
+/* 写字符串到文件 (writefile 长链的运行时底座):
+ * vlen == (uint64_t)-1 → 链首调用, 只截断/创建文件;
+ * 其余调用以 FILE_APPEND_DATA 打开 (不含 FILE_WRITE_DATA 时 Win32 保证写入追加到 EOF),
+ * 无需 SetFilePointer, 也不新增 IAT 导入项。 */
 __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_t plen,
                                                   uint64_t val, uint64_t vlen) {
     char pbuf[512];
@@ -86,15 +89,19 @@ __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_
     const char *src = (const char *)path;
     for (uint64_t i = 0; i < n; i++) pbuf[i] = src[i];
     pbuf[n] = 0;
-    HANDLE h = CreateFileA(pbuf, GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    int trunc = (vlen == ~(uint64_t)0);
+    HANDLE h = CreateFileA(pbuf, trunc ? GENERIC_WRITE : FILE_APPEND_DATA, 0, NULL,
+                           trunc ? CREATE_ALWAYS : OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
-    const char *d = (const char *)val;
-    DWORD off = 0;
-    while (off < vlen) {
-        DWORD chunk = 0;
-        if (!WriteFile(h, d + off, (DWORD)(vlen - off), &chunk, NULL) || chunk == 0) break;
-        off += chunk;
+    if (!trunc) {
+        const char *d = (const char *)val;
+        DWORD off = 0;
+        while (off < vlen) {
+            DWORD chunk = 0;
+            if (!WriteFile(h, d + off, (DWORD)(vlen - off), &chunk, NULL) || chunk == 0) break;
+            off += chunk;
+        }
     }
     CloseHandle(h);
 }

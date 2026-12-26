@@ -831,19 +831,13 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_BREAK: case STMT_CONTINUE: break;
         case STMT_IN: case STMT_READFILE: case STMT_WRITEFILE:
             /* ELF 用 Linux syscall helper, PE 用 Win32 API helper (maz_native_helpers_win.c),
-             * 两者语义一致, Windows 目标不再回退 C 工具链 */
+             * 两者语义一致, Windows 目标不再回退 C 工具链。
+             * mh_writefile 支持「链首截断 + 逐项追加」, 长链同样原生直译完成。 */
             if (s->type == STMT_WRITEFILE) {
-                int nval = 0;
                 for (int i = 0; i < s->u.io.count; i++) {
                     IOItem *it = &s->u.io.items[i];
-                    if (it->kind == OUT_STRING || it->kind == OUT_NEXT || io_has_expr(it)) nval++;
                     if (io_has_expr(it) &&
                         nc_check_expr(c, it->expr, err, errsz)) return 1;
-                }
-                /* helper blob 的 mh_writefile 是覆盖写, 长链拼接由 C 回退路径完成 */
-                if (nval > 1) {
-                    snprintf(err, errsz, "writefile 长链直译后端暂不支持 → 走 C 模式 (备选)");
-                    return 1;
                 }
             }
             break;
@@ -1513,55 +1507,63 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_WRITEFILE: {
-            /* 直译后端只处理单项 (多项已在 nc_check_stmt 回退 C) */
             int si = nc_add_string(c, s->u.io.arg);
             if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
-            x_mov_rax_imm64(c, c->strs[si].addr);
-            x_push(c, X_RAX); c->push_depth++; /* [rsp+8] = path ptr */
-            x_mov_r_imm32(c, X_RAX, c->strs[si].len);
-            x_push(c, X_RAX); c->push_depth++; /* [rsp]   = path len */
-            IOItem *it = &s->u.io.items[0];
-            Expr *ve = NULL;
-            if (it->kind == OUT_NEXT) {
-                x_mov_rax_imm64(c, c->nl_addr);
-                x_mov_r_imm32(c, X_RDX, 1);
-            } else if (it->kind == OUT_STRING) {
-                int si2 = nc_add_string(c, it->str);
-                if (si2 < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
-                x_mov_rax_imm64(c, c->strs[si2].addr);
-                x_mov_r_imm32(c, X_RDX, c->strs[si2].len);
-            } else {
-                ve = it->expr;
-                VarType vt = ve ? ve->value_type : TYPE_UNKNOWN;
-                if (ve && (nc_is_strtype(vt) || ve->type == EXPR_STRING)) {
-                    if (ng_str_expr(c, ve, err, errsz)) return 1; /* rax=ptr, rdx=len */
-                } else if (ve && (nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int))) {
-                    if (ng_expr(c, ve, err, errsz)) return 1;
-                    x_movq_xmm_rax(c, 0);
-                    x_mov_rax_imm64(c, c->ftoa_buf_addr);
-                    x_mov_r64_r64(c, X_RDI, X_RAX);
-                    ng_call_h(c, MH_IDX_FTOA);
-                    x_mov_r64_r64(c, X_RDX, X_RAX); /* len */
-                    x_mov_rax_imm64(c, c->ftoa_buf_addr); /* ptr */
-                } else {
-                    if (ng_expr(c, ve, err, errsz)) return 1;
-                    x_push(c, X_RAX); c->push_depth++; /* 暂存整数值 */
-                    x_mov_rax_imm64(c, c->itoa_buf_addr);
-                    x_mov_r64_r64(c, X_RSI, X_RAX);
-                    x_pop(c, X_RDI); c->push_depth--;
-                    ng_call_h(c, MH_IDX_ITOA); /* rax=ptr, rdx=len */
-                }
-            }
-            /* 栈: [rsp]=path_len, [rsp+8]=path_ptr; rdi=path, rsi=plen, rdx=val, rcx=vlen */
-            x_push(c, X_RDX); c->push_depth++; /* vlen */
-            x_push(c, X_RAX); c->push_depth++; /* val ptr */
-            x_pop(c, X_RDI); c->push_depth--;  /* rdi = val ptr */
-            x_pop(c, X_RCX); c->push_depth--;  /* rcx = vlen */
-            x_pop(c, X_RSI); c->push_depth--;  /* rsi = path len */
-            x_pop(c, X_R8);  c->push_depth--;  /* r8  = path ptr */
-            x_mov_r64_r64(c, X_RDX, X_RDI);    /* rdx = val ptr */
-            x_mov_r64_r64(c, X_RDI, X_R8);     /* rdi = path ptr */
+            /* 链首: mh_writefile(path, plen, 0, (uint64_t)-1) 只截断/创建文件 */
+            x_mov_rax_imm64(c, c->strs[si].addr); x_mov_r64_r64(c, X_RDI, X_RAX);
+            x_mov_r_imm32(c, X_RSI, c->strs[si].len);
+            x_mov_r_imm32(c, X_RDX, 0);
+            x_mov_rax_imm64(c, ~(uint64_t)0); x_mov_r64_r64(c, X_RCX, X_RAX);
             ng_call_h(c, MH_IDX_WRITEFILE);
+            /* 逐项追加写: 与 out 链语义一致 (next 写换行, 字符串/表达式照旧) */
+            for (int i = 0; i < s->u.io.count; i++) {
+                IOItem *it = &s->u.io.items[i];
+                x_mov_rax_imm64(c, c->strs[si].addr);
+                x_push(c, X_RAX); c->push_depth++; /* [rsp+8] = path ptr */
+                x_mov_r_imm32(c, X_RAX, c->strs[si].len);
+                x_push(c, X_RAX); c->push_depth++; /* [rsp]   = path len */
+                if (it->kind == OUT_NEXT) {
+                    x_mov_rax_imm64(c, c->nl_addr);
+                    x_mov_r_imm32(c, X_RDX, 1);
+                } else if (it->kind == OUT_STRING) {
+                    int si2 = nc_add_string(c, it->str);
+                    if (si2 < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+                    x_mov_rax_imm64(c, c->strs[si2].addr);
+                    x_mov_r_imm32(c, X_RDX, c->strs[si2].len);
+                } else {
+                    if (!io_has_expr(it)) continue;
+                    Expr *ve = it->expr;
+                    VarType vt = ve ? ve->value_type : TYPE_UNKNOWN;
+                    if (ve && (nc_is_strtype(vt) || ve->type == EXPR_STRING)) {
+                        if (ng_str_expr(c, ve, err, errsz)) return 1; /* rax=ptr, rdx=len */
+                    } else if (ve && (nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int))) {
+                        if (ng_expr(c, ve, err, errsz)) return 1;
+                        x_movq_xmm_rax(c, 0);
+                        x_mov_rax_imm64(c, c->ftoa_buf_addr);
+                        x_mov_r64_r64(c, X_RDI, X_RAX);
+                        ng_call_h(c, MH_IDX_FTOA);
+                        x_mov_r64_r64(c, X_RDX, X_RAX); /* len */
+                        x_mov_rax_imm64(c, c->ftoa_buf_addr); /* ptr */
+                    } else {
+                        if (ng_expr(c, ve, err, errsz)) return 1;
+                        x_push(c, X_RAX); c->push_depth++; /* 暂存整数值 */
+                        x_mov_rax_imm64(c, c->itoa_buf_addr);
+                        x_mov_r64_r64(c, X_RSI, X_RAX);
+                        x_pop(c, X_RDI); c->push_depth--;
+                        ng_call_h(c, MH_IDX_ITOA); /* rax=ptr, rdx=len */
+                    }
+                }
+                /* 栈: [rsp]=path_len, [rsp+8]=path_ptr; rdi=path, rsi=plen, rdx=val, rcx=vlen */
+                x_push(c, X_RDX); c->push_depth++; /* vlen */
+                x_push(c, X_RAX); c->push_depth++; /* val ptr */
+                x_pop(c, X_RDI); c->push_depth--;  /* rdi = val ptr */
+                x_pop(c, X_RCX); c->push_depth--;  /* rcx = vlen */
+                x_pop(c, X_RSI); c->push_depth--;  /* rsi = path len */
+                x_pop(c, X_R8);  c->push_depth--;  /* r8  = path ptr */
+                x_mov_r64_r64(c, X_RDX, X_RDI);    /* rdx = val ptr */
+                x_mov_r64_r64(c, X_RDI, X_R8);     /* rdi = path ptr */
+                ng_call_h(c, MH_IDX_WRITEFILE);
+            }
             break;
         }
         case STMT_IF: {

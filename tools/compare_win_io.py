@@ -58,6 +58,14 @@ FIXTURES = [
   out ==> "wrote".
 }
 ''', '', ['out.txt']),
+    ('writefile_chain', '''main {
+  create n(int), s(txt).
+  n(int) <== 7.
+  s(txt) <== "abc".
+  writefile "chain.txt" ==> n(int) ==> next ==> s(txt) ==> "Z".
+  out ==> "chained" ==> next.
+}
+''', '', ['chain.txt']),  # 直译后端长链: 链首截断 + 逐项追加, 不回退 C
     ('readfile', '''main {
   create s(txt).
   readfile "seed.txt" <== s(txt).

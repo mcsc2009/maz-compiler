@@ -266,7 +266,9 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_readfile(uint64_t path, uint64
     return r;
 }
 
-/* 写字符串到文件 (覆盖) */
+/* 写字符串到文件 (writefile 长链的运行时底座):
+ * vlen == (uint64_t)-1 → 链首调用, 只截断/创建文件, 不写内容;
+ * 其余调用 → O_APPEND 追加, 使「==> a ==> b.」依次写入各项, 与 out 一致。 */
 __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_t plen,
                                                   uint64_t val, uint64_t vlen) {
     char pbuf[512];
@@ -274,15 +276,20 @@ __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_
     const char *src = (const char *)path;
     for (uint64_t i = 0; i < n; i++) pbuf[i] = src[i];
     pbuf[n] = 0;
-    /* O_WRONLY|O_CREAT|O_TRUNC = 1|0x40|0x200 = 0x241, mode 0644 = 0x1A4 */
-    long fd = mh_sys3(SYS_OPEN, (long)pbuf, 0x241, 0x1A4);
+    int trunc = (vlen == ~(uint64_t)0);
+    /* trunc : O_WRONLY|O_CREAT|O_TRUNC = 1|0x40|0x200 = 0x241
+       append: O_WRONLY|O_CREAT|O_APPEND = 1|0x40|0x400 = 0x441
+       mode 0644 = 0x1A4 */
+    long fd = mh_sys3(SYS_OPEN, (long)pbuf, trunc ? 0x241 : 0x441, 0x1A4);
     if (fd < 0) return;
-    const char *d = (const char *)val;
-    uint64_t off = 0;
-    while (off < vlen) {
-        long r = mh_sys3(SYS_WRITE, fd, (long)(d + off), (long)(vlen - off));
-        if (r <= 0) break;
-        off += (uint64_t)r;
+    if (!trunc) {
+        const char *d = (const char *)val;
+        uint64_t off = 0;
+        while (off < vlen) {
+            long r = mh_sys3(SYS_WRITE, fd, (long)(d + off), (long)(vlen - off));
+            if (r <= 0) break;
+            off += (uint64_t)r;
+        }
     }
     mh_sys3(SYS_CLOSE, fd, 0, 0);
 }

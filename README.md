@@ -27,7 +27,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
   - **字符串增强**：拼接 (`+`)、比较 (`==` `!=` `<` `>` `<=` `>=`)、`len`、`s[i]` 下标读写
   - **指针**：取地址 `&x`、解引用 `*p` 与解引用赋值 (ELF/PE/WASM 三目标均原生支持, 可作函数参数传递)
   - **类型化函数 ABI**：`double`/`txt`/`docx`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
-  - **输入与文件 I/O**：`in <== x(int)`、`readfile "path" <== s(txt)`、`writefile "path" ==> expr`（六类 I/O 语句变量项一律带类型后置、方向严格、允许长链；按目标类型读整数/整行字符串；ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖，Windows 无需 Wine / C 工具链）
+  - **输入与文件 I/O**：`in <== x(int)`、`readfile "path" <== s(txt)`、`writefile "path" ==> expr`（六类 I/O 语句变量项一律带类型后置、方向严格、允许长链；按目标类型读整数/整行字符串；ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖；`writefile` 长链由 helper 的「链首截断 + 逐项追加」原生完成，不回退 C；Windows 无需 Wine / C 工具链）
   - 注：返回字符串的函数暂走 C 工具链 (多值返回); `-goto`/标签仅 ELF/PE 支持
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
 - LLVM IR / OBJ / C 模式保留为备选 (需 clang/gcc)
@@ -45,7 +45,6 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链; 首参必须 `&变量`, 否则解析期报 `E1050` |
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
-| `writefile` 长链（多项依次写入） | 不支持 | C 工具链 (`E2001`，直译 helper 是覆盖写) |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
 

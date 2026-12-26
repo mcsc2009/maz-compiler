@@ -84,8 +84,9 @@ def main():
 ''', 'c.out')
         c = r.returncode == 0
         rc, so, se = exec_('c.out') if c else (1, '', r.stderr)
-        check('A05 writefile 长链依次写入', c and rc == 0 and fbytes('wf.txt') == b'10hello world',
-              repr(fbytes('wf.txt')) + ' ' + (r.stderr[-200:] if not c else ''))
+        check('A05 writefile 长链依次写入', c and rc == 0 and fbytes('wf.txt') == b'10hello world'
+              and 'E2001' not in r.stderr,
+              repr(fbytes('wf.txt')) + (' [回退:' + r.stderr[-160:] if 'E2001' in r.stderr else ''))
 
         # A06 writefile 链内 next
         r = compile_('''main {
@@ -98,8 +99,9 @@ def main():
 ''', 'd.out')
         c = r.returncode == 0
         rc, so, se = exec_('d.out') if c else (1, '', r.stderr)
-        check('A06 writefile 链内 next', c and rc == 0 and fbytes('wf2.txt') == b'10\nhello world',
-              repr(fbytes('wf2.txt')) + ' ' + (r.stderr[-200:] if not c else ''))
+        check('A06 writefile 链内 next', c and rc == 0 and fbytes('wf2.txt') == b'10\nhello world'
+              and 'E2001' not in r.stderr,
+              repr(fbytes('wf2.txt')) + (' [回退:' + r.stderr[-160:] if 'E2001' in r.stderr else ''))
 
         # A04 readfile 长链: 同一份内容依次赋给每个变量
         r = compile_('''main {
@@ -159,6 +161,23 @@ def main():
 ''', 'n.wasm', ('--target', 'wasm'))
         magic = fbytes('n.wasm')[:4]
         check('E07 WASM 同等实现', r.returncode == 0 and magic == b'\x00asm', str(magic))
+
+        # 边界补齐: WASM 直译 writefile 长链 (链首截断 + 逐项追加), 有 node 时真跑
+        r = compile_('''main { create n(int), s(txt).
+  n(int) <== 7. s(txt) <== "abc".
+  writefile "wasm_chain.txt" ==> n(int) ==> next ==> s(txt) ==> "Z".
+  out ==> "wasm ok" ==> next. }
+''', 'p.wasm', ('--target', 'wasm'))
+        wok = r.returncode == 0 and 'E2001' not in r.stderr
+        node = shutil.which('node')
+        run_js = os.path.join(ROOT, 'tools', 'run_wasm.js')
+        if node and os.path.exists(run_js):
+            wr = run([node, run_js, 'p.wasm'])
+            wok = wok and wr.returncode == 0 and wr.stdout == 'wasm ok\n' \
+                  and fbytes('wasm_chain.txt') == b'7\nabcZ'
+        else:
+            print('%-46s %-5s %s' % ('WASM 长链动态执行', 'SKIP', '缺 node 或 run_wasm.js，仅验编译'))
+        check('WASM 直译 writefile 长链不回退 C', wok, str(fbytes('wasm_chain.txt')))
 
         # 直译 ELF 单项 writefile
         r = compile_('''main { create a(int). a(int) <== 7. writefile "one.txt" ==> a(int).
