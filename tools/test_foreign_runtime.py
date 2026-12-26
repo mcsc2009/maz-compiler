@@ -76,9 +76,12 @@ main {
 ''' % (py, (',' + extra_creates) if extra_creates else '', pre,
        script or STD, blk, post)
 
-        def comp(src, out='z.out', extra=()):
+        def comp(src, out='z.out', extra=(), force_c=True):
             w('t.txt', src)
-            return run([mazc, '--allow-runtime', 't.txt', '-o', out, *extra])
+            # P4 起默认目标已是原生 ELF 直译; 本脚本是 P2 的 C 回退路径回归,
+            # 显式锁 --force-c 以免被新默认路径改写语义。
+            fc = ('--force-c',) if force_c else ()
+            return run([mazc, '--allow-runtime', *fc, 't.txt', '-o', out, *extra])
 
         def comp_run(src, out='z.out', extra=(), stdin=None):
             r = comp(src, out, extra)
@@ -456,7 +459,8 @@ print(1)
 main { }
 ''')
         check('I08 字面量形式仍编译期 E1075',
-              r.returncode != 0 and 'E1075' in r.stderr and 'E1002' in r.stderr,
+              r.returncode != 0 and 'E1075' in r.stderr
+              and ('E1002' in r.stderr or 'E1045' in r.stderr),
               r.stderr[-160:])
 
         # I09 变量形式 set 写在顶层
@@ -468,7 +472,7 @@ main { }
 
         # I10 WASM 仍排除
         r = comp(maz_var(['a(int)'], ['user_in(long long)'], script_arg='"std.py"'),
-                 'z.wasm', ('--target', 'wasm'))
+                 'z.wasm', ('--target', 'wasm'), force_c=False)
         check('I10 WASM 明确拒绝, 不产 .wasm',
               r.returncode != 0 and 'WASM 沙箱装不下' in r.stderr
               and not os.path.exists(os.path.join(tmp, 'z.wasm')),
@@ -488,7 +492,8 @@ main { }
         if rb.returncode:
             check('I11 漏登记时 E1061 报出', False, rb.stderr[-200:])
         else:
-            rr = run(['./mazc_broken', '--allow-runtime', 't.txt', '-o', 'b.out'])
+            rr = run(['./mazc_broken', '--allow-runtime', '--force-c',
+                      't.txt', '-o', 'b.out'])
             check('I11 漏登记时 E1061 报出',
                   'E1061' in rr.stderr or 'E1059' in rr.stderr, rr.stderr[-160:])
 

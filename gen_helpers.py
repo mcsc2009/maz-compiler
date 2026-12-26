@@ -3,6 +3,10 @@
 # 解析所有 PC32/PLT32 重定位, 生成 maz_native_helpers.h
 import struct, sys
 
+# blob 从 nc_emit_helpers 起发射在代码段偏移 0; ELF 代码段 VMA 见
+# maz_native.h 的 NC_ELF_CODE_ADDR, 必须与之一致。
+BLOB_VMA = 0x400100
+
 obj = sys.argv[1]
 out = sys.argv[2]
 data = open(obj, 'rb').read()
@@ -37,6 +41,10 @@ ORDER = [
     'mh_box_at', 'mh_box_set', 'mh_box_push', 'mh_box_pop',
     'mh_box_clear', 'mh_ftoa', 'mh_itoa',
     'mh_scan_str', 'mh_scan_int', 'mh_readfile', 'mh_writefile',
+    # P4: 顺序必须与 gen_helpers_win.py 的 ORDER 一致 (两边共用 MH_IDX_* 索引)
+    'mh_fr_path_ok',
+    'mh_foreign_exec', 'mh_foreign_next_line', 'mh_foreign_atoi',
+    'mh_foreign_atod', 'mh_foreign_char',
 ]
 text_secs = {s['sname'][6:]: s for s in secs if s['sname'].startswith('.text.mh_')}
 rodata_secs = [s for s in secs if s['sname'].startswith('.rodata')]
@@ -63,6 +71,10 @@ def sym_addr(idx, addend):
         s = secs[shndx]
         if s['sname'] in rodata_off:
             return rodata_off[s['sname']] + val + addend
+        # -fno-pic 下 gcc 对内联跳转表/CSWTCH 会用无名 section symbol
+        # 指向 .text.mh_xxx 自身, 按 blob 内偏移解析即可。
+        if s['sname'].startswith('.text.mh_'):
+            return func_off[s['sname'][6:]] + val + addend
     raise RuntimeError(f'unresolved sym {nm} shndx={shndx} addend={addend}')
 
 reloc_count = 0
@@ -74,11 +86,15 @@ for s in secs:
         r_offset, r_info, r_addend = struct.unpack_from('<QQq', data, off)
         rtype = r_info & 0xFFFFFFFF
         rsym = r_info >> 32
-        assert rtype in (1, 2, 4), f'bad rtype {rtype}'  # PC32, PLT32, PLT32
-        S = sym_addr(rsym, r_addend)
+        assert rtype in (1, 2, 4, 10, 11), f'bad rtype {rtype}'
+        S = sym_addr(rsym, r_addend)   # blob 内偏移
         P = base + r_offset
-        val = (S - P) & 0xFFFFFFFF
-        struct.pack_into('<I', blob, P, val)
+        if rtype in (10, 11):
+            # R_X86_64_32 / 32S: -fno-pic 下 gcc 对 rodata (跳转表/字符串)
+            # 生成 32 位绝对地址; blob 运行时基址 = NC_ELF_CODE_ADDR。
+            struct.pack_into('<I', blob, P, (BLOB_VMA + S) & 0xFFFFFFFF)
+        else:
+            struct.pack_into('<I', blob, P, (S - P) & 0xFFFFFFFF)
         reloc_count += 1
 
 lines = ['/* 由 maz_native_helpers.c 自动生成, 请勿手改 */',

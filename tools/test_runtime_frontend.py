@@ -73,8 +73,13 @@ main {
               'E1001' not in r.stderr and 'E1002' not in r.stderr
               and 'E1042' not in r.stderr and 'E1043' not in r.stderr
               and 'E1078' not in r.stderr, r.stderr.strip()[:160])
-        check('P1 目标样例前端已接入 C 生成层 (无 E1079)',
-              'E1079' not in r.stderr and 'E2001' in r.stderr, r.stderr.strip()[:160])
+        check('P1 目标样例前端已接入生成层 (无 E1079)',
+              'E1079' not in r.stderr and 'E2001' not in r.stderr, r.stderr.strip()[:160])
+        # P3/P4 后默认走原生直译; C 生成层的登记仍须保留 (结构断言,
+        # 临时目录不搭 C 工具链环境, 不实跑 --force-c 全链路)
+        csrc_p1 = open(os.path.join(ROOT, 'mazc.c'), encoding='utf-8').read()
+        check('P1 目标样例 C 生成层登记仍在',
+              'c_gen_run_block' in csrc_p1 and 'STMT_RUN_BLOCK' in csrc_p1, '')
 
         # ---- C07/C08/C09/C10/C11/C12 ----
         diag('C07 别名未注册 E1070', '''main {
@@ -185,7 +190,8 @@ main {
             check('F03 漏登记防线有效', False, '夹具编译失败: ' + rb.stderr[-200:])
         else:
             w('b.txt', target)
-            rr = run(['./mazc_broken', '--allow-runtime', 'b.txt', '-o', 'b.out'])
+            rr = run(['./mazc_broken', '--allow-runtime', '--force-c',
+                      'b.txt', '-o', 'b.out'])
             check('F03 漏登记时 E1059 报出', 'E1059' in rr.stderr,
                   rr.stderr.strip()[:160])
 

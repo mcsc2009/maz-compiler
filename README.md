@@ -45,7 +45,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链; 首参必须 `&变量`, 否则解析期报 `E1050` |
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
-| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3 扩 IAT，kernel32 15 项、零 CRT）；ELF 直译 syscall 路径待 P4 | ELF/其他目标 C 工具链 (`E2001`); **WASM 明确排除** (沙箱无法 spawn 进程) |
+| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3：扩 IAT 到 15 项 kernel32、零 CRT）；**Linux ELF 原生支持**（P4：裸 syscall `pipe2`/`fork`/`execve`/`wait4`、零 libc）；C 工具链回退仍保留（`--force-c`） | **WASM 明确排除** (沙箱无法 spawn 进程) |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
 
@@ -59,7 +59,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 - **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性；原子/spinlock 首参须写 `&变量`）
 - **图形 IDE**：基于 GLFW + Dear ImGui，内置文件浏览器、编译输出面板、EXE/IR/OBJ 三种编译模式
 - **跨平台**：Windows（MinGW-w64 / g++）与 Linux（gcc/g++）均可构建
-- **外部运行时编排（前端已实现，运行期接入中）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。路径也可写成 `set Python <== (address(txt)).` / `let Python run (code(txt)) { ... }`，由 `in <== address(txt).` 等在运行期决定（解决开发机与用户机路径不一致）；括号内是**文件路径文本**，字面量硬编码与类型化变量项两种形式并存，变量形式别名跨函数不可见。编译期拿不到变量值，故 `maz_foreign_exec` 入口有等价运行期路径审计（危险字符 + 存在性/可执行性，失败 `E1075`），字面量形式仍走编译期审计。**当前阶段**：解析/AST/诊断、运行期核心与运行期路径变量均已接入（走 C 工具链路径），Linux 真跑通值往返；Windows 侧 C 回退 PE 可交叉生成。原生直译 PE 已接入（P3：扩 IAT 到 15 项、`mh_foreign_exec` 等 helper 内嵌、代码段重排到 0x1400），ELF 直译 syscall 路径待 P4。
+- **外部运行时编排（前端已实现，运行期接入中）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。路径也可写成 `set Python <== (address(txt)).` / `let Python run (code(txt)) { ... }`，由 `in <== address(txt).` 等在运行期决定（解决开发机与用户机路径不一致）；括号内是**文件路径文本**，字面量硬编码与类型化变量项两种形式并存，变量形式别名跨函数不可见。编译期拿不到变量值，故 `maz_foreign_exec` 入口有等价运行期路径审计（危险字符 + 存在性/可执行性，失败 `E1075`），字面量形式仍走编译期审计。**当前阶段**：三条路径并存——C 工具链回退（`--force-c` 可强制）、原生 Windows PE 直译（P3）、原生 Linux ELF 直译（P4）。ELF 侧用 `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4` 的裸 syscall 序列实现 spawn/双管道/超时/退出码归一化，`ldd` 不出现 libc；两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。Linux 真跑通值往返、换行协议、诊断与 §9 运行期路径审计；Windows 侧 PE 无 wine，spawn 全程动态执行仍记 SKIP（静态证据链 + helper 机器码实跑覆盖其余部分）。
 
 ## 目录结构
 
@@ -83,6 +83,7 @@ maz/
 ├── tools/test_runtime_frontend.py 外部运行时编排前端(语法/AST/诊断)回归
 ├── tools/test_foreign_runtime.py 外部运行时编排核心(协议/值往返/诊断)回归
 ├── tools/test_foreign_pe.py  外部运行时编排 PE 直译(IAT 重布局/helper 机器码实跑)回归
+├── tools/test_foreign_elf.py 外部运行时编排 ELF 直译(裸 syscall/零 libc/协议诊断)回归
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
 ├── tools/run_wasm.js         WASM 宿主 (供回归脚本使用)

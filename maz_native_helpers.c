@@ -21,6 +21,23 @@
  * ============================================================ */
 #include <stdint.h>
 
+/* P3/P4 foreign 运行时状态: 数据段固定 scratch (与 maz_native.h 的 NC_FR_* 一致),
+ * 避免给机器码生成层引入可变游标参数; ELF 与 Win32 两侧共用。 */
+#define FR_CURSOR  (*(volatile uint64_t *)0x4040A0ull)
+#define FR_END     (*(volatile uint64_t *)0x4040A8ull)
+#define FR_STATUS  (*(volatile uint64_t *)0x4040B0ull)
+#define FR_PERR    (*(volatile uint64_t *)0x4040B8ull)
+#define FR_CAP     (64u * 1024u)
+#define FR_TIMEOUT 30000u
+/* 危险字符判定写成内联比较, 避免 -fno-pic 下 gcc 生成
+ * R_X86_64_32 绝对 rodata 引用 (gen_helpers.py 只处理 PC32/PLT32)。 */
+static inline int fr_bad_char(char ch) {
+    return ch=='|'||ch=='&'||ch==';'||ch=='`'||ch=='$'||ch=='('||ch==')'
+        ||ch=='{'||ch=='}'||ch=='['||ch==']'||ch=='<'||ch=='>'||ch=='!'
+        ||ch=='?'||ch=='*'||ch=='~'||ch=='\''||ch=='"'||ch=='\\'
+        ||ch=='\n'||ch=='\r'||ch=='\t';
+}
+
 /* Win32 版编译时由 maz_native_helpers_win.c 定义为 sysv_abi, 以对接直译后端 */
 #ifndef MAZ_ABI
 #define MAZ_ABI
@@ -205,6 +222,18 @@ static inline long mh_sys3(long n, long a, long b, long c) {
     return ret;
 }
 
+/* P4: 六参 syscall (syscall 第 4/5/6 参走 r10/r8/r9, 不是 rcx) */
+static inline long mh_sys6(long n, long a, long b, long c, long d, long e, long f) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8  __asm__("r8")  = e;
+    register long r9  __asm__("r9")  = f;
+    __asm__ volatile ("syscall" : "=a"(ret)
+                      : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                      : "rcx", "r11", "memory");
+    return ret;
+}
+
 /* 从 stdin 读一行 (去掉 \r\n), 堆分配, 返回 [ptr,len] */
 __attribute__((used, noinline)) MAZ_ABI MazStr mh_scan_str(void) {
     char buf[1024];
@@ -294,4 +323,272 @@ __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_
     mh_sys3(SYS_CLOSE, fd, 0, 0);
 }
 
+
+/* ==================================================================
+ * P4: 原生 ELF 外部运行时编排 (裸 Linux x86-64 syscall, 零 libc)
+ * ------------------------------------------------------------------
+ * 与 P3 的 mh_foreign_exec 等价: pipe2 x3 + fork + dup2 + execve,
+ * 先全写 stdin 再全读 stdout/stderr, 30s 超时, wait4 归一化退出码。
+ * 不调任何 CRT / libgcc; 栈缓冲 < 4KB; 状态放数据段固定 scratch。
+ * ================================================================== */
+#define SYS_DUP2      33
+#define SYS_FORK      57
+#define SYS_EXECVE    59
+#define SYS_EXIT      60
+#define SYS_WAIT4     61
+#define SYS_KILL      62
+#define SYS_POLL      7
+#define SYS_GETTIMEOFDAY 96
+#define SYS_PIPE2     293
+
+/* 运行期路径审计 (§9): 危险字符 + open(O_RDONLY) 存在性;
+ * 解释器"可执行"由 execve 实际启动时兜底。 */
+__attribute__((used, noinline, section(".text.mh_fr_path_ok")))
+static int mh_fr_path_ok(uint64_t p, uint64_t n) {
+    if (!p || !n) return 0;
+    const char *s = (const char *)p;
+    for (uint64_t i = 0; i < n; i++)
+        if (fr_bad_char(s[i])) return 0;
+    char pbuf[512];
+    uint64_t k = n < sizeof(pbuf) - 1 ? n : sizeof(pbuf) - 1;
+    for (uint64_t i = 0; i < k; i++) pbuf[i] = s[i];
+    pbuf[k] = 0;
+    long fd = mh_sys3(SYS_OPEN, (long)pbuf, 0, 0);
+    if (fd < 0) return 0;
+    mh_sys3(SYS_CLOSE, fd, 0, 0);
+    return 1;
+}
+
+static uint64_t mh_now_ms(void) {
+    struct { long tv_sec, tv_usec; } tv;
+    if (mh_sys3(SYS_GETTIMEOFDAY, (long)&tv, 0, 0) < 0) return 0;
+    return (uint64_t)tv.tv_sec * 1000ull + (uint64_t)tv.tv_usec / 1000ull;
+}
+
+/* 返回值同 PE 版: ptr=stdout 缓冲 / len=stdout 长度;
+ * 失败 ptr=0, len=1 启动失败 / 2 超时 / 3 非零退出 / 4 路径审计。 */
+__attribute__((used, noinline)) MAZ_ABI MazStr
+mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
+                uint64_t inp, uint64_t inlen) {
+    MazStr r;
+    r.ptr = 0; r.len = 1;
+    FR_CURSOR = 0; FR_END = 0; FR_STATUS = 0; FR_PERR = 0;
+    if (!mh_fr_path_ok(ip, ilen) || !mh_fr_path_ok(sp, slen)) { r.len = 4; return r; }
+
+    /* execve 需要 NUL 结尾的路径与 argv 数组; maz 字符串只有 [ptr,len] */
+    char ipbuf[512], spbuf[512];
+    uint64_t ik = ilen < sizeof(ipbuf) - 1 ? ilen : sizeof(ipbuf) - 1;
+    uint64_t sk = slen < sizeof(spbuf) - 1 ? slen : sizeof(spbuf) - 1;
+    for (uint64_t i = 0; i < ik; i++) ipbuf[i] = ((const char *)ip)[i];
+    for (uint64_t i = 0; i < sk; i++) spbuf[i] = ((const char *)sp)[i];
+    ipbuf[ik] = 0; spbuf[sk] = 0;
+    char *argv[3]; argv[0] = ipbuf; argv[1] = spbuf; argv[2] = 0;
+    char *envp[1]; envp[0] = 0;
+
+    int inpipe[2], outpipe[2], errpipe[2];
+    if (mh_sys3(SYS_PIPE2, (long)inpipe, 0, 0) < 0) return r;
+    if (mh_sys3(SYS_PIPE2, (long)outpipe, 0, 0) < 0) {
+        mh_sys3(SYS_CLOSE, inpipe[0], 0, 0); mh_sys3(SYS_CLOSE, inpipe[1], 0, 0);
+        return r;
+    }
+    if (mh_sys3(SYS_PIPE2, (long)errpipe, 0, 0) < 0) {
+        mh_sys3(SYS_CLOSE, inpipe[0], 0, 0); mh_sys3(SYS_CLOSE, inpipe[1], 0, 0);
+        mh_sys3(SYS_CLOSE, outpipe[0], 0, 0); mh_sys3(SYS_CLOSE, outpipe[1], 0, 0);
+        return r;
+    }
+    long pid = mh_sys3(SYS_FORK, 0, 0, 0);
+    if (pid == 0) {
+        /* 子进程: 三路 dup2 后 execve; 失败直接 _exit(127) */
+        mh_sys3(SYS_CLOSE, inpipe[1], 0, 0);
+        mh_sys3(SYS_CLOSE, outpipe[0], 0, 0);
+        mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
+        mh_sys3(SYS_DUP2, inpipe[0], 0, 0);
+        mh_sys3(SYS_DUP2, outpipe[1], 1, 0);
+        mh_sys3(SYS_DUP2, errpipe[1], 2, 0);
+        mh_sys3(SYS_CLOSE, inpipe[0], 0, 0);
+        mh_sys3(SYS_CLOSE, outpipe[1], 0, 0);
+        mh_sys3(SYS_CLOSE, errpipe[1], 0, 0);
+        mh_sys6(SYS_EXECVE, (long)ipbuf, (long)argv, (long)envp, 0, 0, 0);
+        mh_sys3(SYS_EXIT, 127, 0, 0);
+        for (;;) {}
+    }
+    mh_sys3(SYS_CLOSE, inpipe[0], 0, 0);
+    mh_sys3(SYS_CLOSE, outpipe[1], 0, 0);
+    mh_sys3(SYS_CLOSE, errpipe[1], 0, 0);
+    if (pid < 0) {
+        mh_sys3(SYS_CLOSE, inpipe[1], 0, 0);
+        mh_sys3(SYS_CLOSE, outpipe[0], 0, 0);
+        mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
+        return r;
+    }
+
+    /* 先全写 stdin 再关 (子进程契约: 读完 stdin 后才输出) */
+    uint64_t off = 0;
+    while (off < inlen) {
+        long w = mh_sys3(SYS_WRITE, inpipe[1], (long)((const char *)inp + off),
+                         (long)(inlen - off));
+        if (w <= 0) break;
+        off += (uint64_t)w;
+    }
+    mh_sys3(SYS_CLOSE, inpipe[1], 0, 0);
+
+    uint64_t obuf = mh_alloc(FR_CAP + 1);
+    if (!obuf) {
+        mh_sys3(SYS_KILL, pid, 9, 0);
+        mh_sys6(SYS_WAIT4, pid, 0, 0, 0, 0, 0);
+        mh_sys3(SYS_CLOSE, outpipe[0], 0, 0); mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
+        return r;
+    }
+    char *ob = (char *)obuf;
+    uint64_t olen = 0;
+    uint64_t t0 = mh_now_ms();
+    char tmp[768];
+    /* poll 双工泵: 同时收 stdout/stderr, 契约要求子进程读完 stdin 才输出,
+     * 因此不会与"先全写"阶段互锁; stderr 原样回显到 fd 2 (C14)。 */
+    for (;;) {
+        struct { int fd; short events; short revents; } pfds[2];
+        pfds[0].fd = (int)outpipe[0]; pfds[0].events = 1; pfds[0].revents = 0;  /* POLLIN */
+        pfds[1].fd = (int)errpipe[0]; pfds[1].events = 1; pfds[1].revents = 0;
+        mh_sys3(SYS_POLL, (long)pfds, 2, 1);   /* 1ms 超时, 兼作让出 */
+        if (pfds[0].revents & 1) {
+            long got = mh_sys3(SYS_READ, outpipe[0], (long)tmp, (long)sizeof(tmp));
+            if (got > 0)
+                for (long j = 0; j < got && olen < FR_CAP; j++) ob[olen++] = tmp[j];
+        }
+        if (pfds[1].revents & 1) {
+            long got = mh_sys3(SYS_READ, errpipe[0], (long)tmp, (long)sizeof(tmp));
+            if (got > 0) {
+                long wo = 0;
+                while (wo < got) {
+                    long w = mh_sys3(SYS_WRITE, 2, (long)(tmp + wo), got - wo);
+                    if (w <= 0) break;
+                    wo += w;
+                }
+            }
+        }
+        int status = 0;
+        long w = mh_sys6(SYS_WAIT4, pid, (long)&status, 1 /* WNOHANG */, 0, 0, 0);
+        if (w == pid && !(pfds[0].revents & 1) && !(pfds[1].revents & 1)) {
+            ob[olen] = 0;
+            int code = (status >> 8) & 0xff;
+            FR_STATUS = (uint64_t)code;
+            mh_sys3(SYS_CLOSE, outpipe[0], 0, 0); mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
+            FR_CURSOR = obuf; FR_END = obuf + olen;
+            r.ptr = obuf; r.len = olen;
+            if (code != 0) { r.ptr = 0; r.len = 3; }
+            return r;
+        }
+        if (mh_now_ms() - t0 > FR_TIMEOUT) {
+            mh_sys3(SYS_KILL, pid, 9, 0);
+            mh_sys6(SYS_WAIT4, pid, 0, 0, 0, 0, 0);
+            mh_sys3(SYS_CLOSE, outpipe[0], 0, 0); mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
+            FR_STATUS = 2; r.ptr = 0; r.len = 2;
+            return r;
+        }
+    }
+}
+
 #endif /* !MAZ_HELPER_WIN32 */
+
+/* ==================================================================
+ * P3/P4 共用: foreign 运行时状态与纯计算解析 helper
+ * ------------------------------------------------------------------
+ * 状态放数据段固定 scratch (与 maz_native.h 的 NC_FR_* 一致),
+ * 避免给机器码生成层引入可变游标参数; 只依赖 mh_alloc, 不调 CRT。
+ * ================================================================== */
+
+/* 按 \n 切行: 忽略空行、剥行尾 \r, 每行复制到独立堆串 (NUL 结尾) */
+__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_next_line(void) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    uint64_t c = FR_CURSOR, e = FR_END;
+    if (!c || e <= c) return r;
+    const char *b = (const char *)c;
+    uint64_t lim = e - c, i = 0;
+    while (i < lim) {
+        uint64_t j = i;
+        while (j < lim && b[j] != '\n') j++;
+        uint64_t n = j - i;
+        if (n && b[i + n - 1] == '\r') n--;
+        uint64_t next = (j < lim) ? j + 1 : j;
+        FR_CURSOR = c + next;
+        if (n) {
+            uint64_t d = mh_alloc(n + 1);
+            if (!d) return r;
+            char *o = (char *)d;
+            for (uint64_t q = 0; q < n; q++) o[q] = b[i + q];
+            o[n] = 0;
+            r.ptr = d; r.len = n;
+            return r;
+        }
+        i = next;
+    }
+    return r;
+}
+
+/* 解析一行: 返回 {值或位模式, 1=成功/0=失败}, 失败置 FR_PERR */
+__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_atoi(uint64_t p, uint64_t n) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    FR_PERR = 0;
+    const char *s = (const char *)p;
+    uint64_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= n) { FR_PERR = 1; return r; }
+    int neg = 0;
+    if (s[i] == '-' || s[i] == '+') { neg = (s[i] == '-'); i++; }
+    if (i >= n || s[i] < '0' || s[i] > '9') { FR_PERR = 1; return r; }
+    int64_t v = 0;
+    for (; i < n && s[i] >= '0' && s[i] <= '9'; i++) v = v * 10 + (s[i] - '0');
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i != n) { FR_PERR = 1; return r; }
+    r.ptr = (uint64_t)(neg ? -v : v); r.len = 1;
+    return r;
+}
+
+__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_atod(uint64_t p, uint64_t n) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    FR_PERR = 0;
+    const char *s = (const char *)p;
+    uint64_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    int neg = 0;
+    if (i < n && (s[i] == '-' || s[i] == '+')) { neg = (s[i] == '-'); i++; }
+    double v = 0.0;
+    int digits = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9') { v = v * 10.0 + (s[i] - '0'); i++; digits++; }
+    if (i < n && s[i] == '.') {
+        i++;
+        double f = 0.1;
+        while (i < n && s[i] >= '0' && s[i] <= '9') { v += (s[i] - '0') * f; f *= 0.1; i++; digits++; }
+    }
+    if (!digits) { FR_PERR = 1; return r; }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        int eneg = 0;
+        if (i < n && (s[i] == '-' || s[i] == '+')) { eneg = (s[i] == '-'); i++; }
+        int e = 0, ed = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') { e = e * 10 + (s[i] - '0'); i++; ed++; }
+        if (!ed) { FR_PERR = 1; return r; }
+        double mul = 1.0;
+        for (int q = 0; q < e; q++) mul *= 10.0;
+        if (eneg) v /= mul; else v *= mul;
+    }
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i != n) { FR_PERR = 1; return r; }
+    if (neg) v = -v;
+    union { double d; uint64_t u; } cv;
+    cv.d = v;
+    r.ptr = cv.u; r.len = 1;
+    return r;
+}
+
+__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_char(uint64_t p, uint64_t n) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    FR_PERR = 0;
+    const char *s = (const char *)p;
+    uint64_t a = 0, b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+    if (b - a != 1) { FR_PERR = 1; return r; }
+    r.ptr = (uint64_t)(unsigned char)s[a]; r.len = 1;
+    return r;
+}

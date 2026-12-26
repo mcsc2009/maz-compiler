@@ -235,8 +235,9 @@ int main(int argc, char **argv) {
               r2.returncode != 0 and 'WASM 沙箱装不下' in r2.stderr,
               r2.stderr.strip()[:160])
         r3 = run([mazc, '--allow-runtime', 't.txt', '-o', 'z.elf'])
-        check('ELF 直译 syscall 路径 (P4) 仍明确回退 C',
-              'E2001' in r3.stderr and 'P4' in r3.stderr,
+        check('P4 ELF 直译 syscall 路径已接入 (不再回退 C)',
+              r3.returncode == 0 and 'E2001' not in r3.stderr
+              and os.path.exists(os.path.join(tmp, 'z.elf')),
               r3.stderr.strip()[:200])
 
         skipped.append('PE spawn 动态执行 (无 wine, 静态证据链 + helper 实跑已覆盖)')

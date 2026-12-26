@@ -115,13 +115,6 @@ __attribute__((used, noinline)) MAZ_ABI void mh_writefile(uint64_t path, uint64_
  * 避免给机器码生成层引入可变游标参数。
  * 约束: 栈缓冲 < 4KB (不触发 __chkstk), 不调 memset/strtod 等 CRT。
  * ================================================================== */
-#define FR_CURSOR  (*(volatile uint64_t *)0x4040A0ull)
-#define FR_END     (*(volatile uint64_t *)0x4040A8ull)
-#define FR_STATUS  (*(volatile uint64_t *)0x4040B0ull)
-#define FR_PERR    (*(volatile uint64_t *)0x4040B8ull)
-#define FR_CAP     (64u * 1024u)
-#define FR_TIMEOUT 30000u
-#define FR_BADCHARS "|&;`$(){}[]<>!?*~'\"\\\n\r\t"
 
 /* 运行期路径审计 (§9 硬要求): 危险字符 + 存在性。
  * 解释器"可执行"由 CreateProcessA 实际启动时兜底, 这里不做 X_OK 等价判定。 */
@@ -130,8 +123,7 @@ static int fr_path_ok(uint64_t p, uint64_t n) {
     if (!p || !n) return 0;
     const char *s = (const char *)p;
     for (uint64_t i = 0; i < n; i++)
-        for (const char *b = FR_BADCHARS; *b; b++)
-            if (s[i] == *b) return 0;
+        if (fr_bad_char(s[i])) return 0;
     char pbuf[512];
     uint64_t k = n < sizeof(pbuf) - 1 ? n : sizeof(pbuf) - 1;
     for (uint64_t i = 0; i < k; i++) pbuf[i] = s[i];
@@ -252,102 +244,5 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
     FR_CURSOR = obuf; FR_END = obuf + olen;
     r.ptr = obuf; r.len = olen;
     if (code != 0) { r.ptr = 0; r.len = 3; }
-    return r;
-}
-
-/* 按 \n 切行: 忽略空行、剥行尾 \r, 每行复制到独立堆串 (NUL 结尾)。
- * 无更多行时返回 {0,0}。 */
-__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_next_line(void) {
-    MazStr r; r.ptr = 0; r.len = 0;
-    uint64_t c = FR_CURSOR, e = FR_END;
-    if (!c || e <= c) return r;
-    const char *b = (const char *)c;
-    uint64_t lim = e - c, i = 0;
-    while (i < lim) {
-        uint64_t j = i;
-        while (j < lim && b[j] != '\n') j++;
-        uint64_t n = j - i;
-        if (n && b[i + n - 1] == '\r') n--;
-        uint64_t next = (j < lim) ? j + 1 : j;
-        FR_CURSOR = c + next;
-        if (n) {
-            uint64_t d = mh_alloc(n + 1);
-            if (!d) return r;
-            char *o = (char *)d;
-            for (uint64_t q = 0; q < n; q++) o[q] = b[i + q];
-            o[n] = 0;
-            r.ptr = d; r.len = n;
-            return r;
-        }
-        i = next;  /* 空行忽略, 不占一个值 */
-    }
-    return r;
-}
-
-/* 解析一行: 返回 {值或位模式, 1=成功/0=失败}, 失败同时置 FR_PERR */
-__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_atoi(uint64_t p, uint64_t n) {
-    MazStr r; r.ptr = 0; r.len = 0;
-    FR_PERR = 0;
-    const char *s = (const char *)p;
-    uint64_t i = 0;
-    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-    if (i >= n) { FR_PERR = 1; return r; }
-    int neg = 0;
-    if (s[i] == '-' || s[i] == '+') { neg = (s[i] == '-'); i++; }
-    if (i >= n || s[i] < '0' || s[i] > '9') { FR_PERR = 1; return r; }
-    int64_t v = 0;
-    for (; i < n && s[i] >= '0' && s[i] <= '9'; i++) v = v * 10 + (s[i] - '0');
-    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-    if (i != n) { FR_PERR = 1; return r; }
-    r.ptr = (uint64_t)(neg ? -v : v); r.len = 1;
-    return r;
-}
-
-__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_atod(uint64_t p, uint64_t n) {
-    MazStr r; r.ptr = 0; r.len = 0;
-    FR_PERR = 0;
-    const char *s = (const char *)p;
-    uint64_t i = 0;
-    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-    int neg = 0;
-    if (i < n && (s[i] == '-' || s[i] == '+')) { neg = (s[i] == '-'); i++; }
-    double v = 0.0;
-    int digits = 0;
-    while (i < n && s[i] >= '0' && s[i] <= '9') { v = v * 10.0 + (s[i] - '0'); i++; digits++; }
-    if (i < n && s[i] == '.') {
-        i++;
-        double f = 0.1;
-        while (i < n && s[i] >= '0' && s[i] <= '9') { v += (s[i] - '0') * f; f *= 0.1; i++; digits++; }
-    }
-    if (!digits) { FR_PERR = 1; return r; }
-    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-        i++;
-        int eneg = 0;
-        if (i < n && (s[i] == '-' || s[i] == '+')) { eneg = (s[i] == '-'); i++; }
-        int e = 0, ed = 0;
-        while (i < n && s[i] >= '0' && s[i] <= '9') { e = e * 10 + (s[i] - '0'); i++; ed++; }
-        if (!ed) { FR_PERR = 1; return r; }
-        double mul = 1.0;
-        for (int q = 0; q < e; q++) mul *= 10.0;
-        if (eneg) v /= mul; else v *= mul;
-    }
-    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
-    if (i != n) { FR_PERR = 1; return r; }
-    if (neg) v = -v;
-    union { double d; uint64_t u; } cv;
-    cv.d = v;
-    r.ptr = cv.u; r.len = 1;
-    return r;
-}
-
-__attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_char(uint64_t p, uint64_t n) {
-    MazStr r; r.ptr = 0; r.len = 0;
-    FR_PERR = 0;
-    const char *s = (const char *)p;
-    uint64_t a = 0, b = n;
-    while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
-    if (b - a != 1) { FR_PERR = 1; return r; }
-    r.ptr = (uint64_t)(unsigned char)s[a]; r.len = 1;
     return r;
 }
