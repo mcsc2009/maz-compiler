@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """P1 外部运行时编排「前端语法与 AST」回归。
 
-只验解析/诊断/结构契约; 运行期核心 (P2) 尚未接入, 故带 --allow-runtime 的
-目标样例以 E1079「P2 待接入」明确收尾, 不假装能跑。
+只验解析/诊断/结构契约; P2 运行期核心已由 tools/test_foreign_runtime.py 覆盖,
+本脚本自包含但不搭 libmaz.a, 故带 --allow-runtime 的目标样例走到 C 生成层
+(E2001 回退) 即视为前端验收通过, 后续工具链编译交由 P2 脚本验证。
 自包含: 临时目录内编译 mazc, 不依赖外部安装的工具链或仓库外的文件。
 """
 import os, sys, re, shutil, subprocess, tempfile
@@ -72,8 +73,8 @@ main {
               'E1001' not in r.stderr and 'E1002' not in r.stderr
               and 'E1042' not in r.stderr and 'E1043' not in r.stderr
               and 'E1078' not in r.stderr, r.stderr.strip()[:160])
-        check('P1 目标样例停在 P2 待接入 (E1079)',
-              'E1079' in r.stderr and r.returncode != 0, '')
+        check('P1 目标样例前端已接入 C 生成层 (无 E1079)',
+              'E1079' not in r.stderr and 'E2001' in r.stderr, r.stderr.strip()[:160])
 
         # ---- C07/C08/C09/C10/C11/C12 ----
         diag('C07 别名未注册 E1070', '''main {
@@ -133,7 +134,7 @@ main {
         joined = '\n'.join(allerr)
         codes = re.findall(r'编译器小姐\[(E\d+)\]', joined)
         # E1002/E1045 是阶段汇总行, 按既有诊断体系惯例不带 [行:列]
-        summary = ('E1002', 'E1045')
+        summary = ('E1002', 'E1045', 'E4001')  # 阶段/工具链汇总行按惯例不带 [行:列]
         bad = [ln for ln in joined.splitlines()
                if ln.startswith('编译器小姐[E')
                and not any(('[' + c + ']') in ln for c in summary)
@@ -148,13 +149,15 @@ main {
              ('--trust-me',))
 
         # ---- D04: 默认关闭 (源码断言 + 不带开关实测) ----
-        check('D04 信任开关默认关闭',
+        ci_text = ''
+        for f in os.listdir(ROOT):
+            if f.startswith('build') or f.endswith('.bat') or f.endswith('.yml'):
+                fp = os.path.join(ROOT, f)
+                if os.path.isfile(fp):
+                    ci_text += open(fp, encoding='utf-8', errors='replace').read()
+        check('D04 信任开关默认关闭 (CI/构建脚本不带开关)',
               re.search(r'static int g_allow_runtime = 0;', csrc) is not None
-              and '--allow-runtime' not in
-              ''.join(open(os.path.join(ROOT, 'tools', f), encoding='utf-8').read()
-                      for f in os.listdir(os.path.join(ROOT, 'tools'))
-                      if f.endswith('.py') and f not in ('test_runtime_frontend.py',))
-              , '')
+              and '--allow-runtime' not in ci_text, '')
 
         # ---- D05: 编译期入口挂点 ----
         check('D05 编译期入口挂点 compile_cmd 存在且初始 NULL',

@@ -6480,9 +6480,9 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         /* P1: 编译期别名表登记, 无 IR */
         break;
     case STMT_RUN_BLOCK:
-        /* P1: 运行期核心 (P2) 尚未接入, 明确诊断而非静默丢语句 */
+        /* P2 运行期核心走 C 回退路径 (maz_foreign_exec); IR 路径不支持 spawn */
         err_at(s->line, s->col, 1079,
-               "外部运行时编排已解析, 但运行期核心 (P2) 尚未接入, 编译器小姐先不假装能跑");
+               "外部运行时编排走 C 工具链路径, IR 路径不支持 spawn 进程");
         break;
     }
 }
@@ -7634,11 +7634,15 @@ static void c_collect_strings_stmt(Stmt *s) {
         c_collect_strings_block(s->u.try_stmt.body);
         c_collect_strings_block(s->u.try_stmt.catch_body);
         break;
-    case STMT_RUN_BLOCK:
-        /* P1: 通道块内复用同一套 in/out 项解析, 字符串常量同样要预扫描 */
+    case STMT_RUN_BLOCK: {
+        /* P1/P2: 通道块内复用同一套 in/out 项解析, 字符串常量同样要预扫描。
+         * 解释器路径也要登记进字符串池, 否则生成阶段会漏 __maz_cstr_N 声明 (B1 同类坑)。 */
         c_get_string(s->u.run_block.script);
+        int ai = runtime_alias_find(s->u.run_block.alias);
+        if (ai >= 0) c_get_string(g_runtime_aliases[ai].path);
         c_collect_strings_block(s->u.run_block.body);
         break;
+    }
     case STMT_FIELD_ASSIGN:
         c_collect_strings_expr(s->u.field_assign.value);
         break;
@@ -7984,6 +7988,144 @@ static const char *c_atomic_pointee(Expr *ptr) {
     case TYPE_DOUBLE: return "double";
     default: return "int";
     }
+}
+
+/* ========== P2: 外部运行时编排的 C 生成 ==========
+ * 运行期核心在 maz_runtime.c 的 maz_foreign_exec; 这里按 maz 类型把块内
+ * out 链格式化成一行一值的输入文本, 调用后按 in 链顺序解析回填。
+ * 块内 in/out 与块外共用 P0.5 的统一项结构 (IOChain / IOItem)。 */
+
+static int c_io_is_strtype(VarType vt) {
+    return vt == TYPE_TXT || vt == TYPE_DOCX;
+}
+
+static int c_io_is_intlike(VarType vt) {
+    switch (vt) {
+    case TYPE_INT: case TYPE_LONG_LONG: case TYPE_CHAR: case TYPE_POINTER:
+    case TYPE_U8: case TYPE_U16: case TYPE_U32: case TYPE_U64:
+    case TYPE_S8: case TYPE_S16: case TYPE_S32: case TYPE_S64:
+        return 1;
+    default: return 0;
+    }
+}
+
+static void c_gen_run_block(FILE *out, Stmt *s, Scope *sc, int indent) {
+    int ai = runtime_alias_find(s->u.run_block.alias);
+    const char *ipath = (ai >= 0) ? g_runtime_aliases[ai].path : "";
+    int sid_i = c_get_string(ipath);
+    int sid_s = c_get_string(s->u.run_block.script);
+    Stmt *inner = (s->u.run_block.body && s->u.run_block.body->type == STMT_BLOCK)
+                  ? s->u.run_block.body->u.block.body : s->u.run_block.body;
+
+    /* in 链总项数 (供 E1072 诊断) */
+    int nin = 0;
+    for (Stmt *p = inner; p; p = p->next)
+        if (p->type == STMT_IN)
+            for (int i = 0; i < p->u.io.count; i++)
+                if (p->u.io.items[i].kind == OUT_VAR) nin++;
+
+    c_emit_indent(out, indent);
+    fprintf(out, "{\n");
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "MazFBuffer __maz_fb; maz_fbuf_init(&__maz_fb);\n");
+
+    /* ---- 写侧: out 链每个值 item 各占一行; next 为 no-op ---- */
+    for (Stmt *p = inner; p; p = p->next) {
+        if (p->type != STMT_OUT) continue;
+        for (int i = 0; i < p->u.io.count; i++) {
+            IOItem *it = &p->u.io.items[i];
+            c_emit_indent(out, indent + 1);
+            if (it->kind == OUT_NEXT) { fprintf(out, "/* next: no-op (换行由协议保证) */\n"); continue; }
+            if (it->kind == OUT_STRING) {
+                if (strchr(it->str, '\n')) {
+                    err_at(s->line, s->col, 1071,
+                           "out 项的字符串值含换行, 会破坏一行一值协议");
+                    fprintf(out, "/* 含换行的字面量已报 E1071 */\n");
+                    continue;
+                }
+                int ssid = c_get_string(it->str);
+                fprintf(out, "maz_fbuf_add_line(&__maz_fb, __maz_cstr_%d);\n", ssid);
+                continue;
+            }
+            if (!io_has_expr(it)) { fprintf(out, "/* 空 I/O 项 */\n"); continue; }
+            Expr *ex = it->expr;
+            VarType vt = ex ? ex->value_type : TYPE_UNKNOWN;
+            if (c_io_is_strtype(vt)) {
+                fprintf(out, "if (!maz_fbuf_add_line(&__maz_fb, ");
+                c_gen_expr(out, ex, sc);
+                fprintf(out, ")) maz_foreign_fail(1071, %d, %d, "
+                        "\"out 项的字符串值含换行, 会破坏一行一值协议\");\n",
+                        s->line, s->col);
+            } else if (vt == TYPE_DOUBLE) {
+                fprintf(out, "maz_fbuf_add_double(&__maz_fb, ");
+                c_gen_expr(out, ex, sc);
+                fprintf(out, ");\n");
+            } else {
+                fprintf(out, "maz_fbuf_add_long(&__maz_fb, (long long)(");
+                c_gen_expr(out, ex, sc);
+                fprintf(out, "));\n");
+            }
+        }
+    }
+
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "char *__maz_fo = NULL;\n");
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "maz_foreign_exec(__maz_cstr_%d, __maz_cstr_%d, "
+            "__maz_fb.p ? __maz_fb.p : \"\", &__maz_fo, %d, %d);\n",
+            sid_i, sid_s, s->line, s->col);
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "MazLineReader __maz_lr; maz_foreign_lines_init(&__maz_lr, __maz_fo);\n");
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "char *__maz_ln;\n");
+
+    /* ---- 读侧: in 链每个变量消费一行, 按类型回填 ---- */
+    for (Stmt *p = inner; p; p = p->next) {
+        if (p->type != STMT_IN) continue;
+        for (int i = 0; i < p->u.io.count; i++) {
+            IOItem *it = &p->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
+            VarType vt = v ? v->type : it->ts.type;
+            const char *cv = c_var_name(it->str, vt);
+            c_emit_indent(out, indent + 1);
+            fprintf(out, "__maz_ln = maz_foreign_next_line(&__maz_lr);\n");
+            c_emit_indent(out, indent + 1);
+            fprintf(out, "if (!__maz_ln) maz_foreign_fail(1072, %d, %d, "
+                    "\"stdout 行数不足: in 链需要 %d 行\", %d);\n",
+                    s->line, s->col, nin, nin);
+            c_emit_indent(out, indent + 1);
+            if (c_io_is_strtype(vt)) {
+                fprintf(out, "%s = maz_str_dup(__maz_ln);\n", cv);
+            } else if (vt == TYPE_DOUBLE) {
+                fprintf(out, "%s = maz_foreign_parse_double(__maz_ln, %d, %d);\n",
+                        cv, s->line, s->col);
+            } else if (vt == TYPE_CHAR) {
+                fprintf(out, "%s = maz_foreign_parse_char(__maz_ln, %d, %d);\n",
+                        cv, s->line, s->col);
+            } else {
+                fprintf(out, "%s = (%s)maz_foreign_parse_ll(__maz_ln, %d, %d);\n",
+                        cv, c_type_str(vt), s->line, s->col);
+            }
+            c_emit_indent(out, indent + 1);
+            fprintf(out, "free(__maz_ln);\n");
+        }
+    }
+
+    /* ---- 多余行: E1073 警告, 尾部忽略 ---- */
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "if ((__maz_ln = maz_foreign_next_line(&__maz_lr)) != NULL) {\n");
+    c_emit_indent(out, indent + 2);
+    fprintf(out, "maz_foreign_warn(1073, %d, %d, \"stdout 多余行, 尾部忽略\");\n",
+            s->line, s->col);
+    c_emit_indent(out, indent + 2);
+    fprintf(out, "free(__maz_ln);\n");
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "}\n");
+    c_emit_indent(out, indent + 1);
+    fprintf(out, "maz_fbuf_free(&__maz_fb); free(__maz_fo);\n");
+    c_emit_indent(out, indent);
+    fprintf(out, "}\n");
 }
 
 static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
@@ -8453,10 +8595,8 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         /* P1/P2: set 是编译期别名表登记, 不发射任何运行时调用 */
         break;
     case STMT_RUN_BLOCK:
-        /* P1: 运行期核心 (P2) 尚未接入, 明确诊断而非静默丢语句 */
-        err_at(s->line, s->col, 1079,
-               "外部运行时编排已解析, 但运行期核心 (P2) 尚未接入, 编译器小姐先不假装能跑");
-        fprintf(out, "/* foreign runtime run block (P2 pending) */\n");
+        /* P2: 只对 RUN_BLOCK 发射 maz_foreign_exec; SET_RUNTIME 是编译期登记 (no-op) */
+        c_gen_run_block(out, s, sc, indent);
         break;
     default:
         /* 新增 StmtType 必须显式登记生成逻辑, 否则报错而不是静默丢语句 */

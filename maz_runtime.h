@@ -18,6 +18,7 @@
 #define MAZ_RUNTIME_H
 
 #include <stdint.h>
+#include <stddef.h>   /* size_t: P2 MazFBuffer */
 
 #ifdef __cplusplus
 extern "C" {
@@ -198,6 +199,43 @@ int         maz_tls_close(int tls_fd);
 void        maz_free(void *p);                          /* 释放单个堆分配 */
 void        maz_box_free(MazBox *b);                    /* 释放 box 及其内部数组 */
 char*       maz_str_assign(char **dst, char *newval);   /* 释放旧值，赋新值 */
+
+/* ========== P2: 外部运行时编排 (子进程 stdin/stdout 通道) ==========
+ * 运行期核心: spawn 外部解释器/编译器、双向管道、一行一值协议。
+ * 生成层按类型把 out 链格式化进 MazFBuffer, 调用 maz_foreign_exec,
+ * 再用 MazLineReader 按 in 链顺序解析回填。诊断统一 E码 + [行:列]。 */
+typedef struct MazFBuffer {
+    char *p;
+    size_t len, cap;
+} MazFBuffer;
+
+typedef struct MazLineReader {
+    char *cur;
+} MazLineReader;
+
+void        maz_fbuf_init(MazFBuffer *b);
+void        maz_fbuf_free(MazFBuffer *b);
+/* 追加一行 (自动补 \n)。返回 0 表示 s 内含 \n 会破坏一行一值协议, 不追加。 */
+int         maz_fbuf_add_line(MazFBuffer *b, const char *s);
+void        maz_fbuf_add_long(MazFBuffer *b, long long v);
+void        maz_fbuf_add_double(MazFBuffer *b, double v);
+
+/* 统一诊断出口: fail 打印后 exit(1), warn 只打印不退出。 */
+void        maz_foreign_fail(int ecode, int line, int col, const char *fmt, ...);
+void        maz_foreign_warn(int ecode, int line, int col, const char *fmt, ...);
+
+/* spawn interp + script, 先全写 input 再全读 stdout, 等子进程退出。
+ * 成功返回 0, *out_text 为 malloc 的 stdout (NUL 结尾); 失败内部打 E1074 并 exit(1)。
+ * 输入超 64 KiB 自动走临时文件中转 (R2(b)); 超时 30s 杀进程并报 E1074。 */
+int         maz_foreign_exec(const char *interp, const char *script,
+                             const char *input, char **out_text, int line, int col);
+/* 行读取: 忽略空行、剥行尾 \r, 返回 malloc 的一行; 无更多行返回 NULL。 */
+void        maz_foreign_lines_init(MazLineReader *r, char *text);
+char*       maz_foreign_next_line(MazLineReader *r);
+/* 按类型解析一行 (失败 maz_foreign_fail E1071)。 */
+long long   maz_foreign_parse_ll(const char *s, int line, int col);
+double      maz_foreign_parse_double(const char *s, int line, int col);
+int         maz_foreign_parse_char(const char *s, int line, int col);
 
 /* ========== 生命周期 ========== */
 void        maz_init(void);

@@ -19,6 +19,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <errno.h>   /* P2: strtoll/strtod 的 ERANGE 跨平台可用 */
 
 /* ------------------------------------------------------------------
  * 网络库可用性开关
@@ -70,6 +71,11 @@
   #include <arpa/inet.h>
   #include <regex.h>
   #include <pthread.h>
+  /* P2 外部运行时编排: 进程/管道/超时 */
+  #include <sys/wait.h>
+  #include <poll.h>
+  #include <fcntl.h>
+  #include <time.h>
 #endif
 
 /* ========== 全局分配追踪器 ========== */
@@ -756,6 +762,386 @@ int maz_kill_self(void) {
 #endif
     return 0; /* 不可达, 仅供编译器小姐开心 */
 }
+
+/* ==================================================================
+ * P2: 外部运行时编排 (set / let ... run)
+ * ------------------------------------------------------------------
+ * 协议: 一行一值, \n 唯一分隔符; 先全写再全读; 子进程契约
+ *       「读完 stdin 后才输出」; 输入 > 64 KiB 走临时文件中转 (R2(b));
+ *       超时 30s (R8); 退出码按 WEXITSTATUS 语义归一化。
+ * 诊断: 统一走 maz_foreign_fail/warn → E码 + [行:列]。
+ * ================================================================== */
+#define MAZ_FOREIGN_TIMEOUT_MS 30000
+#define MAZ_FOREIGN_FILE_THRESHOLD (64 * 1024)
+
+static void maz_foreign_diag(int ecode, int line, int col, const char *fmt, va_list ap) {
+    fprintf(stderr, "编译器小姐[E%d][%d:%d]: ", ecode, line > 0 ? line : 1,
+            col > 0 ? col : 1);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+void maz_foreign_fail(int ecode, int line, int col, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    maz_foreign_diag(ecode, line, col, fmt, ap);
+    va_end(ap);
+    exit(1);
+}
+
+void maz_foreign_warn(int ecode, int line, int col, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    maz_foreign_diag(ecode, line, col, fmt, ap);
+    va_end(ap);
+}
+
+void maz_fbuf_init(MazFBuffer *b) { b->p = NULL; b->len = 0; b->cap = 0; }
+
+void maz_fbuf_free(MazFBuffer *b) { free(b->p); maz_fbuf_init(b); }
+
+static int maz_fbuf_reserve(MazFBuffer *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return 1;
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < b->len + extra + 1) cap *= 2;
+    char *p = (char*)realloc(b->p, cap);
+    if (!p) return 0;
+    b->p = p; b->cap = cap;
+    return 1;
+}
+
+int maz_fbuf_add_line(MazFBuffer *b, const char *s) {
+    if (!s) s = "";
+    if (strchr(s, '\n')) return 0;   /* 会破坏一行一值协议 (E1071) */
+    size_t n = strlen(s);
+    if (!maz_fbuf_reserve(b, n + 1)) return 0;
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len++] = '\n';
+    b->p[b->len] = 0;
+    return 1;
+}
+
+void maz_fbuf_add_long(MazFBuffer *b, long long v) {
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%lld", v);
+    maz_fbuf_add_line(b, tmp);
+}
+
+void maz_fbuf_add_double(MazFBuffer *b, double v) {
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%.17g", v);   /* IEEE754 round-trip */
+    maz_fbuf_add_line(b, tmp);
+}
+
+void maz_foreign_lines_init(MazLineReader *r, char *text) { r->cur = text; }
+
+char* maz_foreign_next_line(MazLineReader *r) {
+    if (!r->cur) return NULL;
+    for (;;) {
+        char *s = r->cur;
+        if (!*s) { r->cur = NULL; return NULL; }
+        char *e = strchr(s, '\n');
+        size_t n;
+        if (e) { n = (size_t)(e - s); r->cur = e + 1; }
+        else   { n = strlen(s);       r->cur = s + n; }
+        if (n && s[n - 1] == '\r') n--;   /* \r\n 兼容 */
+        if (n == 0) continue;              /* 空行忽略, 不占一个值 */
+        char *out = (char*)malloc(n + 1);
+        if (!out) return NULL;
+        memcpy(out, s, n);
+        out[n] = 0;
+        return out;
+    }
+}
+
+long long maz_foreign_parse_ll(const char *s, int line, int col) {
+    if (!s) maz_foreign_fail(1071, line, col, "值解析失败: 空行不能当整数");
+    const char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) maz_foreign_fail(1071, line, col, "值解析失败: '%s' 不是整数", s);
+    errno = 0;
+    char *ep = NULL;
+    long long v = strtoll(p, &ep, 10);
+    if (errno == ERANGE || ep == p)
+        maz_foreign_fail(1071, line, col, "值解析失败: '%s' 不是整数 (或溢出)", s);
+    while (*ep && isspace((unsigned char)*ep)) ep++;
+    if (*ep)
+        maz_foreign_fail(1071, line, col, "值解析失败: '%s' 里有杂七杂八的东西", s);
+    return v;
+}
+
+double maz_foreign_parse_double(const char *s, int line, int col) {
+    if (!s) maz_foreign_fail(1071, line, col, "值解析失败: 空行不能当浮点");
+    const char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) maz_foreign_fail(1071, line, col, "值解析失败: '%s' 不是浮点", s);
+    errno = 0;
+    char *ep = NULL;
+    double v = strtod(p, &ep);
+    if (errno == ERANGE || ep == p)
+        maz_foreign_fail(1071, line, col, "值解析失败: '%s' 不是浮点 (或溢出)", s);
+    while (*ep && isspace((unsigned char)*ep)) ep++;
+    if (*ep)
+        maz_foreign_fail(1071, line, col, "值解析失败: '%s' 里有杂七杂八的东西", s);
+    return v;
+}
+
+int maz_foreign_parse_char(const char *s, int line, int col) {
+    if (!s) maz_foreign_fail(1071, line, col, "值解析失败: 空行不能当 char");
+    const char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    const char *e = p + strlen(p);
+    while (e > p && isspace((unsigned char)e[-1])) e--;
+    if (e - p != 1)
+        maz_foreign_fail(1071, line, col, "值解析失败: '%s' 去掉首尾空白后须剩单字符", s);
+    return (unsigned char)*p;
+}
+
+/* ---- 动态字节缓冲 (读 stdout / stderr 用) ---- */
+typedef struct { char *p; size_t len, cap; } FRawBuf;
+static void fraw_init(FRawBuf *b) { b->p = NULL; b->len = 0; b->cap = 0; }
+static int fraw_append(FRawBuf *b, const char *d, size_t n) {
+    if (!n) return 1;
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 4096;
+        while (cap < b->len + n + 1) cap *= 2;
+        char *p = (char*)realloc(b->p, cap);
+        if (!p) return 0;
+        b->p = p; b->cap = cap;
+    }
+    memcpy(b->p + b->len, d, n);
+    b->len += n;
+    b->p[b->len] = 0;
+    return 1;
+}
+
+#if defined(_WIN32)
+
+/* Windows: CreateProcessA + CreatePipe + STARTF_USESTDHANDLES */
+int maz_foreign_exec(const char *interp, const char *script, const char *input,
+                     char **out_text, int line, int col) {
+    *out_text = NULL;
+    if (!interp || !script)
+        maz_foreign_fail(1075, line, col, "解释器或脚本路径为空");
+    size_t inlen = input ? strlen(input) : 0;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE; sa.lpSecurityDescriptor = NULL;
+    HANDLE hin_r = NULL, hin_w = NULL, hout_r = NULL, hout_w = NULL,
+           herr_r = NULL, herr_w = NULL, hfile = NULL, hin_child = NULL;
+    char tmpdir[MAX_PATH], tmppath[MAX_PATH];
+
+    /* R2(b): 大输入走临时文件中转, 彻底避开管道满死锁 */
+    int use_file = (inlen > MAZ_FOREIGN_FILE_THRESHOLD);
+    if (use_file) {
+        if (!GetTempPathA(MAX_PATH, tmpdir) ||
+            !GetTempFileNameA(tmpdir, "mazfr", 0, tmppath))
+            maz_foreign_fail(1074, line, col, "大输入临时文件创建失败");
+        hfile = CreateFileA(tmppath, GENERIC_READ | GENERIC_WRITE, 0, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+        if (hfile == INVALID_HANDLE_VALUE)
+            maz_foreign_fail(1074, line, col, "大输入临时文件打不开");
+        size_t off = 0;
+        while (off < inlen) {
+            DWORD w = 0;
+            if (!WriteFile(hfile, input + off, (DWORD)(inlen - off), &w, NULL) || !w) break;
+            off += w;
+        }
+        SetFilePointer(hfile, 0, NULL, FILE_BEGIN);
+        hin_child = hfile;
+    } else {
+        if (!CreatePipe(&hin_r, &hin_w, &sa, 0))
+            maz_foreign_fail(1074, line, col, "stdin 管道创建失败");
+        SetHandleInformation(hin_w, HANDLE_FLAG_INHERIT, 0);  /* 父端写端不继承 */
+        hin_child = hin_r;
+    }
+    if (!CreatePipe(&hout_r, &hout_w, &sa, 0))
+        maz_foreign_fail(1074, line, col, "stdout 管道创建失败");
+    if (!CreatePipe(&herr_r, &herr_w, &sa, 0))
+        maz_foreign_fail(1074, line, col, "stderr 管道创建失败");
+    SetHandleInformation(hout_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(herr_r, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hin_child; si.hStdOutput = hout_w; si.hStdError = herr_w;
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\"", interp, script);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    /* 父进程立刻关掉子进程端句柄 */
+    if (hin_r) CloseHandle(hin_r);
+    CloseHandle(hout_w); CloseHandle(herr_w);
+    if (!ok) {
+        if (hin_w) CloseHandle(hin_w);
+        if (hfile) { CloseHandle(hfile); DeleteFileA(tmppath); }
+        CloseHandle(hout_r); CloseHandle(herr_r);
+        maz_foreign_fail(1074, line, col, "子进程启动失败: %s", cmd);
+    }
+    /* 先全写 input 再关 stdin (子进程契约: 读完 stdin 后才输出) */
+    if (hin_w) {
+        size_t off = 0;
+        while (off < inlen) {
+            DWORD w = 0;
+            if (!WriteFile(hin_w, input + off, (DWORD)(inlen - off), &w, NULL) || !w) break;
+            off += w;
+        }
+        CloseHandle(hin_w);
+    }
+
+    /* 读 stdout/stderr (PeekNamedPipe + 30s 超时) */
+    FRawBuf ob, eb; fraw_init(&ob); fraw_init(&eb);
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        DWORD avail = 0; char buf[4096]; DWORD got = 0;
+        if (PeekNamedPipe(hout_r, NULL, 0, NULL, &avail, NULL) && avail) {
+            DWORD want = avail > sizeof(buf) ? sizeof(buf) : avail;
+            if (ReadFile(hout_r, buf, want, &got, NULL) && got) fraw_append(&ob, buf, got);
+        }
+        avail = 0; got = 0;
+        if (PeekNamedPipe(herr_r, NULL, 0, NULL, &avail, NULL) && avail) {
+            DWORD want = avail > sizeof(buf) ? sizeof(buf) : avail;
+            if (ReadFile(herr_r, buf, want, &got, NULL) && got) fraw_append(&eb, buf, got);
+        }
+        DWORD st = WaitForSingleObject(pi.hProcess, 0);
+        DWORD peak = 0, epeak = 0;
+        PeekNamedPipe(hout_r, NULL, 0, NULL, &peak, NULL);
+        PeekNamedPipe(herr_r, NULL, 0, NULL, &epeak, NULL);
+        if (st == WAIT_OBJECT_0 && !peak && !epeak) break;
+        if (GetTickCount() - t0 > MAZ_FOREIGN_TIMEOUT_MS) {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            CloseHandle(hout_r); CloseHandle(herr_r);
+            if (hfile) { CloseHandle(hfile); DeleteFileA(tmppath); }
+            free(ob.p); free(eb.p);
+            maz_foreign_fail(1074, line, col, "外部运行时执行超时 (%d ms)",
+                             MAZ_FOREIGN_TIMEOUT_MS);
+        }
+        Sleep(1);
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CloseHandle(hout_r); CloseHandle(herr_r);
+    if (hfile) { CloseHandle(hfile); DeleteFileA(tmppath); }
+    if (eb.p && *eb.p) { fprintf(stderr, "%s", eb.p); fflush(stderr); }  /* C14 */
+    free(eb.p);
+    if (code != 0)
+        maz_foreign_fail(1074, line, col, "子进程非零退出 (退出码 %lu)",
+                         (unsigned long)code);
+    *out_text = ob.p ? ob.p : strdup("");
+    return 0;
+}
+
+#else  /* POSIX */
+
+int maz_foreign_exec(const char *interp, const char *script, const char *input,
+                     char **out_text, int line, int col) {
+    *out_text = NULL;
+    if (!interp || !script)
+        maz_foreign_fail(1075, line, col, "解释器或脚本路径为空");
+    size_t inlen = input ? strlen(input) : 0;
+    int ip[2] = {-1, -1}, op[2] = {-1, -1}, ep[2] = {-1, -1};
+    FILE *tmpf = NULL;
+    int use_file = (inlen > MAZ_FOREIGN_FILE_THRESHOLD);
+    if (!use_file && pipe(ip) != 0)
+        maz_foreign_fail(1074, line, col, "stdin 管道创建失败");
+    if (pipe(op) != 0) maz_foreign_fail(1074, line, col, "stdout 管道创建失败");
+    if (pipe(ep) != 0) maz_foreign_fail(1074, line, col, "stderr 管道创建失败");
+    if (use_file) {
+        tmpf = tmpfile();
+        if (!tmpf) maz_foreign_fail(1074, line, col, "大输入临时文件创建失败");
+        if (inlen) fwrite(input, 1, inlen, tmpf);
+        fflush(tmpf);
+        lseek(fileno(tmpf), 0, SEEK_SET);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) maz_foreign_fail(1074, line, col, "fork 失败, 子进程起不来");
+    if (pid == 0) {
+        if (use_file) dup2(fileno(tmpf), 0);
+        else { dup2(ip[0], 0); close(ip[1]); }
+        dup2(op[1], 1);
+        dup2(ep[1], 2);
+        close(ip[0]); close(op[0]); close(op[1]); close(ep[0]); close(ep[1]);
+        char *av[3];
+        av[0] = (char*)interp; av[1] = (char*)script; av[2] = NULL;
+        execv(interp, av);
+        _exit(127);
+    }
+    /* 父进程 */
+    close(op[1]); close(ep[1]);
+    if (use_file) { fclose(tmpf); }
+    else {
+        close(ip[0]);
+        /* 先全写 stdin 再关: 子进程契约是"读完 stdin 后才输出", 故不会写管道满死锁 */
+        size_t off = 0;
+        while (off < inlen) {
+            ssize_t w = write(ip[1], input + off, inlen - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(ip[1]);
+    }
+
+    FRawBuf ob, eb; fraw_init(&ob); fraw_init(&eb);
+    struct pollfd fds[2];
+    fds[0].fd = op[0]; fds[0].events = POLLIN;
+    fds[1].fd = ep[0]; fds[1].events = POLLIN;
+    int nfds = 2;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+        if (ms > MAZ_FOREIGN_TIMEOUT_MS) {
+            kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+            close(op[0]); close(ep[0]); free(ob.p); free(eb.p);
+            maz_foreign_fail(1074, line, col, "外部运行时执行超时 (%d ms)",
+                             MAZ_FOREIGN_TIMEOUT_MS);
+        }
+        int rc = poll(fds, nfds, 100);
+        if (rc < 0) { if (errno == EINTR) continue; break; }
+        int done = 0;
+        for (int i = 0; i < nfds; i++) {
+            if (fds[i].fd < 0 || !(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            char buf[4096];
+            ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+            if (n > 0) fraw_append(i == 0 ? &ob : &eb, buf, (size_t)n);
+            else { close(fds[i].fd); fds[i].fd = -1; }
+        }
+        for (int i = 0; i < nfds; i++) if (fds[i].fd >= 0) done = 1;
+        if (!done) break;
+    }
+    int status = 0;
+    /* 管道已 EOF, 子进程应已退出; 仍用带超时的 wait 兜底 */
+    for (;;) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (now.tv_sec - t0.tv_sec) * 1000L + (now.tv_nsec - t0.tv_nsec) / 1000000L;
+        if (ms > MAZ_FOREIGN_TIMEOUT_MS) {
+            kill(pid, SIGKILL); waitpid(pid, NULL, 0);
+            free(ob.p); free(eb.p);
+            maz_foreign_fail(1074, line, col, "外部运行时执行超时 (%d ms)",
+                             MAZ_FOREIGN_TIMEOUT_MS);
+        }
+        { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+    }
+    if (eb.p && *eb.p) { fprintf(stderr, "%s", eb.p); fflush(stderr); }  /* C14 */
+    free(eb.p);
+    int code = (WIFEXITED(status)) ? WEXITSTATUS(status) : 1;
+    if (code != 0)
+        maz_foreign_fail(1074, line, col, "子进程非零退出 (退出码 %d)", code);
+    *out_text = ob.p ? ob.p : strdup("");
+    return 0;
+}
+
+#endif
 
 /* ========== Box 操作 ========== */
 

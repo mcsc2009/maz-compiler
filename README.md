@@ -59,7 +59,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 - **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性；原子/spinlock 首参须写 `&变量`）
 - **图形 IDE**：基于 GLFW + Dear ImGui，内置文件浏览器、编译输出面板、EXE/IR/OBJ 三种编译模式
 - **跨平台**：Windows（MinGW-w64 / g++）与 Linux（gcc/g++）均可构建
-- **外部运行时编排（前端已实现，运行期接入中）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。**当前阶段**：解析/AST/诊断齐全，运行期核心尚未接入，带开关的样例会明确报 `E1079` 而不假装能跑
+- **外部运行时编排（前端已实现，运行期接入中）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。**当前阶段**：解析/AST/诊断与运行期核心均已接入（走 C 工具链路径），Linux 真跑通值往返；Windows 侧 C 回退 PE 可交叉生成。原生直译 PE/ELF 的 spawn 能力按阶段补齐
 
 ## 目录结构
 
@@ -81,6 +81,7 @@ maz/
 ├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
 ├── tools/test_io_unified.py   6 类 I/O 统一(类型后置/长链)回归测试
 ├── tools/test_runtime_frontend.py 外部运行时编排前端(语法/AST/诊断)回归
+├── tools/test_foreign_runtime.py 外部运行时编排核心(协议/值往返/诊断)回归
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
 ├── tools/run_wasm.js         WASM 宿主 (供回归脚本使用)

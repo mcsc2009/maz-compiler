@@ -856,7 +856,7 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
             if (c->reject_goto)
                 snprintf(err, errsz, "外部运行时编排要 spawn 进程, WASM 沙箱装不下");
             else
-                snprintf(err, errsz, "外部运行时编排 (P2 接入) → 走 C 模式 (备选)");
+                snprintf(err, errsz, "外部运行时编排走 C 工具链路径 (原生直译 P3/P4 待接入)");
             return 1;
         default:
             snprintf(err, errsz, "这条语句直译后端没学过 (逃课了) → 走 C 模式 (备选)");
