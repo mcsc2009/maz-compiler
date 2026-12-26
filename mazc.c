@@ -153,7 +153,9 @@ typedef enum {
     /* 泛型 */
     TOK_GENERIC,
     /* FFI */
-    TOK_EXTERN
+    TOK_EXTERN,
+    /* P1: 外部运行时编排 (set / let ... run) */
+    TOK_LET, TOK_RUN
 } TokenType;
 
 typedef struct {
@@ -330,6 +332,8 @@ static TokenType lookup_keyword(const char *s) {
         {"generic", TOK_GENERIC},
         /* FFI */
         {"extern", TOK_EXTERN},
+        /* P1: 外部运行时编排 (裸 set/let/run; -set 前缀仍走 TOK_SET 但保留原行为) */
+        {"set", TOK_SET}, {"let", TOK_LET}, {"run", TOK_RUN},
         {NULL, TOK_EOF}
     };
     for (int i = 0; kw[i].w; i++) if (strcmp(s, kw[i].w) == 0) return kw[i].t;
@@ -807,7 +811,9 @@ typedef enum {
     /* 错误处理 */
     STMT_TRY,
     /* FFI */
-    STMT_EXTERN
+    STMT_EXTERN,
+    /* P1: 外部运行时编排 */
+    STMT_SET_RUNTIME, STMT_RUN_BLOCK
 } StmtType;
 
 typedef struct Stmt Stmt;
@@ -816,6 +822,9 @@ struct Stmt {
     Stmt *next;  /* 块内语句链表 */
     int line;    /* 源码行号（调试信息用） */
     int col;     /* 源码列号（报错定位用） */
+    /* P1: 该 in/out 语句是否位于外部运行时花括号通道内。
+     * 只供生成阶段切换 I/O 另一端 (控制台 ↔ 子进程管道), 解析层不区分块内块外。 */
+    int in_foreign_block;
     union {
         struct { /* CREATE */
             struct { char *name; TypeSpec ts; } *vars;
@@ -943,6 +952,10 @@ struct Stmt {
         struct { Stmt *body; Stmt *catch_body; char *err_var; } try_stmt;
         /* FFI */
         struct { char *abi; char *name; TypeSpec ret_type; struct { char *name; TypeSpec ts; } *params; int param_count; } extern_func;
+        /* P1: 外部运行时编排。
+         * compile_cmd 是「先编译再执行产物」的可选挂点, 初始 NULL、不参与 P0–P6 生成。 */
+        struct { char *alias; char *path; char *compile_cmd; } set_runtime;
+        struct { char *alias; char *script; Stmt *body; } run_block;
     } u;
 };
 
@@ -1077,6 +1090,70 @@ static struct {
     char *target_name;  /* 目标, 如 "io_print" */
 } g_aliases[MAX_ALIASES];
 static int g_alias_count = 0;
+
+/* ========== P1: 外部运行时编排 ==========
+ * 独立的信任开关: set/let...run 等价于源码内嵌命令执行,
+ * 必须由 --allow-runtime 显式开启, 不复用 --trust-me。 */
+static int g_allow_runtime = 0;
+static int path_is_safe(const char *path);  /* 定义在下方, 此处仅作前向声明 */
+
+/* 运行时别名注册表: 与上面的 use 别名表分开, 不污染模块系统。
+ * compile_cmd 是「先编译再执行产物」的可选挂点, 初始 NULL, P0–P6 不参与生成。 */
+#define MAX_RUNTIME_ALIASES 32
+static struct {
+    char *alias;
+    char *path;
+    char *compile_cmd;
+} g_runtime_aliases[MAX_RUNTIME_ALIASES];
+static int g_runtime_alias_count = 0;
+
+static void runtime_alias_reset(void) { g_runtime_alias_count = 0; }
+
+static int runtime_alias_find(const char *alias) {
+    for (int i = 0; i < g_runtime_alias_count; i++)
+        if (strcmp(g_runtime_aliases[i].alias, alias) == 0) return i;
+    return -1;
+}
+
+/* 路径审计: 存在 + 可执行 (解释器) / 可读 (脚本)。
+ * 复用 path_is_safe 拒绝 shell 危险字符, 与 auto_build_libmaz 的候选路径思路同源。 */
+static int runtime_path_ok(const char *path, int need_exec) {
+    if (!path || !*path) return 0;
+    if (!path_is_safe(path)) return 0;
+#ifndef X_OK
+#  define X_OK 0
+#endif
+    if (access(path, need_exec ? X_OK : 0) != 0) {
+        /* 相对路径: 按候选目录再找一次 */
+        static const char *cands[] = {"./", "/usr/bin/", "/usr/local/bin/", "/bin/", NULL};
+        char full[1024];
+        for (int i = 0; cands[i]; i++) {
+            snprintf(full, sizeof(full), "%s%s", cands[i], path);
+            if (access(full, need_exec ? X_OK : 0) == 0) return 1;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static void runtime_alias_add(const char *alias, const char *path, int line, int col) {
+    if (runtime_alias_find(alias) >= 0) {
+        err_at(line, col, 1070, "运行时别名 '%s' 已经注册过了, 编译器小姐不收重名", alias);
+        return;
+    }
+    if (g_runtime_alias_count >= MAX_RUNTIME_ALIASES) {
+        err_at(line, col, 1070, "运行时别名表满了 (%d 个), 编译器小姐的抽屉塞不下", MAX_RUNTIME_ALIASES);
+        return;
+    }
+    if (!runtime_path_ok(path, 1)) {
+        err_at(line, col, 1075, "解释器路径 '%s' 不存在 / 不可执行 / 含危险字符", path);
+        return;
+    }
+    int i = g_runtime_alias_count++;
+    g_runtime_aliases[i].alias = arena_strdup(&g_arena, alias);
+    g_runtime_aliases[i].path = arena_strdup(&g_arena, path);
+    g_runtime_aliases[i].compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+}
 
 /* 循环依赖检测: 导入链栈 */
 #define MAX_IMPORT_CHAIN 32
@@ -1895,6 +1972,91 @@ static void parse_io_chain(Stmt *s, TokenType arrow, int var_only) {
     expect(TOK_DOT);
 }
 
+/* ========== P1: 外部运行时编排 (set / let ... run) ==========
+ * 语法:
+ *   set Python <== ("解释器路径").
+ *   let Python run ("脚本路径") {
+ *       out ==> v(long long).
+ *       in <== a(int) <== a(long) <== a(double).
+ *   }
+ * 花括号内复用 P0.5 的 parse_io_chain (parse_block → parse_statement → case TOK_IN/OUT),
+ * 不写第二套项解析器; 块内 in/out 打 in_foreign_block 标记供生成阶段切 I/O 端点。 */
+
+/* 信任开关: 不管 --trust-me, 只看 --allow-runtime (D03) */
+static void runtime_trust_check(Token t) {
+    if (!g_allow_runtime)
+        err_at(t.line, t.col, 1077,
+               "外部运行时编排要显式加 --allow-runtime 才放行, --trust-me 不算 (安全边界)");
+}
+
+static Stmt *parse_run_block(Token let_tok, Token alias_tok) {
+    expect(TOK_RUN);
+    expect(TOK_LPAREN);
+    Token scr = get_token();
+    if (scr.type != TOK_STRING)
+        lex_error("run 得给个脚本路径字符串, 编译器小姐不知道该喂哪份代码");
+    expect(TOK_RPAREN);
+    expect(TOK_LBRACE);
+    Stmt *body = parse_block();
+    expect(TOK_RBRACE);
+    if (peek_type() == TOK_DOT) {
+        lex_error("let ... run 的 } 之后不该再跟句点, 它不是普通语句");
+        get_token();
+    }
+
+    Stmt *s = new_stmt(STMT_RUN_BLOCK);
+    s->line = let_tok.line; s->col = let_tok.col;
+    s->u.run_block.alias = arena_strdup(&g_arena, alias_tok.text);
+    s->u.run_block.script = arena_strdup(&g_arena,
+        scr.type == TOK_STRING ? scr.text : "");
+    s->u.run_block.body = body;
+
+    runtime_trust_check(let_tok);
+    if (runtime_alias_find(s->u.run_block.alias) < 0)
+        err_at(let_tok.line, let_tok.col, 1070,
+               "运行时别名 '%s' 还没 set 过, 编译器小姐不认识它", s->u.run_block.alias);
+    if (!runtime_path_ok(s->u.run_block.script, 0))
+        err_at(let_tok.line, let_tok.col, 1075,
+               "脚本路径 '%s' 不存在 / 不可读 / 含危险字符", s->u.run_block.script);
+
+    /* 花括号是子进程 stdin/stdout 通道, 天然只收 in / out (语法统一, 场所分工) */
+    Stmt *inner = (body && body->type == STMT_BLOCK) ? body->u.block.body : body;
+    for (Stmt *p = inner; p; p = p->next) {
+        if (p->type == STMT_IN || p->type == STMT_OUT) {
+            p->in_foreign_block = 1;
+        } else {
+            err_at(p->line, p->col, 1076,
+                   "子进程通道花括号里只收 in / out, readfile/writefile/https_* 是别处用的");
+        }
+    }
+    return s;
+}
+
+static Stmt *parse_set_runtime(Token set_tok) {
+    Token a = get_token();
+    if (a.type != TOK_IDENT)
+        lex_error("set 得给个运行时别名 (如 Python), 编译器小姐没法凭空起名");
+    expect(TOK_ARROW_L);
+    expect(TOK_LPAREN);
+    Token p = get_token();
+    if (p.type != TOK_STRING)
+        lex_error("set 得给个解释器路径字符串, 编译器小姐不知道往哪找人");
+    expect(TOK_RPAREN);
+    expect(TOK_DOT);
+
+    Stmt *s = new_stmt(STMT_SET_RUNTIME);
+    s->line = set_tok.line; s->col = set_tok.col;
+    s->u.set_runtime.alias = arena_strdup(&g_arena, a.text);
+    s->u.set_runtime.path = arena_strdup(&g_arena,
+        p.type == TOK_STRING ? p.text : "");
+    s->u.set_runtime.compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+
+    runtime_trust_check(set_tok);
+    runtime_alias_add(s->u.set_runtime.alias, s->u.set_runtime.path,
+                      set_tok.line, set_tok.col);
+    return s;
+}
+
 static Stmt *parse_statement(void) {
     Token tok = peek_token();
 
@@ -1902,6 +2064,37 @@ static Stmt *parse_statement(void) {
         case TOK_EOF: return NULL;
 
         case TOK_DOT: get_token(); if (peek_type() == TOK_RBRACE || peek_type() == TOK_EOF) return NULL; return parse_statement();
+
+        /* P1: 裸 set; -set 前缀族 (tok.text 以 '-' 开头) 保持原有未实现行为 */
+        case TOK_SET: {
+            if (tok.text[0] == '-') {
+                lex_error("这句 %s 实在太抽象, 编译器小姐选择躺平认嘲", tok.text);
+                skip_bad_statement();
+                return NULL;
+            }
+            get_token();
+            return parse_set_runtime(tok);
+        }
+
+        /* P1: let 消歧 (§1.3)。
+         * 后跟变量 (IDENT '(' 类型 ')'、句点收尾) → §8 变量变换, 本期只留分支占位;
+         * 后跟的不是变量 (运行时别名, 无句点、以 } 收尾) → 外部运行时。 */
+        case TOK_LET: {
+            get_token();
+            int is_var = io_peek_var_suffix();   /* 前瞻不改词法状态 */
+            Token a = get_token();
+            if (a.type != TOK_IDENT) {
+                lex_error("let 后面总得跟个名字, 编译器小姐在等你点名");
+                skip_bad_statement();
+                return NULL;
+            }
+            if (!is_var && peek_type() == TOK_RUN)
+                return parse_run_block(tok, a);
+            err_at(tok.line, tok.col, 1079,
+                   "let 变量变换 (§8) 尚未排期实现, 编译器小姐先不假装看得懂");
+            skip_bad_statement();
+            return NULL;
+        }
 
         case TOK_CREATE: {
             get_token();
@@ -3057,6 +3250,10 @@ static void module_prefix_symbols(Stmt *prog, const char *prefix) {
         case STMT_BLOCK:
             module_prefix_symbols(s->u.block.body, prefix);
             break;
+        case STMT_RUN_BLOCK:
+            /* P1: 外部运行时通道块内的表达式同样要加模块前缀 */
+            module_prefix_symbols(s->u.run_block.body, prefix);
+            break;
         case STMT_IF:
             module_prefix_symbols(s->u.iff.body, prefix);
             module_prefix_symbols(s->u.iff.else_body, prefix);
@@ -3162,6 +3359,9 @@ static void module_prefix_exprs_in_stmt(Stmt *s, const char *prefix) {
     case STMT_BLOCK:
         for (Stmt *c = s->u.block.body; c; c = c->next)
             module_prefix_exprs_in_stmt(c, prefix);
+        break;
+    case STMT_RUN_BLOCK:
+        module_prefix_exprs_in_stmt(s->u.run_block.body, prefix);
         break;
     case STMT_FUNCTION:
         module_prefix_exprs_in_stmt(s->u.func.body, prefix);
@@ -3418,6 +3618,8 @@ static void alias_rewrite_stmt(Stmt *s) {
     case STMT_STATIC_VAR:        alias_rewrite_expr(s->u.static_var.init); break;
     case STMT_TRY:               alias_rewrite_block(s->u.try_stmt.body);
                                  alias_rewrite_block(s->u.try_stmt.catch_body); break;
+    case STMT_RUN_BLOCK:         alias_rewrite_block(s->u.run_block.body); break;
+    case STMT_SET_RUNTIME:       break;  /* 编译期别名表登记, 无表达式 */
     default:                     break;
     }
 }
@@ -3677,17 +3879,25 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
     for (Stmt *s = body; s; s = s->next) {
         switch (s->type) {
         case STMT_CREATE:
+            /* 与 infer_stmt 一致: 按 (name, type) 去重, 允许同名多类型声明
+             * (create a(int),a(long),a(double) 是目标样例的合法写法)。
+             * vars 只按名字查存在性, 所以同名只登记一次即可。 */
             for (int i = 0; i < s->u.create.count; i++) {
                 const char *nm = s->u.create.vars[i].name;
+                VarType tp = s->u.create.vars[i].ts.type;
                 int dup = 0;
-                for (int j = 0; j < *nvars; j++)
-                    if (strcmp(vars[j], nm) == 0) { dup = 1; break; }
+                for (int j = 0; j < i; j++)
+                    if (strcmp(s->u.create.vars[j].name, nm) == 0 &&
+                        s->u.create.vars[j].ts.type == tp) { dup = 1; break; }
                 if (dup) {
                     err_at(s->line, s->col, 1043,
                         "变量 '%s' 已经登记在案, 重复建档编译器小姐会脸盲的", nm);
-                } else if (*nvars < SCOPE_MAX_VARS) {
-                    vars[(*nvars)++] = (char *)nm;
+                    continue;
                 }
+                int seen = 0;
+                for (int j = 0; j < *nvars; j++)
+                    if (strcmp(vars[j], nm) == 0) { seen = 1; break; }
+                if (!seen && *nvars < SCOPE_MAX_VARS) vars[(*nvars)++] = (char *)nm;
             }
             break;
         case STMT_ASSIGN:
@@ -3739,6 +3949,9 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
             break;
         case STMT_BLOCK:
             scope_check_body(s->u.block.body, vars, nvars);
+            break;
+        case STMT_RUN_BLOCK:
+            scope_check_body(s->u.run_block.body, vars, nvars);
             break;
         case STMT_WRITEFILE:
             for (int i = 0; i < s->u.io.count; i++)
@@ -4016,7 +4229,10 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
             VarType t = s->u.create.vars[i].ts.type;
             if (t == TYPE_UNKNOWN || t == 0) t = TYPE_INT;
             s->u.create.vars[i].ts.type = t;
-            SymEntry *exist = scope_lookup(sc, s->u.create.vars[i].name, TYPE_UNKNOWN);
+            /* 按 (name, type) 去重: create a(int),a(long),a(double) 是合法的
+             * 同名多类型声明 (scope_add 头插 + c_var_name 的 __tN 后缀已支持),
+             * 用 TYPE_UNKNOWN 查会把后两种误判成"重复声明"。 */
+            SymEntry *exist = scope_lookup(sc, s->u.create.vars[i].name, t);
             if (!exist) {
                 SymEntry *v = scope_add(sc, s->u.create.vars[i].name, t);
                 if (t == TYPE_POINTER)
@@ -4166,6 +4382,12 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         break;
     case STMT_IN:
         infer_io_chain(s, sc, ft);
+        break;
+    case STMT_RUN_BLOCK:
+        /* P1: 块内 in/out 复用同一个 infer_io_chain (C12 的 E1078 校验在此生效) */
+        infer_block(s->u.run_block.body, sc, ft);
+        break;
+    case STMT_SET_RUNTIME:
         break;
     case STMT_BREAK:
     case STMT_CONTINUE:
@@ -4418,6 +4640,11 @@ static void fold_stmt(Stmt *s) {
     case STMT_BLOCK:
         for (Stmt *st = s->u.block.body; st; st = st->next) fold_stmt(st);
         break;
+    case STMT_RUN_BLOCK:
+        if (s->u.run_block.body && s->u.run_block.body->type == STMT_BLOCK)
+            for (Stmt *st = s->u.run_block.body->u.block.body; st; st = st->next)
+                fold_stmt(st);
+        break;
     case STMT_FUNCTION: {
         if (s->u.func.body) {
             if (s->u.func.body->type == STMT_BLOCK)
@@ -4549,6 +4776,9 @@ static void dce_block(Stmt *blk) {
         }
         case STMT_BLOCK:
             dce_block(curr);
+            break;
+        case STMT_RUN_BLOCK:
+            if (curr->u.run_block.body) dce_block(curr->u.run_block.body);
             break;
         case STMT_FUNCTION:
             if (curr->u.func.body) dce_block(curr->u.func.body);
@@ -6246,6 +6476,14 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     case STMT_EXTERN:
         /* extern 声明: 在 ir_gen_program 中生成 declare, 此处无需处理 */
         break;
+    case STMT_SET_RUNTIME:
+        /* P1: 编译期别名表登记, 无 IR */
+        break;
+    case STMT_RUN_BLOCK:
+        /* P1: 运行期核心 (P2) 尚未接入, 明确诊断而非静默丢语句 */
+        err_at(s->line, s->col, 1079,
+               "外部运行时编排已解析, 但运行期核心 (P2) 尚未接入, 编译器小姐先不假装能跑");
+        break;
     }
 }
 
@@ -6781,6 +7019,7 @@ static void arena_collect_walk(Stmt *s, char names[][128], int *n) {
     }
     switch (s->type) {
     case STMT_BLOCK:       arena_collect_walk(s->u.block.body, names, n); break;
+    case STMT_RUN_BLOCK:   arena_collect_walk(s->u.run_block.body, names, n); break;
     case STMT_FUNCTION:    arena_collect_walk(s->u.func.body, names, n); break;
     case STMT_MAIN:        arena_collect_walk(s->u.mainn.body, names, n); break;
     case STMT_IF:          arena_collect_walk(s->u.iff.body, names, n);
@@ -7395,6 +7634,11 @@ static void c_collect_strings_stmt(Stmt *s) {
         c_collect_strings_block(s->u.try_stmt.body);
         c_collect_strings_block(s->u.try_stmt.catch_body);
         break;
+    case STMT_RUN_BLOCK:
+        /* P1: 通道块内复用同一套 in/out 项解析, 字符串常量同样要预扫描 */
+        c_get_string(s->u.run_block.script);
+        c_collect_strings_block(s->u.run_block.body);
+        break;
     case STMT_FIELD_ASSIGN:
         c_collect_strings_expr(s->u.field_assign.value);
         break;
@@ -7427,6 +7671,7 @@ static void c_collect_strings_stmt(Stmt *s) {
     case STMT_MEMBAR:      case STMT_BORROW:      case STMT_BORROW_MUT:
     case STMT_DROP:        case STMT_ARENA_CREATE: case STMT_ARENA_FREE:
     case STMT_IMPORT:      case STMT_USE:         case STMT_EXTERN:
+    case STMT_SET_RUNTIME: /* 编译期别名表登记, 不发射字符串 */
         break;
     default:
         err_at(s->line, s->col, 1059,
@@ -8204,6 +8449,15 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     case STMT_EXTERN:
         /* extern 声明: 在 c_gen_program 中生成, 此处无需处理 */
         break;
+    case STMT_SET_RUNTIME:
+        /* P1/P2: set 是编译期别名表登记, 不发射任何运行时调用 */
+        break;
+    case STMT_RUN_BLOCK:
+        /* P1: 运行期核心 (P2) 尚未接入, 明确诊断而非静默丢语句 */
+        err_at(s->line, s->col, 1079,
+               "外部运行时编排已解析, 但运行期核心 (P2) 尚未接入, 编译器小姐先不假装能跑");
+        fprintf(out, "/* foreign runtime run block (P2 pending) */\n");
+        break;
     default:
         /* 新增 StmtType 必须显式登记生成逻辑, 否则报错而不是静默丢语句 */
         err_at(s->line, s->col, 1061,
@@ -8423,7 +8677,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
         fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
         return 1;
     }
-    arena_init(&g_arena);
+    arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
     g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
@@ -8485,9 +8739,9 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
             return 0;
         if (g_error_count > 0)
             return 1; /* 真报错 (作用域/解析错误), 不回退 — 案发现场已经定位 */
-        fprintf(stderr, "[mazc] 直译后端不支持这段代码, 自动回退到 C 工具链模式 (备选)\n");
         if (nkind == MAZ_NATIVE_WASM)
-            return 1; /* WASM 目标无 C 回退路径 */
+            return 1; /* WASM 目标无 C 回退路径, 也不打"自动回退 C"的误导文案 */
+        fprintf(stderr, "[mazc] 直译后端不支持这段代码, 自动回退到 C 工具链模式 (备选)\n");
     }
     long size;
     char *src = read_file(input, &size);
@@ -8496,7 +8750,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
         return 1;
     }
 
-    arena_init(&g_arena);
+    arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
     g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
@@ -8625,7 +8879,7 @@ static int compile_c_to_object(const char *input, const char *obj_path,
         fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
         return 1;
     }
-    arena_init(&g_arena);
+    arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
     /* 二次解析 (IR 路径已 parse 过一次): 清空模块/别名表, 否则 use 别名重复报 E1055 */
     g_alias_count = 0; g_export_count = 0; g_module_count = 0;
     g_import_chain_depth = 0;
@@ -8682,7 +8936,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
         return 1;
     }
 
-    arena_init(&g_arena);
+    arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
     g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
@@ -8895,6 +9149,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64/wasm)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --trust-me      信任程序员模式: 关闭全部编译期检查 (默认关闭)\n");
+    fprintf(stderr, "  --allow-runtime 允许 set / let...run 调外部运行时 (默认关闭, 不复用 --trust-me)\n");
     fprintf(stderr, "  --freestanding  独立环境模式 (不链接运行时, 不生成 main)\n");
     fprintf(stderr, "  -e <函数名>     指定入口函数 (自动启用 freestanding)\n");
     fprintf(stderr, "  -T <脚本>       指定链接器脚本\n");
@@ -8955,6 +9210,8 @@ int main(int argc, char **argv) {
                 g_maz_force_c_backend = 1;
             } else if (strcmp(argv[i], "--trust-me") == 0 || strcmp(argv[i], "--unchecked") == 0) {
                 g_maz_trust_programmer = 1;
+            } else if (strcmp(argv[i], "--allow-runtime") == 0) {
+                g_allow_runtime = 1;
             } else if (strcmp(argv[i], "--freestanding") == 0 || strcmp(argv[i], "-ffreestanding") == 0) {
                 g_freestanding = 1;
             } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
@@ -9237,7 +9494,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
         return 1;
     }
 
-    arena_init(&g_arena);
+    arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
     g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;

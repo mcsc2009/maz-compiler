@@ -847,6 +847,17 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
                 return 1;
             }
             break;
+        case STMT_SET_RUNTIME:
+            /* P1: 编译期别名表登记, 不产生目标代码, 不因此回退 */
+            break;
+        case STMT_RUN_BLOCK:
+            /* P1: 运行期核心 (P2) 尚未接入; 原生直译 (P3/P4) 也尚未扩 IAT/syscall。
+             * WASM 沙箱天然干不了 spawn 进程这种活 (c->reject_goto 即 WASM 模式)。 */
+            if (c->reject_goto)
+                snprintf(err, errsz, "外部运行时编排要 spawn 进程, WASM 沙箱装不下");
+            else
+                snprintf(err, errsz, "外部运行时编排 (P2 接入) → 走 C 模式 (备选)");
+            return 1;
         default:
             snprintf(err, errsz, "这条语句直译后端没学过 (逃课了) → 走 C 模式 (备选)");
             return 1;
@@ -1643,6 +1654,11 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
         case STMT_BLOCK:
             if (ng_stmt(c, s->u.block.body, err, errsz)) return 1;
             break;
+        case STMT_SET_RUNTIME:
+            break;  /* P1: 编译期别名表登记, 无目标代码 */
+        case STMT_RUN_BLOCK:
+            snprintf(err, errsz, "外部运行时编排 (P3/P4 接入) 不该走到原生直译生成层");
+            return 1;
         default:
             snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
             return 1;
@@ -3283,6 +3299,12 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
         case STMT_BLOCK:
             if (nw_stmt(w, s->u.block.body, err, errsz)) return 1;
             break;
+        case STMT_SET_RUNTIME:
+            break;  /* P1: 编译期别名表登记, 无目标代码 */
+        case STMT_RUN_BLOCK:
+            /* WASM 是沙箱字节码, 干不了 spawn 进程这种活: 明确拒绝, 不新增 import */
+            snprintf(err, errsz, "外部运行时编排要 spawn 进程, WASM 沙箱装不下 (不在讨论范围内)");
+            return 1;
         default:
             snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
             return 1;
