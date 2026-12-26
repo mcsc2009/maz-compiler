@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""P5 直译后端同名多类型变量回归 (E06 / A10)。
+
+自包含: 临时目录内编译 mazc, 生成直译 ELF/PE 后真跑。
+
+PE 侧没有 wine, 但可以用 **IAT 桩** 在 Linux 上原样执行 PE 直译机器码:
+把 .text/.data 原样 mmap 到固定地址, 把 15 个 IAT 槽填成 ms_abi 桩
+(GetStdHandle/WriteFile/ExitProcess), 再从 PE 头的入口 RVA 跳进去。
+这比静态反汇编证据强: 直接验证 create a(int),a(long),a(double). 三个
+同名不同类型在 PE 生成代码里各占独立栈槽且值互不覆盖。
+spawn 类 API 桩返回 0, 因此该 harness 只用于纯计算/输出样例。
+"""
+import os, re, sys, shutil, struct, subprocess, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOST_CC = 'gcc'
+PY = sys.executable
+
+HARNESS = r'''
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <setjmp.h>
+#include <ucontext.h>
+#define BASE 0x400000ull
+static jmp_buf jb;
+static int exit_code = -1;
+/* Win64 ABI 桩: gcc ms_abi 让 rcx/rdx/r8/r9 与 PE 生成代码的传参一致 */
+static uint64_t __attribute__((ms_abi)) stub_GetStdHandle(int32_t n) {
+    return (n == (int32_t)-12) ? 2 : 1;   /* STD_ERROR_HANDLE=2, 其余=1(stdout) */
+}
+static int __attribute__((ms_abi)) stub_WriteFile(uint64_t h, const void *b,
+                                                  uint32_t l, uint32_t *w, void *o) {
+    ssize_t n = write((int)h, b, l);
+    if (n < 0) n = 0;
+    if (w) *w = (uint32_t)n;
+    return 1;
+}
+static void __attribute__((ms_abi)) stub_ExitProcess(uint32_t c) {
+    exit_code = (int)c; longjmp(jb, 1);
+}
+static uint64_t __attribute__((ms_abi)) stub_zero(void) { return 0; }
+static void segv(int s, siginfo_t *si, void *v) {
+    ucontext_t *uc = (ucontext_t *)v;
+    fprintf(stderr, "[stub] SEGV rip=0x%llx rsp=0x%llx\n",
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RIP],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RSP]);
+    _exit(99);
+}
+int main(int argc, char **argv) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, 0);
+    size_t span = 0x2414000ull - BASE;
+    void *m = mmap((void*)BASE, span, PROT_READ|PROT_WRITE|PROT_EXEC,
+                   MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
+    if (m != (void*)BASE) { fprintf(stderr, "[stub] mmap fail\n"); return 2; }
+    FILE *f = fopen(argv[1], "rb");
+    uint32_t peh, ep_rva;
+    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
+    fseek(f, peh + 24 + 16, SEEK_SET); fread(&ep_rva, 4, 1, f);
+    uint32_t sh = peh + 24 + 240;   /* opt_size=240, 2 个节头 */
+    uint32_t t_vsize, t_vaddr, t_rsize, t_roff, d_vsize, d_vaddr, d_rsize, d_roff;
+    fseek(f, sh + 8, SEEK_SET);
+    fread(&t_vsize,4,1,f); fread(&t_vaddr,4,1,f); fread(&t_rsize,4,1,f); fread(&t_roff,4,1,f);
+    fseek(f, sh + 40 + 8, SEEK_SET);
+    fread(&d_vsize,4,1,f); fread(&d_vaddr,4,1,f); fread(&d_rsize,4,1,f); fread(&d_roff,4,1,f);
+    fseek(f, t_roff, SEEK_SET);
+    fread((void*)(BASE + t_vaddr), 1, t_rsize, f);
+    fseek(f, d_roff, SEEK_SET);
+    fread((void*)(BASE + d_vaddr), 1, d_rsize < 0x10000 ? d_rsize : 0x10000, f);
+    fclose(f);
+    /* IAT 15 槽 @ 0x401280; 只桩输出三件套, 其余返回 0 */
+    volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;
+    for (int i = 0; i < 15; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
+    iat[0] = (uint64_t)(uintptr_t)&stub_GetStdHandle;
+    iat[1] = (uint64_t)(uintptr_t)&stub_WriteFile;
+    iat[2] = (uint64_t)(uintptr_t)&stub_ExitProcess;
+    void (*entry)(void) = (void (*)(void))(BASE + ep_rva);
+    if (setjmp(jb) == 0) entry();
+    fprintf(stderr, "[stub] exit=%d\n", exit_code);
+    return 0;
+}
+'''
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix='maz_p5_')
+    ok = True
+    try:
+        def run(args, stdin=None, **kw):
+            return subprocess.run(args, cwd=tmp, input=stdin,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, **kw)
+
+        def w(name, text):
+            with open(os.path.join(tmp, name), 'w', encoding='utf-8') as f:
+                f.write(text)
+
+        def check(name, cond, detail=''):
+            nonlocal ok
+            ok &= bool(cond)
+            print('%-62s %-5s %s' % (name, 'OK' if cond else 'FAIL', detail))
+
+        mazc = os.path.join(tmp, 'mazc')
+        r = run([HOST_CC, '-O2', '-std=c99', '-w', '-DMAZ_NET_LIBS=', '-D_GNU_SOURCE',
+                 os.path.join(ROOT, 'mazc.c'), '-o', mazc, '-lm'])
+        if r.returncode:
+            print('编译 mazc 失败:\n' + r.stderr[-2000:]); return 1
+        w('stub.c', HARNESS)
+        r = run([HOST_CC, '-O2', '-w', '-o', 'pe_stub', 'stub.c'])
+        if r.returncode:
+            print('编译 IAT 桩失败:\n' + r.stderr[-1500:]); return 1
+
+        def comp(src, out, extra=()):
+            w('t.txt', src)
+            return run([mazc, '--allow-runtime', 't.txt', '-o', out, *extra])
+
+        def elf_run(src, tag):
+            c = comp(src, tag + '.elf')
+            if c.returncode or 'E2001' in c.stderr:
+                return None, c.stderr.strip()[:200]
+            e = run(['./' + tag + '.elf'])
+            return (e.returncode, e.stdout, e.stderr), ''
+
+        def pe_stub_run(src, tag):
+            c = comp(src, tag + '.exe', ('--target', 'windows-x86_64'))
+            if c.returncode or 'E2001' in c.stderr:
+                return None, c.stderr.strip()[:200]
+            e = run(['./pe_stub', tag + '.exe'])
+            return (e.returncode, e.stdout, e.stderr), ''
+
+        # ---------- harness 自身有效性 (防止桩坏了假绿) ----------
+        ping = 'main {\n  out ==> "PING" ==> next.\n}\n'
+        got, why = pe_stub_run(ping, 'ping')
+        check('桩自检: 简单 PE 直译输出 PING\\n',
+              got is not None and got[1] == 'PING\n' and '[stub] exit=0' in got[2],
+              why or repr(got[1] if got else None))
+
+        # ---------- E06 / A10 基础: int/long/double ----------
+        base = '''main {
+  create a(int),a(long),a(double).
+  a(int) <== 7.
+  a(long) <== 8.
+  a(double) <== 3.5.
+  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.
+}
+'''
+        e, why = elf_run(base, 'base')
+        check('E06a 原生 ELF 三值互不覆盖 7,8,3.5',
+              e is not None and e[0] == 0 and e[1] == '7,8,3.5\n',
+              why or repr(e[1] if e else None))
+        p, why = pe_stub_run(base, 'base')
+        check('E06b 原生 PE (IAT 桩实跑) 三值互不覆盖 7,8,3.5',
+              p is not None and p[0] == 0 and p[1] == '7,8,3.5\n'
+              and '[stub] exit=0' in p[2], why or repr(p[1] if p else None))
+
+        # ---------- 顺序变体 (create 顺序 != 使用顺序) ----------
+        rev = '''main {
+  create a(double),a(int),a(long).
+  a(double) <== 1.5.
+  a(int) <== 2.
+  a(long) <== 3.
+  out ==> a(long) ==> "," ==> a(double) ==> "," ==> a(int) ==> next.
+}
+'''
+        e, why = elf_run(rev, 'rev')
+        check('A10a 声明顺序变体 (ELF)',
+              e is not None and e[1] == '3,1.5,2\n', why or repr(e[1] if e else None))
+        p, why = pe_stub_run(rev, 'rev')
+        check('A10b 声明顺序变体 (PE 桩实跑)',
+              p is not None and p[1] == '3,1.5,2\n', why or repr(p[1] if p else None))
+
+        # ---------- 5 类型 (含 txt 双槽 / double 位模式 / char 8 位) ----------
+        five = '''main {
+  create a(double),a(int),a(long),a(txt),a(char).
+  a(double) <== 1.5.
+  a(int) <== 2.
+  a(long) <== 3.
+  a(txt) <== "hello".
+  a(char) <== 90.
+  out ==> a(double) ==> "," ==> a(int) ==> "," ==> a(long) ==> "," ==> a(txt) ==> "," ==> a(char) ==> next.
+}
+'''
+        e, why = elf_run(five, 'five')
+        check('A10c 5 种同名不同类型 (ELF)',
+              e is not None and e[1] == '1.5,2,3,hello,90\n',
+              why or repr(e[1] if e else None))
+        p, why = pe_stub_run(five, 'five')
+        check('A10d 5 种同名不同类型 (PE 桩实跑)',
+              p is not None and p[1] == '1.5,2,3,hello,90\n',
+              why or repr(p[1] if p else None))
+
+        # ---------- 复写不串槽 ----------
+        rewrite = '''main {
+  create a(int),a(long),a(double).
+  a(int) <== 7.
+  a(long) <== 8.
+  a(double) <== 3.5.
+  a(int) <== 100.
+  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.
+}
+'''
+        e, why = elf_run(rewrite, 'rewrite')
+        check('A10e 复写 a(int) 不污染 a(long)/a(double)',
+              e is not None and e[1] == '100,8,3.5\n', why or repr(e[1] if e else None))
+
+        # ---------- P1 目标样例 (同名多类型 + foreign run) ----------
+        w('std.py', 'import sys\nsys.stdin.read()\nprint(7)\nprint(8)\nprint(3.5)\n')
+        target = '''set Python <== ("%s").
+main {
+  create a(int),a(long),a(double),user_in(long long).
+  user_in(long long) <== 42.
+  let Python run ("std.py") {
+    out ==> user_in(long long).
+    in <== a(int) <== a(long) <== a(double).
+  }
+  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.
+}
+''' % PY
+        e, why = elf_run(target, 'target')
+        check('E06c P1 目标样例原生 ELF 跑通 (不再回退 C)',
+              e is not None and e[0] == 0 and e[1] == '7,8,3.5\n' and not why,
+              why or repr(e[1] if e else None))
+        ldd = subprocess.run(['ldd', os.path.join(tmp, 'target.elf')],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check('E06d 目标样例 ELF 不链 libc (P4 不回归)',
+              'libc' not in (ldd.stdout + ldd.stderr).lower(), '')
+        c = comp(target, 'target.exe', ('--target', 'windows-x86_64'))
+        check('E06e 目标样例 PE 直译仍可生成',
+              c.returncode == 0 and 'E2001' not in c.stderr, c.stderr.strip()[:160])
+
+        # ---------- 结构断言: 复合键与调用点 ----------
+        nh = open(os.path.join(ROOT, 'maz_native.h'), encoding='utf-8').read()
+        check('P5a nl_find_ex 用 (name, type) 复合键',
+              'static int nl_find_ex(NC *c, const char *name, VarType type)' in nh
+              and 'type == TYPE_UNKNOWN || c->locals[i].type == type' in nh, '')
+        check('P5b nl_add_ex 按复合键去重',
+              'int ex = nl_find_ex(c, name, type);' in nh, '')
+        check('P5c EXPR_IDENT 全部走 nl_find_ident (优先类型后置/退化 value_type)',
+              nh.count('nl_find_ident(c, e)') == 3
+              and 'static int nl_find_ident(NC *c, const Expr *e)' in nh
+              and 'nl_find(c, e->u.ident.name)' not in nh, '')
+        check('P5d I/O 链 / foreign in / 隐藏槽按类型精确查',
+              nh.count("nl_find_ex(c, it->str, it->ts.type)") == 3
+              and 'nl_find_ex(c, alias_nm, TYPE_TXT)' in nh
+              and 'nl_find_ex(c, varname, TYPE_TXT)' in nh
+              and 'nl_find_ex(c, nm, TYPE_TXT)' in nh, '')
+        check('P5e STMT_ASSIGN 先用同一类型键精确查再 add',
+              'int idx = nl_find_ex(c, s->u.assign.name, vt);' in nh, '')
+
+        # ---------- 连带修复: Win64 helper 栈对齐 ----------
+        # 截 nc_emit_helpers 的 print_i64/print_str 两段, 分别核对预留量
+        pi = nh.find('/* ---- print_i64')
+        ps = nh.find('/* ---- print_str')
+        end = nh.find('static int nc_find_func', ps)
+        seg_pi, seg_ps = nh[pi:ps], nh[ps:end]
+        check('P5f helper_pi(48) / helper_ps(56) 按 push 数分别对齐',
+              pi > 0 and ps > pi
+              and 'x_sub_rsp(c, 48);' in seg_pi and 'x_add_rsp(c, 48);' in seg_pi
+              and 'x_sub_rsp(c, 56);' in seg_ps and 'x_add_rsp(c, 56);' in seg_ps
+              and 'helper_pi 有 4 次 push' in seg_pi, '')
+        d = open(os.path.join(tmp, 'base.exe'), 'rb').read()
+        check('P5g PE 机器码里 sub rsp,0x30 与 sub rsp,0x38 各一处',
+              d.count(b'\x48\x83\xec\x30') >= 1 and d.count(b'\x48\x83\xec\x38') >= 1,
+              'ec30=%d ec38=%d' % (d.count(b'\x48\x83\xec\x30'), d.count(b'\x48\x83\xec\x38')))
+
+        # ---------- 边界: WASM 不回归 ----------
+        wr = comp('main {\n  out ==> "W" ==> next.\n}\n', 'z.wasm', ('--target', 'wasm'))
+        check('E07 WASM 纯计算仍可生成 (P5 不回归)',
+              wr.returncode == 0 and os.path.exists(os.path.join(tmp, 'z.wasm')),
+              wr.stderr.strip()[:160])
+
+        print('-' * 96)
+        print('结果:', '全部通过 —— P5 同名多类型变量有回归覆盖' if ok else '有失败项')
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

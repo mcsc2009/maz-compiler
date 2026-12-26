@@ -67,6 +67,8 @@ name(txt) <== "hello".
 ```
 
 > 注意：`=` 不是赋值运算符，赋值只能用 `<==`。
+> P5 起原生 ELF/PE 直译后端（`nc_*`/`ng_*` 路径）按 `(name, type)` 复合键分配栈槽，
+> 与 C 回退路径的 `scope_lookup` 语义一致：`create a(int),a(long),a(double).` 三个值互不覆盖。
 
 **生命周期命令**：
 
@@ -279,7 +281,7 @@ let Python run (code(txt)) { ... }
 - **WASM 不参与**：这个功能要 spawn 进程，WASM 沙箱干不了，`--target wasm` 会明确拒绝，不会产生 `.wasm`、不新增 import。
 - 诊断码：`E1070` 别名、`E1071` 值解析/含换行、`E1072` 行数不足、`E1073` 多余行（警告）、`E1074` 子进程非零退出、`E1075` 路径、`E1076` 通道块非法语句、`E1077` 信任开关、`E1078` I/O 项声明/箭头、`E1079` 预留。
 
-> 当前进度：前端语法、AST、诊断、**运行期核心**、**运行期路径变量**、**原生 PE 直译（P3）**与**原生 ELF 直译（P4）**均已实现。
+> 当前进度：前端语法、AST、诊断、**运行期核心**、**运行期路径变量**、**原生 PE 直译（P3）**、**原生 ELF 直译（P4）**与**直译后端同名多类型（P5）**均已实现。
 > 三条路径并存：C 工具链回退（`--force-c`，Linux 与 MinGW 交叉产物）、**原生 Windows PE 直译**（扩 IAT 到 15 项 kernel32 导入、内嵌 helper blob、代码段重排到 0x1400，零 CRT）、**原生 Linux ELF 直译**（内嵌 syscall 版 helper blob，零 libc、零外部工具链）。
 > 两者都由 `maz_foreign_exec` / `mh_foreign_exec` 完成 spawn / 双管道 / 先全写再全读 / 退出码归一化，按类型格式化与解析回填。
 > WASM 明确排除。ELF 直译 syscall 路径（P4）已接入：默认目标即产出原生 ELF，

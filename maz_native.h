@@ -659,14 +659,30 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
     }
 }
 
-/* ========== 局部变量表 ========== */
-static int nl_find(NC *c, const char *name) {
+/* ========== 局部变量表 ==========
+ * P5: 复合键 (name, type), 与 mazc.c 的 scope_lookup 语义一致:
+ *   create a(int),a(long),a(double). 三个同名不同型各占独立栈槽, 互不覆盖。
+ * type == TYPE_UNKNOWN 时匹配任意同名项 (返回第一个), 供无类型后缀的
+ * 语句 (index_assign / field_assign / addressof) 沿用既有消歧行为。 */
+static int nl_find_ex(NC *c, const char *name, VarType type) {
     for (int i = 0; i < c->nlocals; i++)
-        if (strcmp(c->locals[i].name, name) == 0) return i;
+        if (strcmp(c->locals[i].name, name) == 0 &&
+            (type == TYPE_UNKNOWN || c->locals[i].type == type)) return i;
     return -1;
 }
+static int nl_find(NC *c, const char *name) {
+    return nl_find_ex(c, name, TYPE_UNKNOWN);
+}
+/* EXPR_IDENT 的查表键: 优先类型后置, 退化到语义检查推断出的真实类型。
+ * 与 C 后端 c_gen_expr 的 scope_lookup(...)+c_var_name(name, v->type) 消歧一致:
+ * infer_expr 已把 e->value_type 设为 scope_lookup 命中的那个变量的类型。 */
+static int nl_find_ident(NC *c, const Expr *e) {
+    VarType t = e->u.ident.explicit_type.type;
+    if (t == TYPE_UNKNOWN) t = e->value_type;
+    return nl_find_ex(c, e->u.ident.name, t);
+}
 static int nl_add_ex(NC *c, const char *name, VarType type, int nslots) {
-    int ex = nl_find(c, name);
+    int ex = nl_find_ex(c, name, type);
     if (ex >= 0) return ex;
     if (c->nlocals >= NC_MAX_LOCALS) return -1;
     c->locals[c->nlocals].name = name;
@@ -999,7 +1015,7 @@ static int ng_str_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     case EXPR_IDENT: {
-        int idx = nl_find(c, e->u.ident.name);
+        int idx = nl_find_ident(c, e);
         if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (作用域检查竟然放水了, 内部错误)", e->u.ident.name); return 1; }
         x_mov_r64_rm64(c, X_RAX, X_RBP, c->locals[idx].off);
         x_mov_r64_rm64(c, X_RDX, X_RBP, c->locals[idx].off - 8);
@@ -1036,18 +1052,18 @@ static int ng_int_leaf(NC *c, Expr *e) {
     case EXPR_NUMBER:
         return e->u.num.is_int; /* 浮点立即数走 movabs rax, 也不碰 rcx, 但仅用于整数路径 */
     case EXPR_IDENT: {
-        int idx = nl_find(c, e->u.ident.name);
+        int idx = nl_find_ident(c, e);
         if (idx < 0) return 0;
         VarType t = c->locals[idx].type;
         return !nc_is_strtype(t) && !nc_is_f64(t);
     }
     case EXPR_ADDRESSOF: {
-        int idx = nl_find(c, e->u.addr.name);
+        int idx = nl_find(c, e->u.addr.name); /* P5: 取地址无类型后缀, 沿用 UNKNOWN 匹配任意 */
         return idx >= 0; /* lea rax, [rbp+off] */
     }
     case EXPR_FIELD:
         if (e->u.field.base->type != EXPR_IDENT) return 0;
-        return nl_find(c, e->u.field.base->u.ident.name) >= 0;
+        return nl_find_ident(c, e->u.field.base) >= 0;
     case EXPR_UNARY:
         if (nc_is_f64(e->value_type) || nc_is_f64(e->u.unary.operand->value_type)) return 0;
         if (e->u.unary.op == TOK_NOT || e->u.unary.op == TOK_BIT_NOT || e->u.unary.op == TOK_MINUS)
@@ -1069,7 +1085,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         } else x_mov_rax_imm64(c, (uint64_t)e->u.num.ival);
         return 0;
     case EXPR_IDENT: {
-        int idx = nl_find(c, e->u.ident.name);
+        int idx = nl_find_ident(c, e);
         if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (作用域检查竟然放水了, 内部错误)", e->u.ident.name); return 1; }
         nc_load_typed(c, c->locals[idx].off, c->locals[idx].type);
         return 0;
@@ -1112,7 +1128,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     case EXPR_ADDRESSOF: {
-        int idx = nl_find(c, e->u.addr.name);
+        int idx = nl_find(c, e->u.addr.name); /* P5: 取地址无类型后缀, 沿用 UNKNOWN 匹配任意 */
         if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (取地址时找不到人)", e->u.addr.name); return 1; }
         x_lea_rax_rbp(c, c->locals[idx].off);
         return 0;
@@ -1122,7 +1138,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
             snprintf(err, errsz, "字段访问只支持 p.x 形式 (编译器小姐还没学会套娃)");
             return 1;
         }
-        int idx = nl_find(c, e->u.field.base->u.ident.name);
+        int idx = nl_find_ident(c, e->u.field.base);
         if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (字段访问找不到人)", e->u.field.base->u.ident.name); return 1; }
         int32_t foff; VarType fty;
         if (nc_field_offset(c, idx, e->u.field.name, &foff, &fty) < 0) {
@@ -1388,7 +1404,7 @@ static int ng_foreign_str(NC *c, const char *varname, const char *lit,
                           char *err, int errsz) {
     /* 结果: rax=ptr, rdx=len */
     if (varname) {
-        int idx = nl_find(c, varname);
+        int idx = nl_find_ex(c, varname, TYPE_TXT);
         if (idx < 0) {
             snprintf(err, errsz, "foreign 路径变量 '%s' 没登记 (作用域检查放水了)", varname);
             return 1;
@@ -1545,7 +1561,7 @@ static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
     /* ---- 六个参数: rdi=ip, rsi=ilen, rdx=sp, rcx=slen, r8=input, r9=inlen ---- */
     char alias_nm[256];
     snprintf(alias_nm, sizeof(alias_nm), "__maz_rt_%s", s->u.run_block.alias);
-    int alias_local = nl_find(c, alias_nm);
+    int alias_local = nl_find_ex(c, alias_nm, TYPE_TXT);
     if (alias_local >= 0) {
         if (ng_foreign_str(c, alias_nm, NULL, err, errsz)) return 1;
     } else {
@@ -1597,7 +1613,7 @@ static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
         for (int i = 0; i < p->u.io.count; i++) {
             IOItem *it = &p->u.io.items[i];
             if (it->kind != OUT_VAR) continue;
-            int idx = nl_find(c, it->str);
+            int idx = nl_find_ex(c, it->str, it->ts.type);
             if (idx < 0) {
                 snprintf(err, errsz, "foreign in 项 '%s' 没登记 (作用域检查放水了)", it->str);
                 return 1;
@@ -1679,10 +1695,11 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             }
             break;
         case STMT_ASSIGN: {
-            int idx = nl_find(c, s->u.assign.name);
+            /* P5: 先用同一类型键精确查, 避免同名不同型时误命中别人的槽 */
+            VarType vt = s->u.assign.explicit_type.type;
+            if (vt == TYPE_UNKNOWN && s->u.assign.value) vt = s->u.assign.value->value_type;
+            int idx = nl_find_ex(c, s->u.assign.name, vt);
             if (idx < 0) {
-                VarType vt = s->u.assign.explicit_type.type;
-                if (vt == TYPE_UNKNOWN && s->u.assign.value) vt = s->u.assign.value->value_type;
                 idx = nl_add(c, s->u.assign.name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
             }
@@ -1824,7 +1841,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
                 if (it->kind != OUT_VAR) continue;
-                int idx = nl_find(c, it->str);
+                int idx = nl_find_ex(c, it->str, it->ts.type);
                 VarType vt = idx >= 0 ? c->locals[idx].type :
                              (it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT);
                 if (idx < 0) {
@@ -1853,7 +1870,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
                 if (it->kind != OUT_VAR) continue;
-                int idx = nl_find(c, it->str);
+                int idx = nl_find_ex(c, it->str, it->ts.type);
                 if (idx < 0) {
                     VarType nt = it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT;
                     idx = nl_add(c, it->str, nt);
@@ -2011,12 +2028,12 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (s->u.set_runtime.path_is_var) {
                 char nm[256];
                 snprintf(nm, sizeof(nm), "__maz_rt_%s", s->u.set_runtime.alias);
-                int dst = nl_find(c, nm);
+                int dst = nl_find_ex(c, nm, TYPE_TXT);
                 if (dst < 0) {
                     dst = nl_add(c, arena_strdup(&g_arena, nm), TYPE_TXT);
                     if (dst < 0) { snprintf(err, errsz, "foreign 别名局部槽塞不下"); return 1; }
                 }
-                int src = nl_find(c, s->u.set_runtime.path_var);
+                int src = nl_find_ex(c, s->u.set_runtime.path_var, TYPE_TXT);
                 if (src < 0) {
                     snprintf(err, errsz, "foreign 路径变量 '%s' 没登记",
                              s->u.set_runtime.path_var);
@@ -2120,6 +2137,10 @@ static void nc_emit_helpers(NC *c) {
         x_mov_r_imm32_se(c, X_RAX, 1);  /* sys_write */
         ncb_put8(&c->code, 0x0F); ncb_put8(&c->code, 0x05);
     } else {
+        /* Win64 ABI: helper_pi 有 4 次 push (rbp/rbx/r12/r13), 预留 48
+         * (32B shadow + 8B 第 5 参槽 + 8B 补齐) 使 API 调用点 rsp ≡ 0。
+         * helper_ps 只有 1 次 push, 需 56; 两者差 3 次 push = 24B (≡8 mod 16),
+         * 用同一个预留值必然有一个错位 (P5 用 IAT 桩实跑暴露)。 */
         x_sub_rsp(c, 48);
         x_mov_r_imm32_se(c, X_RCX, -11);
         x_call_iat(c, NC_PE_IAT(PE_GetStdHandle)); /* GetStdHandle */
@@ -2148,7 +2169,7 @@ static void nc_emit_helpers(NC *c) {
         x_mov_r_imm32_se(c, X_RAX, 1);  /* sys_write */
         ncb_put8(&c->code, 0x0F); ncb_put8(&c->code, 0x05);
     } else {
-        x_sub_rsp(c, 48);
+        x_sub_rsp(c, 56);   /* 同上: helper_ps 只 push rbp, 比 helper_pi 少 24B, 故预留多 8B */
         x_mov_r_imm32_se(c, X_RCX, -11);
         x_call_iat(c, NC_PE_IAT(PE_GetStdHandle));
         x_mov_r64_r64(c, X_RCX, X_RAX);
@@ -2158,7 +2179,7 @@ static void nc_emit_helpers(NC *c) {
         ncb_put8(&c->code, 0x48); ncb_put8(&c->code, 0xC7); ncb_put8(&c->code, 0x44);
         ncb_put8(&c->code, 0x24); ncb_put8(&c->code, 32); ncb_put32(&c->code, 0);
         x_call_iat(c, NC_PE_IAT(PE_WriteFile));
-        x_add_rsp(c, 48);
+        x_add_rsp(c, 56);
     }
     x_ret_like(c);
 }
