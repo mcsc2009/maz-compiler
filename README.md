@@ -17,7 +17,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 
 - GUI 默认使用「原生机器码」与「WebAssembly」模式, 开箱即用零依赖
 - 支持子集: int/long 算术、比较、赋值、if/else、while、for、break/continue、
-  自定义函数 (整数参数/返回值)、main、out 输出 (数字/字符串/next)、
+  自定义函数 (整数参数/返回值)、main、六类 I/O 语句 (变量项带类型后置、长链、next 例外)、
   **位运算** (`&` `|` `^` `<<` `>>` `~`, 含负数算术右移)、
   **逻辑运算** (`&&` `||`, 短路求值)、
   **固定宽度整数** (`u8~u64` / `s8~s64` / `char`, 按位宽截断与符号扩展)、
@@ -27,7 +27,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
   - **字符串增强**：拼接 (`+`)、比较 (`==` `!=` `<` `>` `<=` `>=`)、`len`、`s[i]` 下标读写
   - **指针**：取地址 `&x`、解引用 `*p` 与解引用赋值 (ELF/PE/WASM 三目标均原生支持, 可作函数参数传递)
   - **类型化函数 ABI**：`double`/`txt`/`docx`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
-  - **输入与文件 I/O**：`in <== x`（按目标类型读整数/整行字符串）、`readfile "path" <== s`、`writefile "path" ==> expr`（ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖，Windows 无需 Wine / C 工具链）
+  - **输入与文件 I/O**：`in <== x(int)`、`readfile "path" <== s(txt)`、`writefile "path" ==> expr`（六类 I/O 语句变量项一律带类型后置、方向严格、允许长链；按目标类型读整数/整行字符串；ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖，Windows 无需 Wine / C 工具链）
   - 注：返回字符串的函数暂走 C 工具链 (多值返回); `-goto`/标签仅 ELF/PE 支持
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
 - LLVM IR / OBJ / C 模式保留为备选 (需 clang/gcc)
@@ -45,12 +45,13 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链; 首参必须 `&变量`, 否则解析期报 `E1050` |
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
+| `writefile` 长链（多项依次写入） | 不支持 | C 工具链 (`E2001`，直译 helper 是覆盖写) |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
 
 ### 其他特性
 
-- **中文风格语法**：语句以句号 `.` 结尾，箭头 `<==` 表示赋值/输入、`==>` 表示输出，例如 `out ==> "你好".`；多个输出项之间也用 `==>` 连接，如 `out ==> a ==> b.`
+- **中文风格语法**：语句以句号 `.` 结尾，箭头 `<==` 表示赋值/输入、`==>` 表示输出，例如 `out ==> "你好".`；多个输出项之间也用 `==>` 连接，变量项带类型后置，如 `out ==> a(int) ==> b(int).`；`in` / `out` / `readfile` / `writefile` / `https_*` 六类共用这套规定，详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)
 - **静态类型推断**：标量运算直接生成 IR，字符串/列表/I/O 走类型化运行时库
 - **丰富类型**：`int` `long` `double` `char` `txt` `docx` `box`，以及 `u8`~`u64` / `s8`~`s64` 固定宽度整数、`struct`、指针
 - **多后端**：LLVM IR（`.ll`）、目标文件（`.o`）、C 代码转译、可执行文件，支持多文件编译链接与交叉编译（`--target`）
@@ -77,6 +78,7 @@ maz/
 ├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
 ├── tools/test_bugfix_regression.py  A/B 类 bug 修复回归 (只需 gcc + ar)
 ├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
+├── tools/test_io_unified.py   6 类 I/O 统一(类型后置/长链)回归测试
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
 ├── tools/run_wasm.js         WASM 宿主 (供回归脚本使用)
@@ -258,7 +260,7 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 create a(int), b(int).
 a(int) <== 10.
 b(int) <== 20.
-out ==> a ==> b.
+out ==> a(int) ==> b(int).
 ```
 
 输出 `1020`。更多语法与示例见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。

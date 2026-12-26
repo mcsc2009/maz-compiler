@@ -43,14 +43,14 @@ HOST_AR = 'ar'
 FIXTURES = [
     ('in_int', '''main {
   create n(int).
-  in <== n.
-  out ==> n ==> "!".
+  in <== n(int).
+  out ==> n(int) ==> "!".
 }
 ''', '42\n', []),
     ('in_str', '''main {
   create s(txt).
-  in <== s.
-  out ==> "<" ==> s ==> ">".
+  in <== s(txt).
+  out ==> "<" ==> s(txt) ==> ">".
 }
 ''', 'hello_win\n', []),
     ('writefile', '''main {
@@ -60,18 +60,18 @@ FIXTURES = [
 ''', '', ['out.txt']),
     ('readfile', '''main {
   create s(txt).
-  readfile "seed.txt" <== s.
-  out ==> s.
+  readfile "seed.txt" <== s(txt).
+  out ==> s(txt).
 }
 ''', '', []),  # seed.txt 由脚本预置
     ('io_combo', '''main {
   create n(int), s(txt), data(txt).
-  in <== n.
-  in <== s.
-  out ==> n ==> " " ==> s.
-  writefile "io_out.txt" ==> s.
-  readfile "io_out.txt" <== data.
-  out ==> " read=" ==> data.
+  in <== n(int).
+  in <== s(txt).
+  out ==> n(int) ==> " " ==> s(txt).
+  writefile "io_out.txt" ==> s(txt).
+  readfile "io_out.txt" <== data(txt).
+  out ==> " read=" ==> data(txt).
 }
 ''', '42\nhello_win\n', ['io_out.txt']),
 ]

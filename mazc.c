@@ -654,6 +654,8 @@ static VarType string_to_type(const char *s) {
 static TypeSpec parse_type_specifier(void) {
     TypeSpec ts = {0};
     Token tok = get_token();
+    /* "long long" 在词法层是两个 TOK_LONG_LONG 词元; 类型后缀/标注处合并成一个 */
+    if (tok.type == TOK_LONG_LONG && peek_type() == TOK_LONG_LONG) get_token();
     ts.base = string_to_type(tok.text);
     if (ts.base == TYPE_UNKNOWN) ts.base = keyword_to_type(tok.type);
     ts.type = ts.base;
@@ -731,6 +733,31 @@ struct Expr {
         struct { char *arena_name; Expr *size_expr; } arena_alloc;
     } u;
 };
+
+/* ========== P0.5: 6 类 I/O 语句统一的项序列 ==========
+ * IN / OUT / READFILE / WRITEFILE / HTTPS_GET / HTTPS_POST 共用一套「箭头 + 项链」语法:
+ * 流入侧 (in/readfile/https_*) 只接受 <==, 流出侧 (out/writefile) 只接受 ==>。
+ * 项共四类: 字符串字面量 / next(换行控制, 仅 ==> 链) / 一般表达式 / 类型化变量 name(type)。
+ * OUT_VAR 项同时填 expr(EXPR_IDENT), 让现有遍历/生成函数不必为类型后置重写一遍。
+ */
+enum { OUT_STRING = 0, OUT_EXPR = 1, OUT_NEXT = 2, OUT_VAR = 3 };
+typedef struct {
+    int kind;
+    char *str;      /* OUT_STRING: 字面量; OUT_VAR: 槽名 */
+    Expr *expr;     /* OUT_EXPR: 表达式; OUT_VAR: EXPR_IDENT(槽名) */
+    TypeSpec ts;    /* OUT_VAR: 类型后置 */
+} IOItem;
+/* OUT_VAR 项也带 expr(EXPR_IDENT), 因此凡"项里有表达式"的判断都要覆盖它 */
+static inline int io_has_expr(const IOItem *it) {
+    return it->kind == OUT_EXPR || it->kind == OUT_VAR;
+}
+
+typedef struct {
+    IOItem *items;
+    int count;
+    int cap;
+    char *arg;      /* READFILE/WRITEFILE: 路径; HTTPS_*: URL; IN/OUT: NULL */
+} IOChain;
 
 /* ========== AST - 语句 ========== */
 typedef enum {
@@ -828,26 +855,8 @@ struct Stmt {
             char *name;
             TypeSpec explicit_type;
         } simple;
-        struct { /* OUT */
-            struct OutItem {
-                enum { OUT_STRING, OUT_EXPR, OUT_NEXT } kind;
-                char *str;
-                Expr *expr;
-            } *items;
-            int count;
-        } out;
-        struct { /* READFILE */
-            char *path;
-            char *var;
-        } readfile;
-        struct { /* WRITEFILE */
-            char *path;
-            Expr *value;
-        } writefile;
-        struct { /* HTTPS_GET / HTTPS_POST */
-            char *url;
-            char *var;
-        } https_req;
+        /* P0.5: 6 类 I/O 语句 (OUT / READFILE / WRITEFILE / HTTPS_*) 统一项序列 */
+        IOChain io;
         struct { /* GOTO, LABEL */
             char *name;
         } jump;
@@ -866,9 +875,7 @@ struct Stmt {
             Stmt *step;
             Stmt *body;
         } forr;
-        struct { /* IN */
-            char *var;
-        } in;
+        /* IN 也复用 u.io (P0.5) */
         struct { /* EXPR */
             Expr *expr;
         } expr;
@@ -1789,6 +1796,105 @@ static void skip_bad_statement(void) {
     }
 }
 
+/* ===== P0.5: 6 类 I/O 语句共享的项/链解析 ===== */
+static int io_is_type_kw(TokenType t) {
+    switch (t) {
+        case TOK_INT: case TOK_LONG_LONG: case TOK_DOUBLE: case TOK_CHAR:
+        case TOK_TXT: case TOK_DOCX: case TOK_BOX:
+        case TOK_U8: case TOK_U16: case TOK_U32: case TOK_U64:
+        case TOK_S8: case TOK_S16: case TOK_S32: case TOK_S64:
+            return 1;
+        default: return 0;
+    }
+}
+
+/* 前瞻 IDENT '(' 类型关键字 ')' —— 类型后置判据，不改词法状态。
+ * 注意不能把 name(type) 交给 parse_expression(): parse_primary 会把它当赋值起点。 */
+static int io_peek_var_suffix(void) {
+    SrcState saved = save_src_state();
+    Token id = get_token();
+    int ok = 0;
+    if (id.type == TOK_IDENT && peek_type() == TOK_LPAREN) {
+        get_token();
+        ok = io_is_type_kw(peek_type());
+    }
+    restore_src_state(saved);
+    return ok;
+}
+
+static void io_push(IOChain *io, IOItem it) {
+    if (io->count >= io->cap) {
+        int old = io->cap;
+        io->cap *= 2;
+        io->items = arena_grow(&g_arena, io->items,
+                               old * sizeof(io->items[0]), io->cap * sizeof(io->items[0]));
+    }
+    io->items[io->count++] = it;
+}
+
+/* var_only=1: 流入侧 (in/readfile/https_*)，项必须是 name(type) 类型化变量。
+ * 长链不限项数 (动态扩容); 箭头方向严格，错箭头统一 E1078。 */
+static void parse_io_chain(Stmt *s, TokenType arrow, int var_only) {
+    IOChain *io = &s->u.io;
+    io->cap = MAX_PARAMS;
+    io->items = arena_alloc(&g_arena, io->cap * sizeof(io->items[0]));
+    io->count = 0;
+    const char *aname = (arrow == TOK_ARROW_L) ? "<==" : "==>";
+    if (peek_type() == arrow) get_token();
+    else err_at(s->line, s->col, 1078,
+                "I/O 语句要用 %s 呀, 别的方向编译器小姐一概不认", aname);
+    for (;;) {
+        Token n = peek_token();
+        if (n.type == TOK_DOT) break;
+        IOItem it;
+        memset(&it, 0, sizeof(it));
+        if (n.type == TOK_STRING) {
+            get_token();
+            if (var_only)
+                err_at(s->line, s->col, 1078,
+                       "流入侧 (in/readfile/https_*) 只接受 name(type) 变量, 不收字面量");
+            it.kind = OUT_STRING;
+            it.str = arena_strdup(&g_arena, n.text);
+        } else if (n.type == TOK_NEXT) {
+            get_token();
+            if (arrow != TOK_ARROW_R)
+                err_at(s->line, s->col, 1078,
+                       "next 是输出换行控制项, 只能出现在 ==> 链里");
+            it.kind = OUT_NEXT;
+        } else if (io_peek_var_suffix()) {
+            Token id = get_token();
+            TypeSpec ts = parse_optional_type_suffix();
+            it.kind = OUT_VAR;
+            it.str = arena_strdup(&g_arena, id.text);
+            it.ts = ts;
+            /* 同时造 EXPR_IDENT, 让遍历/生成层复用既有表达式路径 */
+            it.expr = new_expr(EXPR_IDENT);
+            it.expr->u.ident.name = arena_strdup(&g_arena, id.text);
+            it.expr->u.ident.explicit_type = ts;
+        } else {
+            Expr *e = parse_expression();
+            if (var_only)
+                err_at(s->line, s->col, 1078,
+                       "流入侧 (in/readfile/https_*) 只接受 name(type) 变量, 后缀别漏了");
+            else if (e && e->type == EXPR_IDENT)
+                err_at(s->line, s->col, 1078,
+                       "I/O 项 '%s' 少了类型后置, 要写成 name(type) 编译器小姐才认",
+                       e->u.ident.name);
+            it.kind = OUT_EXPR;
+            it.expr = e;
+        }
+        io_push(io, it);
+        TokenType sep = peek_type();
+        if (sep == arrow) get_token();
+        else if (sep == TOK_ARROW_L || sep == TOK_ARROW_R ||
+                 sep == TOK_ARROW_S || sep == TOK_ARROW_W)
+            err_at(s->line, s->col, 1078,
+                   "I/O 链只能用 %s 串联, 别的箭头编译器小姐一概不认", aname);
+        else break;
+    }
+    expect(TOK_DOT);
+}
+
 static Stmt *parse_statement(void) {
     Token tok = peek_token();
 
@@ -1872,43 +1978,7 @@ static Stmt *parse_statement(void) {
         case TOK_OUT: {
             get_token();
             Stmt *s = new_stmt(STMT_OUT);
-            int cap = MAX_PARAMS;
-            s->u.out.items = arena_alloc(&g_arena, cap * sizeof(s->u.out.items[0]));
-            s->u.out.count = 0;
-            /* 消费 out 后的第一个箭头（强制 ==>） */
-            TokenType first_arrow = peek_type();
-            if (first_arrow == TOK_ARROW_R) get_token();  /* 只接受 ==> */
-            else lex_error("out 要用 ==> 呀, 别的方向编译器小姐一概不认");
-            while (1) {
-                Token n = peek_token();
-                if (n.type == TOK_DOT) break;
-                if (s->u.out.count >= cap) {
-                    int old_cap = cap;
-                    cap *= 2;
-                    s->u.out.items = arena_grow(&g_arena, s->u.out.items,
-                        old_cap * sizeof(s->u.out.items[0]), cap * sizeof(s->u.out.items[0]));
-                }
-                if (n.type == TOK_STRING) {
-                    get_token();
-                    s->u.out.items[s->u.out.count].kind = OUT_STRING;
-                    s->u.out.items[s->u.out.count].str = arena_strdup(&g_arena, n.text);
-                    s->u.out.count++;
-                } else if (n.type == TOK_NEXT) {
-                    get_token();
-                    s->u.out.items[s->u.out.count].kind = OUT_NEXT;
-                    s->u.out.count++;
-                } else {
-                    Expr *e = parse_expression();
-                    s->u.out.items[s->u.out.count].kind = OUT_EXPR;
-                    s->u.out.items[s->u.out.count].expr = e;
-                    s->u.out.count++;
-                }
-
-                TokenType sep = peek_type();
-                if (sep == TOK_ARROW_L || sep == TOK_ARROW_R || sep == TOK_ARROW_S || sep == TOK_ARROW_W) get_token();
-                else break;
-            }
-            expect(TOK_DOT);
+            parse_io_chain(s, TOK_ARROW_R, 0);
             return s;
         }
 
@@ -1917,12 +1987,8 @@ static Stmt *parse_statement(void) {
             Stmt *s = new_stmt(STMT_READFILE);
             Token p = get_token();
             if (p.type != TOK_STRING) lex_error("readfile 得给个路径字符串, 编译器小姐又不会读心术");
-            s->u.readfile.path = arena_strdup(&g_arena, p.text);
-            expect(TOK_ARROW_L);   /* readfile 强制 <== */
-            Token v = get_token();
-            if (v.type != TOK_IDENT) lex_error("readfile 读出来的东西往哪塞? 给个变量名, 编译器小姐好交差");
-            s->u.readfile.var = arena_strdup(&g_arena, v.text);
-            expect(TOK_DOT);
+            s->u.io.arg = arena_strdup(&g_arena, p.text);
+            parse_io_chain(s, TOK_ARROW_L, 1);
             return s;
         }
 
@@ -1931,11 +1997,8 @@ static Stmt *parse_statement(void) {
             Stmt *s = new_stmt(STMT_WRITEFILE);
             Token p = get_token();
             if (p.type != TOK_STRING) lex_error("writefile 得给个路径字符串, 编译器小姐不知道往哪下笔");
-            s->u.writefile.path = arena_strdup(&g_arena, p.text);
-            expect(TOK_ARROW_R);   /* writefile 强制 ==> */
-            Expr *val = parse_expression();
-            s->u.writefile.value = val;
-            expect(TOK_DOT);
+            s->u.io.arg = arena_strdup(&g_arena, p.text);
+            parse_io_chain(s, TOK_ARROW_R, 0);
             return s;
         }
 
@@ -1946,12 +2009,8 @@ static Stmt *parse_statement(void) {
             Stmt *s = new_stmt(is_post ? STMT_HTTPS_POST : STMT_HTTPS_GET);
             Token u = get_token();
             if (u.type != TOK_STRING) lex_error("https_get/https_post 得给个 URL 字符串, 编译器小姐不知道往哪连");
-            s->u.https_req.url = arena_strdup(&g_arena, u.text);
-            expect(TOK_ARROW_L);   /* 强制 <== */
-            Token v = get_token();
-            if (v.type != TOK_IDENT) lex_error("https_get/https_post 数据往哪塞? 给个变量名, 编译器小姐好交差");
-            s->u.https_req.var = arena_strdup(&g_arena, v.text);
-            expect(TOK_DOT);
+            s->u.io.arg = arena_strdup(&g_arena, u.text);
+            parse_io_chain(s, TOK_ARROW_L, 1);
             return s;
         }
 
@@ -2027,14 +2086,8 @@ static Stmt *parse_statement(void) {
 
         case TOK_IN: {
             get_token();
-            TokenType arrow = peek_type();
-            if (arrow == TOK_ARROW_L) get_token();  /* 只接受 <== */
-            else lex_error("in 要用 <== 呀, 别的箭头编译器小姐一口回绝");
-            Token v = get_token();
-            if (v.type != TOK_IDENT) lex_error("in 进来的东西放哪? 给个变量名, 编译器小姐才接得住");
             Stmt *s = new_stmt(STMT_IN);
-            s->u.in.var = arena_strdup(&g_arena, v.text);
-            expect(TOK_DOT);
+            parse_io_chain(s, TOK_ARROW_L, 1);
             return s;
         }
 
@@ -3077,9 +3130,9 @@ static void module_prefix_exprs_in_stmt(Stmt *s, const char *prefix) {
         module_prefix_expr(s->u.assign.value, prefix);
         break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++)
-            if (s->u.out.items[i].expr)
-                module_prefix_expr(s->u.out.items[i].expr, prefix);
+        for (int i = 0; i < s->u.io.count; i++)
+            if (s->u.io.items[i].expr)
+                module_prefix_expr(s->u.io.items[i].expr, prefix);
         break;
     case STMT_IF:
         if (s->u.iff.cond)
@@ -3333,11 +3386,15 @@ static void alias_rewrite_stmt(Stmt *s) {
     case STMT_FIELD_ASSIGN:      alias_rewrite_expr(s->u.field_assign.value); break;
     case STMT_RETURN:            alias_rewrite_expr(s->u.ret.value); break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++)
-            if (s->u.out.items[i].kind == OUT_EXPR)
-                alias_rewrite_expr(s->u.out.items[i].expr);
+        for (int i = 0; i < s->u.io.count; i++)
+            if (io_has_expr(&s->u.io.items[i]))
+                alias_rewrite_expr(s->u.io.items[i].expr);
         break;
-    case STMT_WRITEFILE:         alias_rewrite_expr(s->u.writefile.value); break;
+    case STMT_WRITEFILE:
+        for (int i = 0; i < s->u.io.count; i++)
+            if (io_has_expr(&s->u.io.items[i]))
+                alias_rewrite_expr(s->u.io.items[i].expr);
+        break;
     case STMT_IF:                alias_rewrite_expr(s->u.iff.cond);
                                  alias_rewrite_block(s->u.iff.body);
                                  alias_rewrite_block(s->u.iff.else_body); break;
@@ -3655,9 +3712,9 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
             break;
         }
         case STMT_OUT:
-            for (int i = 0; i < s->u.out.count; i++)
-                if (s->u.out.items[i].kind == OUT_EXPR)
-                    scope_check_expr(s->u.out.items[i].expr, vars, nvars);
+            for (int i = 0; i < s->u.io.count; i++)
+                if (io_has_expr(&s->u.io.items[i]))
+                    scope_check_expr(s->u.io.items[i].expr, vars, nvars);
             break;
         case STMT_IF:
             scope_check_expr(s->u.iff.cond, vars, nvars);
@@ -3684,7 +3741,9 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
             scope_check_body(s->u.block.body, vars, nvars);
             break;
         case STMT_WRITEFILE:
-            scope_check_expr(s->u.writefile.value, vars, nvars);
+            for (int i = 0; i < s->u.io.count; i++)
+                if (io_has_expr(&s->u.io.items[i]))
+                    scope_check_expr(s->u.io.items[i].expr, vars, nvars);
             break;
         default:
             break;
@@ -3905,6 +3964,24 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
     return e->value_type;
 }
 
+/* P0.5: 6 类 I/O 语句统一的推断 + 类型后置校验。
+ * 规定: name(type) 必须按 (name, type) 命中 create 过的槽, 否则 E1078;
+ * OUT_VAR 项的 EXPR_IDENT 也走 infer_expr, 让生成层拿到 value_type。 */
+static void infer_io_chain(Stmt *s, Scope *sc, FuncTable *ft) {
+    for (int i = 0; i < s->u.io.count; i++) {
+        IOItem *it = &s->u.io.items[i];
+        if (!io_has_expr(it)) continue;
+        if (it->kind == OUT_VAR) {
+            SymEntry *v = scope_lookup(sc, it->str, it->ts.type);
+            if (!v)
+                err_at(s->line, s->col, 1078,
+                       "I/O 项 '%s' 的类型后置与 create 声明对不上 (或未声明), 编译器小姐不认",
+                       it->str);
+        }
+        infer_expr(it->expr, sc, ft);
+    }
+}
+
 static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft);
 
 static void infer_block(Stmt *blk, Scope *sc, FuncTable *ft) {
@@ -4018,9 +4095,9 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         if (s->u.ret.value) infer_expr(s->u.ret.value, sc, ft);
         break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++)
-            if (s->u.out.items[i].kind == OUT_EXPR)
-                infer_expr(s->u.out.items[i].expr, sc, ft);
+        for (int i = 0; i < s->u.io.count; i++)
+            if (io_has_expr(&s->u.io.items[i]))
+                infer_expr(s->u.io.items[i].expr, sc, ft);
         break;
     case STMT_IF:
         infer_expr(s->u.iff.cond, sc, ft);
@@ -4063,24 +4140,10 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         break;
     }
     case STMT_HTTPS_GET:
-    case STMT_HTTPS_POST: {
-        SymEntry *v = scope_lookup(sc, s->u.https_req.var, TYPE_UNKNOWN);
-        if (!v) {
-            scope_add(sc, s->u.https_req.var, TYPE_TXT);
-        } else if (v->type == TYPE_UNKNOWN || v->type == 0) {
-            v->type = TYPE_TXT;
-        }
+    case STMT_HTTPS_POST:
+    case STMT_READFILE:
+        infer_io_chain(s, sc, ft);
         break;
-    }
-    case STMT_READFILE: {
-        SymEntry *v = scope_lookup(sc, s->u.readfile.var, TYPE_UNKNOWN);
-        if (!v) {
-            scope_add(sc, s->u.readfile.var, TYPE_TXT);
-        } else if (v->type == TYPE_UNKNOWN || v->type == 0) {
-            v->type = TYPE_TXT;
-        }
-        break;
-    }
     case STMT_ATOMIC:
         /* 原子/自旋锁首参必须是"地址": 推断后按类型检查, 不再一刀切只看 & 语法 */
         infer_expr(s->u.atomic.ptr, sc, ft);
@@ -4099,18 +4162,11 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         }
         break;
     case STMT_WRITEFILE:
-        infer_expr(s->u.writefile.value, sc, ft);
+        infer_io_chain(s, sc, ft);
         break;
-    case STMT_IN: {
-        SymEntry *v = scope_lookup(sc, s->u.in.var, TYPE_UNKNOWN);
-        if (!v) {
-            scope_add(sc, s->u.in.var, TYPE_TXT);
-        } else if (v->type == TYPE_UNKNOWN) {
-            /* 保留已声明类型: int 变量按整数读入, txt 变量按整行读入 */
-            v->type = TYPE_TXT;
-        }
+    case STMT_IN:
+        infer_io_chain(s, sc, ft);
         break;
-    }
     case STMT_BREAK:
     case STMT_CONTINUE:
     case STMT_STRUCT:
@@ -4321,9 +4377,9 @@ static void fold_stmt(Stmt *s) {
         if (s->u.ret.value) s->u.ret.value = fold_expr(s->u.ret.value);
         break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++)
-            if (s->u.out.items[i].kind == OUT_EXPR)
-                s->u.out.items[i].expr = fold_expr(s->u.out.items[i].expr);
+        for (int i = 0; i < s->u.io.count; i++)
+            if (io_has_expr(&s->u.io.items[i]))
+                s->u.io.items[i].expr = fold_expr(s->u.io.items[i].expr);
         break;
     case STMT_IF:
         s->u.iff.cond = fold_expr(s->u.iff.cond);
@@ -5609,17 +5665,17 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         /* remember/forget/clean: 无操作 */
         break;
     case STMT_OUT: {
-        for (int i = 0; i < s->u.out.count; i++) {
-            if (s->u.out.items[i].kind == OUT_STRING) {
-                int sid = ir_get_string(g, s->u.out.items[i].str);
+        for (int i = 0; i < s->u.io.count; i++) {
+            if (s->u.io.items[i].kind == OUT_STRING) {
+                int sid = ir_get_string(g, s->u.io.items[i].str);
                 char gep[256];
                 ir_str_gep(g, sid, gep, sizeof(gep));
                 ir_emit_dbg(g, line, "call void @maz_print_str(i8* %s)", gep);
-            } else if (s->u.out.items[i].kind == OUT_NEXT) {
+            } else if (s->u.io.items[i].kind == OUT_NEXT) {
                 ir_emit_dbg(g, line, "call void @maz_println()");
             } else {
                 /* OUT_EXPR */
-                Expr *ex = s->u.out.items[i].expr;
+                Expr *ex = s->u.io.items[i].expr;
                 IRVal val = ir_gen_expr(g, ex);
                 VarType vt = ex->value_type;
                 if (vt == TYPE_DOUBLE) {
@@ -5644,48 +5700,85 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         break;
     }
     case STMT_READFILE: {
-        int sid = ir_get_string(g, s->u.readfile.path);
+        int sid = ir_get_string(g, s->u.io.arg);
         char gep[256];
         ir_str_gep(g, sid, gep, sizeof(gep));
         int reg = ir_newreg(g);
         ir_emit_dbg(g, line, "%%r%d = call i8* @maz_readfile(i8* %s)", reg, gep);
-        SymEntry *v = scope_lookup(g->scope, s->u.readfile.var, TYPE_UNKNOWN);
-        if (!v) {
-            v = scope_add(g->scope, s->u.readfile.var, TYPE_TXT);
+        /* 长链语义: 同一份读入内容依次赋给链上每个变量 (后续项 dup) */
+        int first = 1;
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(g->scope, it->str, it->ts.type);
+            if (!v) v = scope_add(g->scope, it->str, TYPE_TXT);
+            int srcreg = reg;
+            if (!first) {
+                int dr = ir_newreg(g);
+                ir_emit_nd(g, "%%r%d = call i8* @maz_str_dup(i8* %%r%d)", dr, reg);
+                srcreg = dr;
+            }
+            if ((v->type == TYPE_TXT || v->type == TYPE_DOCX)) {
+                if (v->alloca_reg < 0) {
+                    v->alloca_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
+                }
+                ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", srcreg, v->alloca_reg);
+            } else {
+                int ar = ir_newreg(g);
+                ir_emit_dbg(g, line, "%%r%d = call i32 @maz_atoi(i8* %%r%d)", ar, srcreg);
+                if (v->alloca_reg < 0) {
+                    v->alloca_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%v%d = alloca i32", v->alloca_reg);
+                }
+                ir_emit_nd(g, "store i32 %%r%d, i32* %%v%d", ar, v->alloca_reg);
+            }
+            first = 0;
         }
-        if (v->alloca_reg < 0) {
-            v->alloca_reg = ir_newreg(g);
-            ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
-        }
-        ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
         break;
     }
     case STMT_WRITEFILE: {
-        int sid = ir_get_string(g, s->u.writefile.path);
+        int sid = ir_get_string(g, s->u.io.arg);
         char gep[256];
         ir_str_gep(g, sid, gep, sizeof(gep));
-        IRVal val = ir_gen_expr(g, s->u.writefile.value);
-        if (val.type != TYPE_TXT && val.type != TYPE_DOCX) {
-            int sreg = ir_newreg(g);
-            if (val.type == TYPE_DOUBLE)
-                ir_emit_nd(g, "%%r%d = call i8* @maz_dtos(double %s)", sreg, val.str);
-            else if (val.type == TYPE_LONG_LONG)
-                ir_emit_nd(g, "%%r%d = call i8* @maz_ltos(i64 %s)", sreg, val.str);
-            else
-                ir_emit_nd(g, "%%r%d = call i8* @maz_itos(i32 %s)", sreg, val.str);
-            snprintf(val.str, sizeof(val.str), "%%r%d", sreg);
+        /* 链首截断: maz_writefile(path, NULL) */
+        ir_emit_dbg(g, line, "call void @maz_writefile(i8* %s, i8* null)", gep);
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            char vbuf[64];
+            if (it->kind == OUT_NEXT) {
+                int nsid = ir_get_string(g, "\n");
+                ir_str_gep(g, nsid, vbuf, sizeof(vbuf));
+            } else if (it->kind == OUT_STRING) {
+                int ssid = ir_get_string(g, it->str);
+                ir_str_gep(g, ssid, vbuf, sizeof(vbuf));
+            } else {
+                if (!io_has_expr(it)) continue;
+                Expr *ex = it->expr;
+                IRVal val = ir_gen_expr(g, ex);
+                if (val.type != TYPE_TXT && val.type != TYPE_DOCX) {
+                    int sreg = ir_newreg(g);
+                    if (val.type == TYPE_DOUBLE)
+                        ir_emit_nd(g, "%%r%d = call i8* @maz_dtos(double %s)", sreg, val.str);
+                    else if (val.type == TYPE_LONG_LONG)
+                        ir_emit_nd(g, "%%r%d = call i8* @maz_ltos(i64 %s)", sreg, val.str);
+                    else
+                        ir_emit_nd(g, "%%r%d = call i8* @maz_itos(i32 %s)", sreg, val.str);
+                    snprintf(val.str, sizeof(val.str), "%%r%d", sreg);
+                }
+                snprintf(vbuf, sizeof(vbuf), "%s", val.str);
+            }
+            ir_emit_dbg(g, line, "call void @maz_writefile(i8* %s, i8* %s)", gep, vbuf);
         }
-        ir_emit_dbg(g, line, "call void @maz_writefile(i8* %s, i8* %s)", gep, val.str);
         break;
     }
     case STMT_HTTPS_GET:
     case STMT_HTTPS_POST: {
-        int sid = ir_get_string(g, s->u.https_req.url);
+        int sid = ir_get_string(g, s->u.io.arg);
         char gep[256];
         ir_str_gep(g, sid, gep, sizeof(gep));
         int reg = ir_newreg(g);
         const char *func = (s->type == STMT_HTTPS_POST) ? "maz_https_post" : "maz_https_get";
-        /* POST 请求暂时传空 body */
         if (s->type == STMT_HTTPS_POST) {
             int empty_sid = ir_get_string(g, "");
             char empty_gep[256];
@@ -5694,42 +5787,52 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         } else {
             ir_emit_dbg(g, line, "%%r%d = call i8* @%s(i8* %s)", reg, func, gep);
         }
-        SymEntry *v = scope_lookup(g->scope, s->u.https_req.var, TYPE_UNKNOWN);
-        if (!v) {
-            v = scope_add(g->scope, s->u.https_req.var, TYPE_TXT);
-        }
-        if (v->alloca_reg < 0) {
-            v->alloca_reg = ir_newreg(g);
-            ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
-        }
-        ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
-        break;
-    }
-    case STMT_IN: {
-        SymEntry *v = scope_lookup(g->scope, s->u.in.var, TYPE_UNKNOWN);
-        VarType vt = v ? v->type : TYPE_INT;
-        if (vt == TYPE_TXT || vt == TYPE_DOCX) {
-            int reg = ir_newreg(g);
-            ir_emit_dbg(g, line, "%%r%d = call i8* @maz_scan_str()", reg);
-            if (!v) {
-                v = scope_add(g->scope, s->u.in.var, TYPE_TXT);
+        int first = 1;
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(g->scope, it->str, it->ts.type);
+            if (!v) v = scope_add(g->scope, it->str, TYPE_TXT);
+            int srcreg = reg;
+            if (!first) {
+                int dr = ir_newreg(g);
+                ir_emit_nd(g, "%%r%d = call i8* @maz_str_dup(i8* %%r%d)", dr, reg);
+                srcreg = dr;
             }
             if (v->alloca_reg < 0) {
                 v->alloca_reg = ir_newreg(g);
                 ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
             }
-            ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
-        } else {
-            int reg = ir_newreg(g);
-            ir_emit_dbg(g, line, "%%r%d = call i32 @maz_scan_int()", reg);
-            if (!v) {
-                v = scope_add(g->scope, s->u.in.var, TYPE_INT);
+            ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", srcreg, v->alloca_reg);
+            first = 0;
+        }
+        break;
+    }
+    case STMT_IN: {
+        /* 长链: 每个 <== 项各读一次, 按类型选 scan_str/scan_int */
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(g->scope, it->str, it->ts.type);
+            if (!v) v = scope_add(g->scope, it->str, it->ts.type);
+            VarType vt = v->type;
+            if (vt == TYPE_TXT || vt == TYPE_DOCX) {
+                int reg = ir_newreg(g);
+                ir_emit_dbg(g, line, "%%r%d = call i8* @maz_scan_str()", reg);
+                if (v->alloca_reg < 0) {
+                    v->alloca_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
+                }
+                ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", reg, v->alloca_reg);
+            } else {
+                int reg = ir_newreg(g);
+                ir_emit_dbg(g, line, "%%r%d = call i32 @maz_scan_int()", reg);
+                if (v->alloca_reg < 0) {
+                    v->alloca_reg = ir_newreg(g);
+                    ir_emit_nd(g, "%%v%d = alloca i32", v->alloca_reg);
+                }
+                ir_emit_nd(g, "store i32 %%r%d, i32* %%v%d", reg, v->alloca_reg);
             }
-            if (v->alloca_reg < 0) {
-                v->alloca_reg = ir_newreg(g);
-                ir_emit_nd(g, "%%v%d = alloca i32", v->alloca_reg);
-            }
-            ir_emit_nd(g, "store i32 %%r%d, i32* %%v%d", reg, v->alloca_reg);
         }
         break;
     }
@@ -7236,23 +7339,28 @@ static void c_collect_strings_stmt(Stmt *s) {
         if (s->u.ret.value) c_collect_strings_expr(s->u.ret.value);
         break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++) {
-            if (s->u.out.items[i].kind == OUT_STRING)
-                c_get_string(s->u.out.items[i].str);
-            else if (s->u.out.items[i].kind == OUT_EXPR)
-                c_collect_strings_expr(s->u.out.items[i].expr);
+        for (int i = 0; i < s->u.io.count; i++) {
+            if (s->u.io.items[i].kind == OUT_STRING)
+                c_get_string(s->u.io.items[i].str);
+            else if (io_has_expr(&s->u.io.items[i]))
+                c_collect_strings_expr(s->u.io.items[i].expr);
         }
         break;
     case STMT_READFILE:
-        c_get_string(s->u.readfile.path);
+        c_get_string(s->u.io.arg);
         break;
     case STMT_WRITEFILE:
-        c_get_string(s->u.writefile.path);
-        c_collect_strings_expr(s->u.writefile.value);
+        c_get_string(s->u.io.arg);
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind == OUT_STRING) c_get_string(it->str);
+            else if (it->kind == OUT_NEXT) c_get_string("\n");
+            else if (io_has_expr(it)) c_collect_strings_expr(it->expr);
+        }
         break;
     case STMT_HTTPS_GET:
     case STMT_HTTPS_POST:
-        c_get_string(s->u.https_req.url);
+        c_get_string(s->u.io.arg);
         break;
     case STMT_IF:
         c_collect_strings_expr(s->u.iff.cond);
@@ -7726,14 +7834,14 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         }
         break;
     case STMT_OUT:
-        for (int i = 0; i < s->u.out.count; i++) {
-            if (s->u.out.items[i].kind == OUT_STRING) {
-                int sid = c_get_string(s->u.out.items[i].str);
+        for (int i = 0; i < s->u.io.count; i++) {
+            if (s->u.io.items[i].kind == OUT_STRING) {
+                int sid = c_get_string(s->u.io.items[i].str);
                 fprintf(out, "maz_print_str(__maz_cstr_%d);\n", sid);
-            } else if (s->u.out.items[i].kind == OUT_NEXT) {
+            } else if (s->u.io.items[i].kind == OUT_NEXT) {
                 fprintf(out, "maz_println();\n");
             } else {
-                Expr *ex = s->u.out.items[i].expr;
+                Expr *ex = s->u.io.items[i].expr;
                 VarType vt = ex->value_type;
                 const char *fn = "maz_print_int";
                 if (vt == TYPE_DOUBLE) fn = "maz_print_double";
@@ -7819,47 +7927,91 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         fprintf(out, "__maz_label_%s:;\n", s->u.jump.name);
         break;
     case STMT_IN: {
-        SymEntry *v = scope_lookup(sc, s->u.in.var, TYPE_UNKNOWN);
-        VarType vt = v ? v->type : TYPE_INT;
-        if (vt == TYPE_TXT || vt == TYPE_DOCX)
-            fprintf(out, "%s = maz_scan_str();\n", c_var_name(s->u.in.var, vt));
-        else
-            fprintf(out, "%s = maz_scan_int();\n", c_var_name(s->u.in.var, vt));
+        /* 长链: 每个 <== 项各读一次, 按类型选 scan_str/scan_int */
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
+            VarType vt = v ? v->type : TYPE_INT;
+            if (vt == TYPE_TXT || vt == TYPE_DOCX)
+                fprintf(out, "%s = maz_scan_str();\n", c_var_name(it->str, vt));
+            else
+                fprintf(out, "%s = maz_scan_int();\n", c_var_name(it->str, vt));
+        }
         break;
     }
     case STMT_READFILE: {
-        int sid = c_get_string(s->u.readfile.path);
-        SymEntry *v = scope_lookup(sc, s->u.readfile.var, TYPE_UNKNOWN);
-        VarType vt = v ? v->type : TYPE_TXT;
-        fprintf(out, "%s = maz_readfile(__maz_cstr_%d);\n", c_var_name(s->u.readfile.var, vt), sid);
+        int sid = c_get_string(s->u.io.arg);
+        /* 长链语义: 同一份读入内容依次赋给链上每个变量 (首项接管, 其余 dup) */
+        fprintf(out, "{ char *__maz_io_rd = maz_readfile(__maz_cstr_%d);\n", sid);
+        int first = 1;
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
+            VarType vt = v ? v->type : TYPE_TXT;
+            const char *src = first ? "__maz_io_rd" : "maz_str_dup(__maz_io_rd)";
+            if (vt == TYPE_TXT || vt == TYPE_DOCX)
+                fprintf(out, "%s = %s;\n", c_var_name(it->str, vt), src);
+            else
+                fprintf(out, "%s = maz_atoi(%s);\n", c_var_name(it->str, vt), src);
+            first = 0;
+        }
+        fprintf(out, "}\n");
         break;
     }
     case STMT_WRITEFILE: {
-        int sid = c_get_string(s->u.writefile.path);
-        fprintf(out, "maz_writefile(__maz_cstr_%d, ", sid);
-        c_gen_expr(out, s->u.writefile.value, sc);
-        fprintf(out, ");\n");
+        int sid = c_get_string(s->u.io.arg);
+        /* maz_writefile(path, NULL) 截断; 之后每项追加写, 即"依次写入各项" */
+        fprintf(out, "maz_writefile(__maz_cstr_%d, NULL);\n", sid);
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind == OUT_NEXT) {
+                fprintf(out, "maz_writefile(__maz_cstr_%d, \"\\n\");\n", sid);
+                continue;
+            }
+            if (it->kind == OUT_STRING) {
+                int ssid = c_get_string(it->str);
+                fprintf(out, "maz_writefile(__maz_cstr_%d, __maz_cstr_%d);\n", sid, ssid);
+                continue;
+            }
+            if (it->kind != OUT_VAR) continue;
+            Expr *ex = it->expr;
+            VarType vt = ex->value_type;
+            fprintf(out, "maz_writefile(__maz_cstr_%d, ", sid);
+            if (vt == TYPE_DOUBLE) { fprintf(out, "maz_dtos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
+            else if (vt == TYPE_LONG_LONG) { fprintf(out, "maz_ltos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
+            else if (vt == TYPE_TXT || vt == TYPE_DOCX) { c_gen_expr(out, ex, sc); }
+            else { fprintf(out, "maz_itos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
+            fprintf(out, ");\n");
+        }
         break;
     }
     case STMT_HTTPS_GET:
     case STMT_HTTPS_POST: {
-        int sid = c_get_string(s->u.https_req.url);
+        int sid = c_get_string(s->u.io.arg);
         const char *func = (s->type == STMT_HTTPS_POST) ? "maz_https_post" : "maz_https_get";
-        /* 查找或创建变量，确保正确声明 */
-        SymEntry *v = scope_lookup(sc, s->u.https_req.var, TYPE_UNKNOWN);
-        VarType vt = v ? v->type : TYPE_TXT;
-        if (!v || v->alloca_reg < 0) {
-            if (!v) v = scope_add(sc, s->u.https_req.var, vt);
-            v->alloca_reg = 1;
-            fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(s->u.https_req.var, vt));
-        } else {
-            fprintf(out, "%s = ", c_var_name(s->u.https_req.var, vt));
-        }
-        fprintf(out, "%s(__maz_cstr_%d", func, sid);
-        if (s->type == STMT_HTTPS_POST) {
-            fprintf(out, ", \"\"");
-        }
+        /* 一次请求, 依次赋给链上每个变量 */
+        fprintf(out, "{ char *__maz_io_http = %s(__maz_cstr_%d", func, sid);
+        if (s->type == STMT_HTTPS_POST) fprintf(out, ", \"\"");
         fprintf(out, ");\n");
+        int first = 1;
+        for (int i = 0; i < s->u.io.count; i++) {
+            IOItem *it = &s->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
+            VarType vt = v ? v->type : TYPE_TXT;
+            if (!v || v->alloca_reg < 0) {
+                if (!v) v = scope_add(sc, it->str, vt);
+                v->alloca_reg = 1;
+                fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(it->str, vt));
+            } else {
+                fprintf(out, "%s = ", c_var_name(it->str, vt));
+            }
+            fprintf(out, "%s;\n", first ? "__maz_io_http" : "maz_str_dup(__maz_io_http)");
+            first = 0;
+        }
+        fprintf(out, "}\n");
         break;
     }
     case STMT_KILL: {

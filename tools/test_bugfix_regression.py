@@ -44,7 +44,7 @@ A3_BAD = '''main {
   a(int) <== 1.
   atomic_add(a, 2).
   mb.
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 '''
 A3_GOOD = '''main {
@@ -54,7 +54,7 @@ A3_GOOD = '''main {
   mb.
   spin_lock(&mylock).
   spin_unlock(&mylock).
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 '''
 A4 = '''main {
@@ -96,7 +96,7 @@ A3_TYPED = '''main {
   atomic_add(&a, 2).
   atomic_add(&c, 1).
   mb.
-  out ==> a ==> next.
+  out ==> a(long) ==> next.
 }
 '''
 A3_PTR = '''main {
@@ -105,7 +105,7 @@ A3_PTR = '''main {
   p(int*) <== &a.
   atomic_add(p, 2).
   mb.
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 '''
 A4_EXPR = '''main {

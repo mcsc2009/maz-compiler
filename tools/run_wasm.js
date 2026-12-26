@@ -45,8 +45,10 @@ const imports = { env: {
   },
   writefile: (pp, pl, vp, vl) => {
     const path = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
+    /* P0.5 writefile 长链: vl==-1 表示链首截断, 其余调用追加 (依次写入各项) */
+    if (vl === -1n) { fs.writeFileSync(path, Buffer.alloc(0)); return; }
     const val = Buffer.from(mem.buffer, Number(vp), Number(vl));
-    fs.writeFileSync(path, val);
+    fs.appendFileSync(path, val);
   },
   itoa: (v, bp, cap) => BigInt(writeStr(bp, String(BigInt.asIntN(64, v)))),
   ftoa: (v, bp, cap) => BigInt(writeStr(bp, String(v))),

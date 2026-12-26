@@ -718,8 +718,11 @@ char* maz_readfile(const char *path) {
     return buf ? maz_track(buf) : maz_track(strdup(""));
 }
 
+/* P0.5 长链 writefile: val==NULL 表示截断文件 (链首调用),
+ * 其余调用以 "ab" 追加, 使 "==> a ==> b." 依次写入各项且与 out 一致。
+ * 单项用法由生成层先发一次 NULL 截断, 对外仍是覆盖写语义。 */
 void maz_writefile(const char *path, const char *val) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(path, val ? "ab" : "wb");
     if (!f) return;
     if (val) fwrite(val, 1, strlen(val), f);
     fclose(f);

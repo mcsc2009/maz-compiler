@@ -24,13 +24,13 @@ HELLO = """main {
 UNDECLARED = """main {
   create a(int).
   a(int) <== undefined_var + 1.
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 """
 DUP = """main {
   create a(int), a(int).
   a(int) <== 1.
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 """
 BORROW_CONFLICT = """main {
@@ -40,12 +40,12 @@ BORROW_CONFLICT = """main {
   borrow_mut(a).
   drop(a).
   drop(a).
-  out ==> a ==> next.
+  out ==> a(int) ==> next.
 }
 """
 CONCAT = """main {
   create s(txt), i(int), n(int).
-  in <== n.
+  in <== n(int).
   s(txt) <== "a".
   i(int) <== 0.
   while (i < n) {

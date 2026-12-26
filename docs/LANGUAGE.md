@@ -95,17 +95,30 @@ out ==> "跳转到这里".
 
 ## 输入输出
 
-**输出**用 `out ==>`，多个输出项之间同样用 `==>` 连接（`<==` 仅用于赋值/输入）。`next` 表示换行：
+`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post` 六类语句共用一套
+「箭头 + 项链」语法，全局一致：
+
+- **变量项一律带类型后置**，写成 `name(type)`，如 `out ==> a(int).`、`in <== n(int).`；
+  字符串/数字字面量与一般表达式（如 `arr[0]`、`p.x`、`a + b`）照旧作项，不带后缀。
+- **方向严格**：流入侧（`in` / `readfile` / `https_*`）只接受 `<==`，
+  流出侧（`out` / `writefile`）只接受 `==>`，链内不混用其他箭头。
+- **链可以很长**，不限项数，用同一种箭头串联；`readfile` / `https_*` 的长链是
+  同一份读入内容依次赋给链上每个变量，`writefile` 长链是依次写入各项（与 `out` 一致）。
+- **`next` 是唯一例外**：它只是告诉输出换行的控制项，不算类型、不带类型后置，
+  只出现在 `==>` 链里；每条语句仍以句点 `.` 结尾。
+- 路径/URL 字符串是语句自身的参数，不算 I/O 项。
+
+**输出**用 `out ==>`：
 
 ```text
 out ==> "结果: " ==> 42 ==> next.
 ```
 
-**输入**用 `in <==` 读取到变量：
+**输入**用 `in <==` 读取到类型化变量（长链按顺序各读一次）：
 
 ```text
-create n(int).
-in <== n.
+create n(int), m(long).
+in <== n(int) <== m(long).
 ```
 
 **文件读写**：
@@ -113,15 +126,15 @@ in <== n.
 ```text
 writefile "/tmp/out.txt" ==> "内容".
 create data(txt).
-readfile "/tmp/out.txt" <== data.
+readfile "/tmp/out.txt" <== data(txt).
 ```
 
 **HTTPS 请求**（需要 libcurl）：
 
 ```text
 create body(txt).
-https_get "https://example.com" <== body.
-https_post "https://example.com" <== body.
+https_get "https://example.com" <== body(txt).
+https_post "https://example.com" <== body(txt).
 ```
 
 ## 表达式与运算符
@@ -162,7 +175,7 @@ while (i < 3) {
 
 ```text
 for (i(int) <== 0, i < 3, i(int) <== i + 1) {
-    out ==> i.
+    out ==> i(int).
 }
 ```
 
@@ -296,10 +309,10 @@ function add(a(int), b(int)) -> int {
 main {
     create sum(int), i(int).
     sum(int) <== add(3, 4).
-    out ==> "sum = " ==> sum ==> next.
+    out ==> "sum = " ==> sum(int) ==> next.
 
     for (i(int) <== 0, i < 3, i(int) <== i + 1) {
-        out ==> i ==> next.
+        out ==> i(int) ==> next.
     }
 
     create arr(box(int)).
