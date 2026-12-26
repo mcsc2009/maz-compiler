@@ -899,6 +899,33 @@ int maz_foreign_parse_char(const char *s, int line, int col) {
     return (unsigned char)*p;
 }
 
+/* §9 运行期路径审计: 变量形式的路径编译期拿不到值, 前置 E1075 闸够不着,
+ * 因此在这里补一道等价闸, 绝不"用户随便输个路径就 exec 任意文件"。
+ * 危险字符表与编译器侧 path_is_safe 同源; 再查存在性/可执行性。 */
+#define MAZ_FOREIGN_DANGEROUS "|&;`$(){}[]<>!?*~'\"\\\n\r\t"
+static int maz_foreign_path_ok(const char *p, int need_exec) {
+    if (!p || !*p) return 0;
+    for (const char *c = p; *c; c++)
+        if (strchr(MAZ_FOREIGN_DANGEROUS, *c)) return 0;
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(p);
+    (void)need_exec;
+    return a != INVALID_FILE_ATTRIBUTES;
+#else
+    return access(p, need_exec ? X_OK : R_OK) == 0;
+#endif
+}
+
+static void maz_foreign_audit(const char *interp, const char *script,
+                              int line, int col) {
+    if (!maz_foreign_path_ok(interp, 1))
+        maz_foreign_fail(1075, line, col,
+                         "解释器路径 '%s' 不存在 / 不可执行 / 含危险字符", interp);
+    if (!maz_foreign_path_ok(script, 0))
+        maz_foreign_fail(1075, line, col,
+                         "脚本路径 '%s' 不存在 / 不可读 / 含危险字符", script);
+}
+
 /* ---- 动态字节缓冲 (读 stdout / stderr 用) ---- */
 typedef struct { char *p; size_t len, cap; } FRawBuf;
 static void fraw_init(FRawBuf *b) { b->p = NULL; b->len = 0; b->cap = 0; }
@@ -925,6 +952,7 @@ int maz_foreign_exec(const char *interp, const char *script, const char *input,
     *out_text = NULL;
     if (!interp || !script)
         maz_foreign_fail(1075, line, col, "解释器或脚本路径为空");
+    maz_foreign_audit(interp, script, line, col);
     size_t inlen = input ? strlen(input) : 0;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
@@ -1042,6 +1070,7 @@ int maz_foreign_exec(const char *interp, const char *script, const char *input,
     *out_text = NULL;
     if (!interp || !script)
         maz_foreign_fail(1075, line, col, "解释器或脚本路径为空");
+    maz_foreign_audit(interp, script, line, col);
     size_t inlen = input ? strlen(input) : 0;
     int ip[2] = {-1, -1}, op[2] = {-1, -1}, ep[2] = {-1, -1};
     FILE *tmpf = NULL;

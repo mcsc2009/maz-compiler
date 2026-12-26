@@ -80,11 +80,11 @@ main {
             w('t.txt', src)
             return run([mazc, '--allow-runtime', 't.txt', '-o', out, *extra])
 
-        def comp_run(src, out='z.out', extra=()):
+        def comp_run(src, out='z.out', extra=(), stdin=None):
             r = comp(src, out, extra)
             if r.returncode:
                 return r.returncode, '', r.stderr
-            e = run(['./' + out])
+            e = run(['./' + out], stdin=stdin)
             return e.returncode, e.stdout, e.stderr + r.stderr
 
         # ---------- B01 目标样例正常回填 ----------
@@ -360,6 +360,177 @@ print(1)
                   post='  out ==> a(int) ==> next.\n')
         rc, so, se = comp_run(src)
         check('D02 --allow-runtime 开启后正常', rc == 0 and so == '7\n', repr(so))
+
+        # ============================================================
+        # I 组: §9 运行期路径变量 (字面量/变量两种形式并存)
+        # ============================================================
+        def maz_var(ins, outs, interp_arg='address(txt)', script_arg='code(txt)',
+                    pre='', post='', create_extra=''):
+            blk = ''
+            if outs: blk += '    out ==> ' + ' ==> '.join(outs) + '.\n'
+            if ins:  blk += '    in <== ' + ' <== '.join(ins) + '.\n'
+            head = ('set Python <== ("%s").\n' % py) if interp_arg.startswith('"') else ''
+            setline = '' if interp_arg.startswith('"') else \
+                      '  set Python <== (%s).\n' % interp_arg
+            return '''%smain {
+  create address(txt), code(txt), a(int),a(long),a(double),user_in(long long)%s.
+%s%s  let Python run (%s){
+%s  }
+%s}
+''' % (head, (',' + create_extra) if create_extra else '', pre, setline,
+       script_arg, blk, post)
+
+        PROMPT_IN = '  out ==> "请输入您的Python解释器文件路径" ==> next.\n  in <== address(txt).\n'
+
+        # I01 字面量形式不回退 (与 P2 完全一致)
+        src = maz(['a(int)', 'a(long)', 'a(double)'], ['user_in(long long)'],
+                  post='  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.\n')
+        rc, so, se = comp_run(src)
+        check('I01 字面量硬编码形式仍正常', rc == 0 and so == '7,8,3.5\n', repr(so))
+
+        # I02 解释器路径变量 (用户原话样例)
+        src = maz_var(['a(int)', 'a(long)', 'a(double)'], ['user_in(long long)'],
+                      script_arg='"std.py"', pre=PROMPT_IN,
+                      post='  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.\n')
+        rc, so, se = comp_run(src, 'i02.out', stdin=py + '\n')
+        check('I02 解释器路径变量 (in <== address(txt))',
+              rc == 0 and '7,8,3.5\n' in so, repr(so) + se[-160:])
+
+        # I03 脚本路径变量
+        src = maz_var(['a(int)'], ['user_in(long long)'],
+                      interp_arg='"%s"' % py,
+                      pre='  code(txt) <== "std.py".\n',
+                      post='  out ==> a(int) ==> next.\n')
+        rc, so, se = comp_run(src, 'i03.out')
+        check('I03 脚本路径变量 (let ... run (code(txt)))',
+              rc == 0 and so.strip().endswith('7'), repr(so) + se[-160:])
+
+        # I04 两个路径同时用变量
+        src = maz_var(['a(int)', 'a(long)', 'a(double)'], ['user_in(long long)'],
+                      pre=PROMPT_IN + '  code(txt) <== "std.py".\n',
+                      post='  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.\n')
+        rc, so, se = comp_run(src, 'i04.out', stdin=py + '\n')
+        check('I04 set 与 run 都用变量', rc == 0 and '7,8,3.5\n' in so,
+              repr(so) + se[-160:])
+
+        # I05 类型非 txt / 未 create
+        r = comp('''main {
+  create address(int).
+  set Python <== (address(int)).
+}
+''')
+        check('I05a 变量类型非 txt → E1078',
+              r.returncode != 0 and 'E1078' in r.stderr, r.stderr[-160:])
+        r = comp('''main {
+  set Python <== (address(txt)).
+}
+''')
+        check('I05b 变量未 create → E1078',
+              r.returncode != 0 and 'E1078' in r.stderr, r.stderr[-160:])
+
+        # I06 运行期路径审计 (坏路径 / 危险字符)
+        src = maz_var(['a(int)'], ['user_in(long long)'], script_arg='"std.py"',
+                      pre='  in <== address(txt).\n')
+        r = comp(src, 'i06.out')
+        c = r.returncode == 0
+        for bad in ('/no/such/python3_xyz\n', py + '; rm -rf /\n'):
+            e = run(['./i06.out'], stdin=bad) if c else r
+            hit = re.search(r'\[E1075\]\[\d+:\d+\]', e.stderr)
+            check('I06 运行期路径审计拒绝 %r' % bad.strip()[:24],
+                  c and e.returncode != 0 and hit is not None,
+                  e.stderr.strip()[:160])
+
+        # I07 变量形式仍需信任开关
+        src = maz_var(['a(int)'], ['user_in(long long)'], script_arg='"std.py"',
+                      pre='  in <== address(txt).\n')
+        w('t.txt', src)
+        e = run([mazc, 't.txt', '-o', 'i07.out'])
+        check('I07 不带 --allow-runtime → E1077',
+              e.returncode != 0 and 'E1077' in e.stderr, e.stderr[-160:])
+        e = run([mazc, '--trust-me', 't.txt', '-o', 'i07.out'])
+        check('I07b --trust-me 不替代',
+              e.returncode != 0 and 'E1077' in e.stderr, e.stderr[-160:])
+
+        # I08 字面量顶层仍走编译期审计
+        r = comp('''set Python <== ("/no/such/python3_xyz").
+main { }
+''')
+        check('I08 字面量形式仍编译期 E1075',
+              r.returncode != 0 and 'E1075' in r.stderr and 'E1002' in r.stderr,
+              r.stderr[-160:])
+
+        # I09 变量形式 set 写在顶层
+        r = comp('''set Python <== (address(txt)).
+main { }
+''')
+        check('I09 顶层变量形式 → E1078',
+              r.returncode != 0 and 'E1078' in r.stderr, r.stderr[-160:])
+
+        # I10 WASM 仍排除
+        r = comp(maz_var(['a(int)'], ['user_in(long long)'], script_arg='"std.py"'),
+                 'z.wasm', ('--target', 'wasm'))
+        check('I10 WASM 明确拒绝, 不产 .wasm',
+              r.returncode != 0 and 'WASM 沙箱装不下' in r.stderr
+              and not os.path.exists(os.path.join(tmp, 'z.wasm')),
+              r.stderr[-160:])
+
+        # I11 防线不漏登记 (动态夹具: 删掉 c_gen_stmt 的 SET_RUNTIME 分支)
+        csrc = open(os.path.join(ROOT, 'mazc.c'), encoding='utf-8').read()
+        # 精确删 c_gen_stmt 里那处登记 (不是 infer/IR/collect 的), 才走 default → E1061
+        marker = ('    case STMT_SET_RUNTIME:\n'
+                  '        /* §9: 字面量形式仍是编译期登记 (no-op);')
+        broken = csrc.replace(marker, '    /* I11 fixture: 登记已删 */\n'
+                              '        /* §9: 字面量形式仍是编译期登记 (no-op);', 1)
+        check('I11 夹具确实删掉了 c_gen_stmt 登记', broken != csrc, '')
+        w('broken.c', broken)
+        rb = run([HOST_CC, '-O2', '-std=c99', '-w', '-D_GNU_SOURCE',
+                  '-DMAZ_NET_LIBS=', '-I', ROOT, 'broken.c', '-o', 'mazc_broken', '-lm'])
+        if rb.returncode:
+            check('I11 漏登记时 E1061 报出', False, rb.stderr[-200:])
+        else:
+            rr = run(['./mazc_broken', '--allow-runtime', 't.txt', '-o', 'b.out'])
+            check('I11 漏登记时 E1061 报出',
+                  'E1061' in rr.stderr or 'E1059' in rr.stderr, rr.stderr[-160:])
+
+        # I12 MinGW 交叉编译变量形式
+        if MINGW:
+            w('win_var.txt', maz_var(['a(int)'], ['user_in(long long)'],
+                                     script_arg='"std.py"',
+                                     pre='  in <== address(txt).\n'))
+            rw = run([mazc_w, '--allow-runtime', '--force-c', '--target',
+                      'windows-x86_64', 'win_var.txt', '-o', 'win_var.exe'])
+            check('I12 MinGW 交叉编译变量形式 C 回退 PE',
+                  rw.returncode == 0
+                  and os.path.exists(os.path.join(tmp, 'win_var.exe')),
+                  rw.stderr[-200:])
+        else:
+            skipped.append('I12 MinGW 交叉编译变量形式 (未安装 mingw-w64)')
+
+        # I13 审计落在运行期入口 (结构断言)
+        rtsrc = open(os.path.join(ROOT, 'maz_runtime.c'), encoding='utf-8').read()
+        check('I13 运行期审计在 maz_foreign_exec 入口',
+              'maz_foreign_audit(interp, script, line, col)' in rtsrc
+              and 'maz_foreign_path_ok' in rtsrc
+              and 'MAZ_FOREIGN_DANGEROUS' in rtsrc
+              and 'maz_foreign_fail(1075' in rtsrc, '')
+
+        # I14 变量形式别名跨函数不可见; 字面量登记仍全局可见
+        r = comp('''function f() -> int {
+  create address(txt).
+  set Python <== (address(txt)).
+  return 1.
+}
+main {
+  create a(int).
+  let Python run ("std.py") { in <== a(int). }
+}
+''')
+        check('I14 变量形式别名跨函数不可见 → E1070',
+              r.returncode != 0 and 'E1070' in r.stderr, r.stderr[-160:])
+        rc, so, se = comp_run(maz(['a(int)'], ['user_in(long long)'], script=STD),
+                              'i14b.out')
+        check('I14b 字面量顶层登记仍全局可见', rc == 0 and 'E1070' not in se,
+              repr(so) + se[-160:])
 
         print('-' * 88)
         if skipped:

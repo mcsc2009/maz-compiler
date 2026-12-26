@@ -954,8 +954,10 @@ struct Stmt {
         struct { char *abi; char *name; TypeSpec ret_type; struct { char *name; TypeSpec ts; } *params; int param_count; } extern_func;
         /* P1: 外部运行时编排。
          * compile_cmd 是「先编译再执行产物」的可选挂点, 初始 NULL、不参与 P0–P6 生成。 */
-        struct { char *alias; char *path; char *compile_cmd; } set_runtime;
-        struct { char *alias; char *script; Stmt *body; } run_block;
+        struct { char *alias; char *path; char *compile_cmd;
+                 int path_is_var; char *path_var; VarType path_var_type; } set_runtime;
+        struct { char *alias; char *script; Stmt *body;
+                 int script_is_var; char *script_var; VarType script_var_type; } run_block;
     } u;
 };
 
@@ -1102,12 +1104,34 @@ static int path_is_safe(const char *path);  /* 定义在下方, 此处仅作前�
 #define MAX_RUNTIME_ALIASES 32
 static struct {
     char *alias;
-    char *path;
+    char *path;          /* 字面量形式路径; 变量形式为 NULL */
     char *compile_cmd;
+    int is_var;          /* 1 = (name(txt)) 运行期变量形式 */
+    char *var_name;      /* 变量形式的 maz 变量名 */
+    VarType var_type;
+    char *scope_func;    /* 变量形式所在函数; NULL = 字面量形式 (全局可见) */
 } g_runtime_aliases[MAX_RUNTIME_ALIASES];
 static int g_runtime_alias_count = 0;
 
 static void runtime_alias_reset(void) { g_runtime_alias_count = 0; }
+
+/* §9: 当前函数上下文 (解析期 / C 生成期各一份)。
+ * 变量形式的别名按隐藏 C 变量作用域处理, 跨函数不可见;
+ * 字面量形式走编译期全局表, 不受此约束。 */
+static const char *g_parse_cur_func = NULL;
+static const char *g_c_cur_func = NULL;
+
+/* 字面量形式全局可见; 变量形式 (隐藏 C 变量) 跨函数不可见。
+ * cur_func 为 NULL 时表示程序级顶层 (只能看见字面量登记)。 */
+static int runtime_alias_find_scoped(const char *alias, const char *cur_func) {
+    for (int i = 0; i < g_runtime_alias_count; i++) {
+        if (strcmp(g_runtime_aliases[i].alias, alias) != 0) continue;
+        if (!g_runtime_aliases[i].is_var) return i;   /* 全局 */
+        if (cur_func && g_runtime_aliases[i].scope_func &&
+            strcmp(g_runtime_aliases[i].scope_func, cur_func) == 0) return i;
+    }
+    return -1;
+}
 
 static int runtime_alias_find(const char *alias) {
     for (int i = 0; i < g_runtime_alias_count; i++)
@@ -1136,7 +1160,11 @@ static int runtime_path_ok(const char *path, int need_exec) {
     return 1;
 }
 
-static void runtime_alias_add(const char *alias, const char *path, int line, int col) {
+/* 变量形式不做编译期路径审计 (值运行期才有); 等价审计挪到 maz_foreign_exec 入口,
+ * 由 maz_foreign_fail(1075,...) 打 E1075 + [行:列]。 */
+static void runtime_alias_add(const char *alias, const char *path, int line, int col,
+                              int is_var, const char *var_name, VarType var_type,
+                              const char *scope_func) {
     if (runtime_alias_find(alias) >= 0) {
         err_at(line, col, 1070, "运行时别名 '%s' 已经注册过了, 编译器小姐不收重名", alias);
         return;
@@ -1145,14 +1173,19 @@ static void runtime_alias_add(const char *alias, const char *path, int line, int
         err_at(line, col, 1070, "运行时别名表满了 (%d 个), 编译器小姐的抽屉塞不下", MAX_RUNTIME_ALIASES);
         return;
     }
-    if (!runtime_path_ok(path, 1)) {
+    if (!is_var && !runtime_path_ok(path, 1)) {
         err_at(line, col, 1075, "解释器路径 '%s' 不存在 / 不可执行 / 含危险字符", path);
         return;
     }
     int i = g_runtime_alias_count++;
     g_runtime_aliases[i].alias = arena_strdup(&g_arena, alias);
-    g_runtime_aliases[i].path = arena_strdup(&g_arena, path);
+    g_runtime_aliases[i].path = is_var ? NULL : arena_strdup(&g_arena, path);
     g_runtime_aliases[i].compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+    g_runtime_aliases[i].is_var = is_var;
+    g_runtime_aliases[i].var_name = is_var ? arena_strdup(&g_arena, var_name) : NULL;
+    g_runtime_aliases[i].var_type = var_type;
+    g_runtime_aliases[i].scope_func = is_var && scope_func
+                                     ? arena_strdup(&g_arena, scope_func) : NULL;
 }
 
 /* 循环依赖检测: 导入链栈 */
@@ -1899,6 +1932,36 @@ static int io_peek_var_suffix(void) {
     return ok;
 }
 
+/* §9: set / let ... run 括号里的路径参数。
+ *   ("字面量") 或 (name(txt)) / (name(docx)) —— 两种形式并存。
+ * 变量形式复用 io_peek_var_suffix 的前瞻与专用子解析, **不走 parse_expression**:
+ * `address(txt)` 在表达式位置会被 parse_primary 的"类型后缀 → 赋值路径"判定撞上
+ * (§0.1 记过的老坑)。非字符串类型给 E1078。 */
+static void parse_runtime_path_arg(int line, int col, const char *what,
+                                   int *is_var, const char **lit,
+                                   const char **var_name, VarType *var_type) {
+    *is_var = 0; *lit = ""; *var_name = NULL; *var_type = TYPE_UNKNOWN;
+    if (io_peek_var_suffix()) {
+        Token id = get_token();       /* IDENT */
+        get_token();                  /* '(' */
+        TypeSpec ts = parse_type_specifier();
+        expect(TOK_RPAREN);
+        if (ts.type != TYPE_TXT && ts.type != TYPE_DOCX)
+            err_at(line, col, 1078,
+                   "%s得用 txt/docx 字符串变量 (name(txt)), 编译器小姐不认别的类型", what);
+        *is_var = 1;
+        *var_name = arena_strdup(&g_arena, id.text);
+        *var_type = ts.type;
+        return;
+    }
+    Token p = get_token();
+    if (p.type != TOK_STRING)
+        lex_error("%s得给个路径字符串或 name(txt) 变量, 编译器小姐不知道往哪找人", what);
+    /* Token.text 指向词法缓冲, 后续解析 (尤其花括号块) 会复用它;
+     * 这里立刻复制进 arena, 不能等调用方返回后再 strdup。 */
+    *lit = (p.type == TOK_STRING) ? arena_strdup(&g_arena, p.text) : "";
+}
+
 static void io_push(IOChain *io, IOItem it) {
     if (io->count >= io->cap) {
         int old = io->cap;
@@ -1992,9 +2055,10 @@ static void runtime_trust_check(Token t) {
 static Stmt *parse_run_block(Token let_tok, Token alias_tok) {
     expect(TOK_RUN);
     expect(TOK_LPAREN);
-    Token scr = get_token();
-    if (scr.type != TOK_STRING)
-        lex_error("run 得给个脚本路径字符串, 编译器小姐不知道该喂哪份代码");
+    int scr_is_var = 0; const char *scr_lit = "", *scr_var = NULL;
+    VarType scr_vt = TYPE_UNKNOWN;
+    parse_runtime_path_arg(let_tok.line, let_tok.col, "run 的脚本路径",
+                           &scr_is_var, &scr_lit, &scr_var, &scr_vt);
     expect(TOK_RPAREN);
     expect(TOK_LBRACE);
     Stmt *body = parse_block();
@@ -2007,15 +2071,19 @@ static Stmt *parse_run_block(Token let_tok, Token alias_tok) {
     Stmt *s = new_stmt(STMT_RUN_BLOCK);
     s->line = let_tok.line; s->col = let_tok.col;
     s->u.run_block.alias = arena_strdup(&g_arena, alias_tok.text);
-    s->u.run_block.script = arena_strdup(&g_arena,
-        scr.type == TOK_STRING ? scr.text : "");
+    s->u.run_block.script = scr_is_var ? NULL : arena_strdup(&g_arena, scr_lit);
+    s->u.run_block.script_is_var = scr_is_var;
+    s->u.run_block.script_var = scr_is_var ? (char*)scr_var : NULL;
+    s->u.run_block.script_var_type = scr_vt;
     s->u.run_block.body = body;
 
     runtime_trust_check(let_tok);
-    if (runtime_alias_find(s->u.run_block.alias) < 0)
+    /* 变量形式别名按隐藏 C 变量作用域, 跨函数不可见 */
+    if (runtime_alias_find_scoped(s->u.run_block.alias, g_parse_cur_func) < 0)
         err_at(let_tok.line, let_tok.col, 1070,
-               "运行时别名 '%s' 还没 set 过, 编译器小姐不认识它", s->u.run_block.alias);
-    if (!runtime_path_ok(s->u.run_block.script, 0))
+               "运行时别名 '%s' 还没 set 过 (或跨函数不可见), 编译器小姐不认识它",
+               s->u.run_block.alias);
+    if (!scr_is_var && !runtime_path_ok(s->u.run_block.script, 0))
         err_at(let_tok.line, let_tok.col, 1075,
                "脚本路径 '%s' 不存在 / 不可读 / 含危险字符", s->u.run_block.script);
 
@@ -2038,22 +2106,30 @@ static Stmt *parse_set_runtime(Token set_tok) {
         lex_error("set 得给个运行时别名 (如 Python), 编译器小姐没法凭空起名");
     expect(TOK_ARROW_L);
     expect(TOK_LPAREN);
-    Token p = get_token();
-    if (p.type != TOK_STRING)
-        lex_error("set 得给个解释器路径字符串, 编译器小姐不知道往哪找人");
+    int p_is_var = 0; const char *p_lit = "", *p_var = NULL;
+    VarType p_vt = TYPE_UNKNOWN;
+    parse_runtime_path_arg(set_tok.line, set_tok.col, "set 的解释器路径",
+                           &p_is_var, &p_lit, &p_var, &p_vt);
     expect(TOK_RPAREN);
     expect(TOK_DOT);
 
     Stmt *s = new_stmt(STMT_SET_RUNTIME);
     s->line = set_tok.line; s->col = set_tok.col;
     s->u.set_runtime.alias = arena_strdup(&g_arena, a.text);
-    s->u.set_runtime.path = arena_strdup(&g_arena,
-        p.type == TOK_STRING ? p.text : "");
+    s->u.set_runtime.path = p_is_var ? NULL : arena_strdup(&g_arena, p_lit);
     s->u.set_runtime.compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+    s->u.set_runtime.path_is_var = p_is_var;
+    s->u.set_runtime.path_var = p_is_var ? (char*)p_var : NULL;
+    s->u.set_runtime.path_var_type = p_vt;
 
     runtime_trust_check(set_tok);
+    /* 变量形式必须在可执行块内 (顶层没有运行期执行点) */
+    if (p_is_var && !g_parse_cur_func)
+        err_at(set_tok.line, set_tok.col, 1078,
+               "set 用 name(txt) 变量形式得写在可执行块里, 顶层只能写死路径字面量");
     runtime_alias_add(s->u.set_runtime.alias, s->u.set_runtime.path,
-                      set_tok.line, set_tok.col);
+                      set_tok.line, set_tok.col, p_is_var, p_var, p_vt,
+                      g_parse_cur_func);
     return s;
 }
 
@@ -2385,7 +2461,9 @@ static Stmt *parse_statement(void) {
                 s->u.func.ret_type = parse_type_specifier();
             }
             expect(TOK_LBRACE);
+            g_parse_cur_func = s->u.func.name;
             s->u.func.body = parse_block();
+            g_parse_cur_func = NULL;
             expect(TOK_RBRACE);
             return s;
         }
@@ -3012,7 +3090,9 @@ static Stmt *parse_statement(void) {
                 s->u.func.ret_type = parse_type_specifier();
             }
             expect(TOK_LBRACE);
+            g_parse_cur_func = s->u.func.name;
             s->u.func.body = parse_block();
+            g_parse_cur_func = NULL;
             expect(TOK_RBRACE);
             return s;
         }
@@ -3021,7 +3101,9 @@ static Stmt *parse_statement(void) {
             get_token();
             Stmt *s = new_stmt(STMT_MAIN);
             expect(TOK_LBRACE);
+            g_parse_cur_func = "__main__";
             s->u.mainn.body = parse_block();
+            g_parse_cur_func = NULL;
             expect(TOK_RBRACE);
             return s;
         }
@@ -4384,10 +4466,28 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         infer_io_chain(s, sc, ft);
         break;
     case STMT_RUN_BLOCK:
-        /* P1: 块内 in/out 复用同一个 infer_io_chain (C12 的 E1078 校验在此生效) */
+        /* P1: 块内 in/out 复用同一个 infer_io_chain (C12 的 E1078 校验在此生效)。
+         * §9: 脚本路径变量形式的 create / 类型核对。 */
+        if (s->u.run_block.script_is_var) {
+            SymEntry *v = scope_lookup(sc, s->u.run_block.script_var,
+                                       s->u.run_block.script_var_type);
+            if (!v)
+                err_at(s->line, s->col, 1078,
+                       "run 的脚本路径变量 '%s' 没 create 过 (或类型后置对不上), 编译器小姐不认",
+                       s->u.run_block.script_var);
+        }
         infer_block(s->u.run_block.body, sc, ft);
         break;
     case STMT_SET_RUNTIME:
+        /* §9: 解释器路径变量形式的 create / 类型核对 */
+        if (s->u.set_runtime.path_is_var) {
+            SymEntry *v = scope_lookup(sc, s->u.set_runtime.path_var,
+                                       s->u.set_runtime.path_var_type);
+            if (!v)
+                err_at(s->line, s->col, 1078,
+                       "set 的解释器路径变量 '%s' 没 create 过 (或类型后置对不上), 编译器小姐不认",
+                       s->u.set_runtime.path_var);
+        }
         break;
     case STMT_BREAK:
     case STMT_CONTINUE:
@@ -7636,10 +7736,13 @@ static void c_collect_strings_stmt(Stmt *s) {
         break;
     case STMT_RUN_BLOCK: {
         /* P1/P2: 通道块内复用同一套 in/out 项解析, 字符串常量同样要预扫描。
-         * 解释器路径也要登记进字符串池, 否则生成阶段会漏 __maz_cstr_N 声明 (B1 同类坑)。 */
-        c_get_string(s->u.run_block.script);
-        int ai = runtime_alias_find(s->u.run_block.alias);
-        if (ai >= 0) c_get_string(g_runtime_aliases[ai].path);
+         * 字面量路径要登记进字符串池, 否则生成阶段会漏 __maz_cstr_N 声明 (B1 同类坑)。
+         * §9: 变量形式没有字面量可登记, 只登记确实存在的那几项。 */
+        if (!s->u.run_block.script_is_var)
+            c_get_string(s->u.run_block.script);
+        int ai = runtime_alias_find_scoped(s->u.run_block.alias, g_c_cur_func);
+        if (ai >= 0 && !g_runtime_aliases[ai].is_var && g_runtime_aliases[ai].path)
+            c_get_string(g_runtime_aliases[ai].path);
         c_collect_strings_block(s->u.run_block.body);
         break;
     }
@@ -8010,10 +8113,27 @@ static int c_io_is_intlike(VarType vt) {
 }
 
 static void c_gen_run_block(FILE *out, Stmt *s, Scope *sc, int indent) {
-    int ai = runtime_alias_find(s->u.run_block.alias);
-    const char *ipath = (ai >= 0) ? g_runtime_aliases[ai].path : "";
-    int sid_i = c_get_string(ipath);
-    int sid_s = c_get_string(s->u.run_block.script);
+    /* §9: 字面量形式走编译期全局表 + 字符串池; 变量形式走函数内隐藏 C 变量 /
+     * maz 变量 (c_var_name 的 __tN 槽)。别名按作用域查找, 跨函数不可见。 */
+    int ai = runtime_alias_find_scoped(s->u.run_block.alias, g_c_cur_func);
+    if (ai < 0)
+        err_at(s->line, s->col, 1070,
+               "运行时别名 '%s' 还没 set 过 (或跨函数不可见), 编译器小姐不认识它",
+               s->u.run_block.alias);
+    char ibuf[256], sbuf[256];
+    if (ai >= 0 && g_runtime_aliases[ai].is_var)
+        snprintf(ibuf, sizeof(ibuf), "__maz_rt_%s", s->u.run_block.alias);
+    else
+        snprintf(ibuf, sizeof(ibuf), "__maz_cstr_%d",
+                 c_get_string((ai >= 0 && g_runtime_aliases[ai].path)
+                              ? g_runtime_aliases[ai].path : ""));
+    if (s->u.run_block.script_is_var)
+        snprintf(sbuf, sizeof(sbuf), "%s",
+                 c_var_name(s->u.run_block.script_var,
+                            s->u.run_block.script_var_type));
+    else
+        snprintf(sbuf, sizeof(sbuf), "__maz_cstr_%d",
+                 c_get_string(s->u.run_block.script ? s->u.run_block.script : ""));
     Stmt *inner = (s->u.run_block.body && s->u.run_block.body->type == STMT_BLOCK)
                   ? s->u.run_block.body->u.block.body : s->u.run_block.body;
 
@@ -8071,9 +8191,9 @@ static void c_gen_run_block(FILE *out, Stmt *s, Scope *sc, int indent) {
     c_emit_indent(out, indent + 1);
     fprintf(out, "char *__maz_fo = NULL;\n");
     c_emit_indent(out, indent + 1);
-    fprintf(out, "maz_foreign_exec(__maz_cstr_%d, __maz_cstr_%d, "
+    fprintf(out, "maz_foreign_exec(%s, %s, "
             "__maz_fb.p ? __maz_fb.p : \"\", &__maz_fo, %d, %d);\n",
-            sid_i, sid_s, s->line, s->col);
+            ibuf, sbuf, s->line, s->col);
     c_emit_indent(out, indent + 1);
     fprintf(out, "MazLineReader __maz_lr; maz_foreign_lines_init(&__maz_lr, __maz_fo);\n");
     c_emit_indent(out, indent + 1);
@@ -8592,7 +8712,15 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         /* extern 声明: 在 c_gen_program 中生成, 此处无需处理 */
         break;
     case STMT_SET_RUNTIME:
-        /* P1/P2: set 是编译期别名表登记, 不发射任何运行时调用 */
+        /* §9: 字面量形式仍是编译期登记 (no-op); 变量形式发射函数内隐藏 C 变量,
+         * 因此别名跨函数不可见 (生成层天然按 C 作用域)。 */
+        if (s->u.set_runtime.path_is_var) {
+            c_emit_indent(out, indent);
+            fprintf(out, "char *__maz_rt_%s = maz_str_dup(%s);\n",
+                    s->u.set_runtime.alias,
+                    c_var_name(s->u.set_runtime.path_var,
+                               s->u.set_runtime.path_var_type));
+        }
         break;
     case STMT_RUN_BLOCK:
         /* P2: 只对 RUN_BLOCK 发射 maz_foreign_exec; SET_RUNTIME 是编译期登记 (no-op) */
@@ -8623,6 +8751,7 @@ static void c_gen_block(FILE *out, Stmt *blk, Scope *sc, int indent) {
 
 static void c_gen_function(FILE *out, Stmt *func, FuncTable *ft) {
     (void)ft;
+    g_c_cur_func = func->u.func.name;
     VarType ret = func->u.func.ret_type.type;
     if (ret == TYPE_UNKNOWN || ret == 0) ret = TYPE_INT;
     if (func->u.func.is_interrupt) {
@@ -8778,9 +8907,11 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
                 Scope *fsc = get_func_scope("__main__", NULL);
                 if (!fsc) fsc = scope_new(NULL);
                 fprintf(out, "int main() {\n");
+                g_c_cur_func = "__main__";
                 fprintf(out, "    maz_init();\n");
                 c_gen_block(out, s->u.mainn.body, fsc, 1);
                 fprintf(out, "    maz_cleanup();\n");
+                g_c_cur_func = NULL;
                 fprintf(out, "    return 0;\n");
                 fprintf(out, "}\n");
                 break;
