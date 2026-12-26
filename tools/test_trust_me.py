@@ -86,6 +86,10 @@ def main():
         if r.returncode != 0:
             print('打包运行时失败:\n' + r.stderr[-2000:])
             return 1
+        # 自包含: C 回退生成的 .c 里 #include "maz_runtime.h" 需要在工作目录可找到,
+        # 不能依赖调用方预先设置 CPATH。
+        shutil.copy(os.path.join(ROOT, 'maz_runtime.h'),
+                    os.path.join(tmp, 'maz_runtime.h'))
 
         def w(name, text):
             p = os.path.join(tmp, name)
@@ -142,8 +146,9 @@ def main():
               r.returncode != 0 and 'E3008' in r.stderr)
 
         # 8) --trust-me: 危险路径放行
-        w2 = os.path.join(tmp, 'w2.o')
-        r = mrun(['--trust-me', '-c', weird, '-o', w2])
+        # 用 -S (只发 IR, 不调 clang) 验证, 纯源码 clone 不需要额外工具链
+        w2 = os.path.join(tmp, 'w2.ll')
+        r = mrun(['--trust-me', '-S', weird, '-o', w2])
         check('--trust-me 危险路径放行', r.returncode == 0 and os.path.exists(w2))
 
         # 9) 默认: 堆越界保护标志 = 1

@@ -13,9 +13,13 @@ try:
                          UC_HOOK_INSN, UC_HOOK_CODE)
     from unicorn.x86_const import (UC_X86_INS_IN, UC_X86_INS_OUT,
                                    UC_X86_REG_RIP, UC_X86_REG_RSP)
-except ImportError:
-    sys.stderr.write('需要 unicorn: pip install unicorn\n')
-    sys.exit(2)
+except ImportError as e:
+    # 作为模块被 test_kernel 导入时, 让调用方按 ImportError 优雅 SKIP;
+    # 独立运行才提示安装并退出。
+    if __name__ == '__main__':
+        sys.stderr.write('需要 unicorn: pip install unicorn\n')
+        sys.exit(2)
+    raise ImportError('unicorn 未安装 (可选依赖)') from e
 
 
 def load_elf(path):

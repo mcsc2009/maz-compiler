@@ -240,6 +240,22 @@ static void err_at(int line, int col, int ecode, const char *fmt, ...) {
     }
 }
 
+/* system() 返回的是 wait status (典型 256), 不是进程退出码;
+ * 直接 return rc 会让 exit(256) 被 shell 截断成 0, CI 误判编译成功。
+ * 统一归一化为 [0,255] 的真实退出码 (异常终止按 1 处理)。 */
+static int tool_fail_status(int rc) {
+#ifdef _WIN32
+    (void)rc;
+    return 1;
+#else
+    if (WIFEXITED(rc)) {
+        int e = WEXITSTATUS(rc);
+        return e ? e : 1;
+    }
+    return 1;
+#endif
+}
+
 static int lex_getc(void) {
     if (g_lex.pos >= g_lex.size) return EOF;
     /* 按无符号字节读取: 0xFF 不再被误判为 EOF, 任意字节内容都交给语法判定 */
@@ -687,7 +703,8 @@ typedef enum {
     EXPR_ADDRESSOF,
     EXPR_DEREF,
     EXPR_FIELD,
-    EXPR_TRY_MARK  /* ? 操作符 */
+    EXPR_TRY_MARK,  /* ? 操作符 */
+    EXPR_ARENA_ALLOC /* arena_alloc(A, size) 作为表达式: 分配并返回指针 */
 } ExprType;
 
 typedef struct Expr Expr;
@@ -711,6 +728,7 @@ struct Expr {
         struct { Expr *ptr; VarType explicit_base; } deref;  /* explicit_base: *(type) 类型标注, TYPE_UNKNOWN 表示无标注 */
         struct { Expr *base; char *name; int idx; char *struct_name; } field;
         struct { Expr *expr; } try_mark;  /* ? 操作符 */
+        struct { char *arena_name; Expr *size_expr; } arena_alloc;
     } u;
 };
 
@@ -909,7 +927,7 @@ struct Stmt {
         struct { char *alias; char *name; char *resolved; } use_sym;
         /* 内存管理: Arena */
         struct { char *name; int size; } arena_create;
-        struct { char *arena_name; char *var_name; TypeSpec ts; } arena_alloc;
+        struct { char *arena_name; char *var_name; TypeSpec ts; Expr *size_expr; } arena_alloc;
         struct { char *name; } arena_free;
         /* 借用检查 */
         struct { char *var_name; int is_mut; } borrow;
@@ -1301,7 +1319,7 @@ static Expr *parse_factor(void) {
         return e;
     }
 
-    /* arena_alloc(arena, size) as expression */
+    /* arena_alloc(arena, size) as expression: 真正分配并返回指针 */
     if (tok.type == TOK_ARENA_ALLOC) {
         get_token(); /* 消费 arena_alloc */
         expect(TOK_LPAREN);
@@ -1309,13 +1327,12 @@ static Expr *parse_factor(void) {
         if (aname.type != TOK_IDENT)
             lex_error("arena_alloc 需要 arena 名称");
         expect(TOK_COMMA);
-        /* 跳过 size, 只做语法检查 */
-        parse_expression();
+        Expr *size_expr = parse_expression();
         expect(TOK_RPAREN);
-        /* 生成一个特殊的表达式 */
-        Expr *e = new_expr(EXPR_IDENT);
-        e->u.ident.name = arena_strdup(&g_arena, aname.text);
-        e->value_type = TYPE_POINTER;  /* 返回指针 */
+        Expr *e = new_expr(EXPR_ARENA_ALLOC);
+        e->u.arena_alloc.arena_name = arena_strdup(&g_arena, aname.text);
+        e->u.arena_alloc.size_expr = size_expr;
+        e->value_type = TYPE_POINTER;
         return e;
     }
 
@@ -1692,18 +1709,18 @@ static void borrow_check_reset(void) {
 static void borrow_check_add(const char *var_name, int is_mut, int line, int col) {
     if (g_maz_trust_programmer) return;
     if (g_borrow_count >= MAX_BORROWS) {
-        fprintf(stderr, "编译器小姐[E1011][%d:%d]: 借用太多啦, 脑子装不下了 (最多 %d 个)\n", line, col > 0 ? col : 1, MAX_BORROWS);
-        exit(1);
+        err_at(line, col, 1011, "借用太多啦, 脑子装不下了 (最多 %d 个)", MAX_BORROWS);
+        return;
     }
     /* 检查是否已有冲突借用 */
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
             if (g_borrows[i].is_mut || is_mut) {
-                fprintf(stderr, "编译器小姐[E1012][%d:%d]: 借用冲突! 变量 '%s' 已经被%s借用了, 不能再%s借用\n",
-                    line, col > 0 ? col : 1, var_name,
+                err_at(line, col, 1012,
+                    "借用冲突! 变量 '%s' 已经被%s借用了, 不能再%s借用", var_name,
                     g_borrows[i].is_mut ? "可变" : "不可变",
                     is_mut ? "可变" : "不可变");
-                exit(1);
+                return;
             }
         }
     }
@@ -1736,9 +1753,10 @@ static void borrow_check_before_kill(const char *var_name, int line, int col) {
     if (g_maz_trust_programmer) return;
     for (int i = 0; i < g_borrow_count; i++) {
         if (strcmp(g_borrows[i].var_name, var_name) == 0) {
-            fprintf(stderr, "编译器小姐[E1014][%d:%d]: 借用冲突! 变量 '%s' 在第 %d 行被借用了, 不能 kill\n",
-                line, col > 0 ? col : 1, var_name, g_borrows[i].line);
-            exit(1);
+            err_at(line, col, 1014,
+                "借用冲突! 变量 '%s' 在第 %d 行被借用了, 不能 kill",
+                var_name, g_borrows[i].line);
+            return;
         }
     }
 }
@@ -1747,13 +1765,27 @@ static void borrow_check_before_kill(const char *var_name, int line, int col) {
 static void borrow_check_verify_all_freed(int line, int col) {
     if (g_maz_trust_programmer) return;
     if (g_borrow_count > 0) {
-        fprintf(stderr, "编译器小姐[E1015][%d:%d]: 函数结束时还有 %d 个借用没有释放:\n", line, col > 0 ? col : 1, g_borrow_count);
+        err_at(line, col, 1015, "函数结束时还有 %d 个借用没有释放", g_borrow_count);
         for (int i = 0; i < g_borrow_count; i++) {
             fprintf(stderr, "  - 变量 '%s' 在第 %d 行被%s借用\n",
                 g_borrows[i].var_name, g_borrows[i].line,
                 g_borrows[i].is_mut ? "可变" : "不可变");
         }
-        exit(1);
+    }
+}
+
+/* 错误恢复: 丢掉当前无法识别的整句, 避免 parse_block 反复解析同一个 token
+ * 把一次语法错放大成 10 次 E1001 + E0001。 */
+static void skip_bad_statement(void) {
+    int depth = 0;
+    for (;;) {
+        TokenType t = peek_type();
+        if (t == TOK_EOF) return;
+        if (t == TOK_RBRACE && depth == 0) return;   /* 留给 parse_block 收尾 */
+        if (t == TOK_LBRACE) depth++;
+        else if (t == TOK_RBRACE) depth--;
+        get_token();
+        if (t == TOK_DOT && depth == 0) return;
     }
 }
 
@@ -2360,14 +2392,17 @@ static Stmt *parse_statement(void) {
             if (aname.type != TOK_IDENT)
                 lex_error("arena_alloc 需要 arena 名称");
             expect(TOK_COMMA);
-            Token size_tok = get_token();
-            (void)size_tok; /* 后续在 IR 生成阶段使用 */
+            Expr *size_expr = parse_expression();  /* size 真正交给后端, 不再丢弃 */
             expect(TOK_RPAREN);
             Stmt *s = new_stmt(STMT_ARENA_ALLOC);
             s->u.arena_alloc.arena_name = arena_strdup(&g_arena, aname.text);
-            s->u.arena_alloc.var_name = NULL; /* 由 ASSIGN 语句填充 */
+            s->u.arena_alloc.size_expr = size_expr;
             s->u.arena_alloc.ts.type = TYPE_UNKNOWN;
-            s->u.arena_alloc.var_name = arena_strdup(&g_arena, "_arena_tmp");
+            /* 每次分配生成唯一变量名, 避免多次 arena_alloc 撞同一个 _arena_tmp */
+            char vbuf[256];
+            snprintf(vbuf, sizeof(vbuf), "_arena_%s_%d", aname.text, s->line);
+            s->u.arena_alloc.var_name = arena_strdup(&g_arena, vbuf);
+            if (peek_type() == TOK_DOT) get_token();  /* 句号可写可不写 */
             return s;
         }
 
@@ -2465,20 +2500,24 @@ static Stmt *parse_statement(void) {
             /* 循环依赖检测: 检查当前模块是否已在导入链中 */
             for (int i = 0; i < g_import_chain_depth; i++) {
                 if (strcmp(g_import_chain[i], path_tok.text) == 0) {
-                    fprintf(stderr, "编译器小姐: 检测到循环依赖!\n");
-                    fprintf(stderr, "  导入链: ");
-                    for (int j = 0; j < g_import_chain_depth; j++)
-                        fprintf(stderr, "%s -> ", g_import_chain[j]);
-                    fprintf(stderr, "%s\n", path_tok.text);
-                    exit(1);
+                    err_at(tok.line, tok.col, 1051,
+                        "检测到循环依赖: %s 已在导入链里绕圈, 编译器小姐拒绝陪跑", path_tok.text);
+                    Stmt *s = new_stmt(STMT_IMPORT);
+                    s->u.import.path = arena_strdup(&g_arena, path_tok.text);
+                    s->u.import.alias = arena_strdup(&g_arena, alias_tok.text);
+                    return s;
                 }
             }
 
             /* 解析模块路径 */
             char *msrc = module_resolve_path(path_tok.text);
             if (!msrc) {
-                fprintf(stderr, "编译器小姐: 找不到模块 '%s', 翻遍了抽屉也没找到\n", path_tok.text);
-                exit(1);
+                err_at(tok.line, tok.col, 1052,
+                    "找不到模块 '%s', 翻遍了抽屉也没找到", path_tok.text);
+                Stmt *s = new_stmt(STMT_IMPORT);
+                s->u.import.path = arena_strdup(&g_arena, path_tok.text);
+                s->u.import.alias = arena_strdup(&g_arena, alias_tok.text);
+                return s;
             }
 
             /* 保存当前词法分析器状态 */
@@ -2615,6 +2654,9 @@ static Stmt *parse_statement(void) {
                 abi = arena_strdup(&g_arena, abi_tok.text);
             else
                 lex_error("extern 需要 ABI 字符串, 如 extern \"C\"");
+            if (strcmp(abi, "C") != 0)
+                err_at(tok.line, tok.col, 1060,
+                    "extern 目前只实现 \"C\" ABI, '%s' 还没接通 (别让编译器小姐假装懂)", abi);
             /* 读取 function */
             if (peek_type() != TOK_FUNCTION)
                 lex_error("extern 后面需要 function, 编译器小姐需要一个函数声明");
@@ -2627,26 +2669,56 @@ static Stmt *parse_statement(void) {
             s->u.extern_func.name = arena_strdup(&g_arena, name_tok.text);
             s->u.extern_func.params = arena_alloc(&g_arena, MAX_PARAMS * sizeof(s->u.extern_func.params[0]));
             s->u.extern_func.param_count = 0;
+            /* 参数支持三种写法: name(type) / 单独的类型 (如 puts(txt)) / 单独的名字 */
             expect(TOK_LPAREN);
             if (peek_type() != TOK_RPAREN) {
                 Token p = get_token();
-                if (p.type != TOK_IDENT)
-                    lex_error("extern 参数需要名字, 编译器小姐需要个称呼");
-                TypeSpec pts = parse_optional_type_suffix();
-                if (pts.type == TYPE_UNKNOWN) pts.type = TYPE_INT;
-                s->u.extern_func.params[0].name = arena_strdup(&g_arena, p.text);
+                TypeSpec pts = {0};
+                pts.type = TYPE_UNKNOWN;
+                char *pname = NULL;
+                VarType kt = keyword_to_type(p.type);
+                if (kt != TYPE_UNKNOWN) {
+                    /* 无名类型参数: 自动补一个形参名给 C 声明用 */
+                    pts.type = kt;
+                    char nb[32];
+                    snprintf(nb, sizeof(nb), "_maz_arg0");
+                    pname = arena_strdup(&g_arena, nb);
+                } else if (p.type == TOK_IDENT) {
+                    pname = arena_strdup(&g_arena, p.text);
+                    pts = parse_optional_type_suffix();
+                    if (pts.type == TYPE_UNKNOWN) pts.type = TYPE_INT;
+                } else {
+                    lex_error("extern 参数需要名字或类型, 如 n(int) 或 txt");
+                    pname = arena_strdup(&g_arena, "_maz_arg0");
+                    pts.type = TYPE_INT;
+                }
+                s->u.extern_func.params[0].name = pname;
                 s->u.extern_func.params[0].ts = pts;
                 s->u.extern_func.param_count = 1;
                 while (peek_type() == TOK_COMMA) {
                     get_token();
                     p = get_token();
-                    if (p.type != TOK_IDENT)
-                        lex_error("extern 参数需要名字");
-                    pts = parse_optional_type_suffix();
-                    if (pts.type == TYPE_UNKNOWN) pts.type = TYPE_INT;
+                    pts.type = TYPE_UNKNOWN;
+                    kt = keyword_to_type(p.type);
+                    if (kt != TYPE_UNKNOWN) {
+                        pts.type = kt;
+                        char nb[32];
+                        snprintf(nb, sizeof(nb), "_maz_arg%d", s->u.extern_func.param_count);
+                        pname = arena_strdup(&g_arena, nb);
+                    } else if (p.type == TOK_IDENT) {
+                        pname = arena_strdup(&g_arena, p.text);
+                        pts = parse_optional_type_suffix();
+                        if (pts.type == TYPE_UNKNOWN) pts.type = TYPE_INT;
+                    } else {
+                        lex_error("extern 参数需要名字或类型, 如 n(int) 或 txt");
+                        char nb[32];
+                        snprintf(nb, sizeof(nb), "_maz_arg%d", s->u.extern_func.param_count);
+                        pname = arena_strdup(&g_arena, nb);
+                        pts.type = TYPE_INT;
+                    }
                     if (s->u.extern_func.param_count >= MAX_PARAMS)
                         lex_error("extern 参数超过 16 个了, 编译器小姐的名片只印得下这么多");
-                    s->u.extern_func.params[s->u.extern_func.param_count].name = arena_strdup(&g_arena, p.text);
+                    s->u.extern_func.params[s->u.extern_func.param_count].name = pname;
                     s->u.extern_func.params[s->u.extern_func.param_count].ts = pts;
                     s->u.extern_func.param_count++;
                 }
@@ -2834,8 +2906,15 @@ static Stmt *parse_statement(void) {
             return s;
         }
 
+        case TOK_GENERIC:
+            /* 泛型只有枚举/关键字表, 尚无实现: 明确报错一次, 不再连环 E1001 → E0001 */
+            err_at(tok.line, tok.col, 1016,
+                "generic 泛型还在规划中 (尚未实现), 编译器小姐拒绝假装看得懂");
+            skip_bad_statement();
+            return NULL;
         default:
             lex_error("这句 %s 实在太抽象, 编译器小姐选择躺平认嘲", tok.text);
+            skip_bad_statement();
             return NULL;
     }
     return NULL;
@@ -2982,6 +3061,9 @@ static void module_prefix_expr(Expr *e, const char *prefix) {
     case EXPR_TRY_MARK:
         module_prefix_expr(e->u.try_mark.expr, prefix);
         break;
+    case EXPR_ARENA_ALLOC:
+        module_prefix_expr(e->u.arena_alloc.size_expr, prefix);
+        break;
     default:
         break;
     }
@@ -3065,7 +3147,8 @@ static void module_prefix_exprs_in_stmt(Stmt *s, const char *prefix) {
 /* 注册模块导出符号 */
 static void namespace_register_export(const char *alias, const char *name, const char *resolved, int is_pub) {
     if (g_export_count >= MAX_EXPORTS) {
-        fprintf(stderr, "编译器小姐: 导出符号太多了, 脑袋装不下 (最多 %d 个)\n", MAX_EXPORTS);
+        err_at(g_lex.line, g_last_tok_col, 1056,
+               "导出符号太多了, 脑袋装不下 (最多 %d 个)", MAX_EXPORTS);
         return;
     }
     g_exports[g_export_count].module_alias = arena_strdup(&g_arena, alias);
@@ -3091,28 +3174,31 @@ static char *namespace_resolve(const char *alias, const char *name) {
         if (strcmp(g_exports[i].module_alias, alias) == 0 &&
             strcmp(g_exports[i].name, name) == 0) {
             if (!g_exports[i].is_pub) {
-                fprintf(stderr, "编译器小姐: '%s' 是模块 '%s' 的私有符号, 不能通过 :: 访问\n",
-                    name, alias);
-                exit(1);
+                err_at(g_lex.line, g_last_tok_col, 1053,
+                    "'%s' 是模块 '%s' 的私有符号, 不能通过 :: 访问", name, alias);
+                return "__maz_private_symbol";
             }
             return g_exports[i].resolved;
         }
     }
-    fprintf(stderr, "编译器小姐: 模块 '%s' 中没有找到符号 '%s', 是不是拼错了?\n", alias, name);
-    exit(1);
+    err_at(g_lex.line, g_last_tok_col, 1054,
+        "模块 '%s' 中没有找到符号 '%s', 是不是拼错了?", alias, name);
+    return "__maz_unresolved_symbol";
 }
 
 /* 添加 use 别名 */
 static void namespace_add_alias(const char *alias_name, const char *target_name) {
     if (g_alias_count >= MAX_ALIASES) {
-        fprintf(stderr, "编译器小姐: use 别名太多了, 记不住 (最多 %d 个)\n", MAX_ALIASES);
+        err_at(g_lex.line, g_last_tok_col, 1057,
+               "use 别名太多了, 记不住 (最多 %d 个)", MAX_ALIASES);
         return;
     }
     /* 检查是否已有同名别名 */
     for (int i = 0; i < g_alias_count; i++) {
         if (strcmp(g_aliases[i].alias_name, alias_name) == 0) {
-            fprintf(stderr, "编译器小姐: 别名 '%s' 已经存在, 不能重复定义\n", alias_name);
-            exit(1);
+            err_at(g_lex.line, g_last_tok_col, 1055,
+                "别名 '%s' 已经存在, 不能重复定义", alias_name);
+            return;
         }
     }
     g_aliases[g_alias_count].alias_name = arena_strdup(&g_arena, alias_name);
@@ -3154,8 +3240,9 @@ static Stmt *parse_include_files(void) {
             long hsize;
             char *hsrc = read_file(name, &hsize);
             if (!hsrc) {
-                fprintf(stderr, "编译器小姐: 头文件 %s 不存在, 翻遍了抽屉也没找到\n", name);
-                exit(1);
+                err_at(g_lex.line, g_last_tok_col, 1058,
+                       "头文件 %s 不存在, 翻遍了抽屉也没找到", name);
+                continue;  /* 跳过缺失头文件, 继续解析其余, 不直接退出 */
             }
 
             /* 保存当前词法分析器状态 */
@@ -3187,6 +3274,112 @@ static Stmt *parse_include_files(void) {
     return head.next;
 }
 
+/* ===== use 别名统一重写 =====
+ * use m::add. 之后调用 add(...) 时, 后端看到的仍应是模块前缀后的 m_add。
+ * 此前只有 IR/C 生成器临时查找别名, 而作用域检查 (g_ft) 与直译后端
+ * (maz_native.h) 都查不到, 于是报 E1044。解析结束后一次性重写整棵 AST。 */
+static void alias_rewrite_expr(Expr *e);
+static void alias_rewrite_block(Stmt *blk);
+
+static void alias_rewrite_expr(Expr *e) {
+    if (!e) return;
+    switch (e->type) {
+    case EXPR_CALL: {
+        char *target = namespace_lookup_alias(e->u.call.name);
+        if (target) e->u.call.name = target;
+        for (int i = 0; i < e->u.call.argc; i++)
+            alias_rewrite_expr(e->u.call.args[i]);
+        break;
+    }
+    case EXPR_BINARY:
+        alias_rewrite_expr(e->u.binary.left);
+        alias_rewrite_expr(e->u.binary.right);
+        break;
+    case EXPR_UNARY:
+        alias_rewrite_expr(e->u.unary.operand);
+        break;
+    case EXPR_INDEX:
+        alias_rewrite_expr(e->u.index.base);
+        alias_rewrite_expr(e->u.index.index);
+        break;
+    case EXPR_LEN:
+        alias_rewrite_expr(e->u.len.expr);
+        break;
+    case EXPR_DEREF:
+        alias_rewrite_expr(e->u.deref.ptr);
+        break;
+    case EXPR_FIELD:
+        alias_rewrite_expr(e->u.field.base);
+        break;
+    case EXPR_TRY_MARK:
+        alias_rewrite_expr(e->u.try_mark.expr);
+        break;
+    case EXPR_ARENA_ALLOC:
+        alias_rewrite_expr(e->u.arena_alloc.size_expr);
+        break;
+    default:
+        break;
+    }
+}
+
+static void alias_rewrite_stmt(Stmt *s) {
+    if (!s) return;
+    switch (s->type) {
+    case STMT_ASSIGN:            alias_rewrite_expr(s->u.assign.value); break;
+    case STMT_INDEX_ASSIGN:      alias_rewrite_expr(s->u.index_assign.index);
+                                 alias_rewrite_expr(s->u.index_assign.value); break;
+    case STMT_DEREF_ASSIGN:      alias_rewrite_expr(s->u.deref_assign.ptr);
+                                 alias_rewrite_expr(s->u.deref_assign.value); break;
+    case STMT_FIELD_ASSIGN:      alias_rewrite_expr(s->u.field_assign.value); break;
+    case STMT_RETURN:            alias_rewrite_expr(s->u.ret.value); break;
+    case STMT_OUT:
+        for (int i = 0; i < s->u.out.count; i++)
+            if (s->u.out.items[i].kind == OUT_EXPR)
+                alias_rewrite_expr(s->u.out.items[i].expr);
+        break;
+    case STMT_WRITEFILE:         alias_rewrite_expr(s->u.writefile.value); break;
+    case STMT_IF:                alias_rewrite_expr(s->u.iff.cond);
+                                 alias_rewrite_block(s->u.iff.body);
+                                 alias_rewrite_block(s->u.iff.else_body); break;
+    case STMT_WHILE:             alias_rewrite_expr(s->u.whil.cond);
+                                 alias_rewrite_block(s->u.whil.body); break;
+    case STMT_FOR:               alias_rewrite_stmt(s->u.forr.init);
+                                 alias_rewrite_expr(s->u.forr.cond);
+                                 alias_rewrite_stmt(s->u.forr.step);
+                                 alias_rewrite_block(s->u.forr.body); break;
+    case STMT_EXPR:              alias_rewrite_expr(s->u.expr.expr); break;
+    case STMT_BLOCK:             alias_rewrite_block(s); break;
+    case STMT_FUNCTION:          alias_rewrite_block(s->u.func.body); break;
+    case STMT_MAIN:              alias_rewrite_block(s->u.mainn.body); break;
+    case STMT_ATOMIC:            alias_rewrite_expr(s->u.atomic.ptr);
+                                 alias_rewrite_expr(s->u.atomic.val);
+                                 alias_rewrite_expr(s->u.atomic.cmp); break;
+    case STMT_CPU_REG:           alias_rewrite_expr(s->u.cpu_reg.val); break;
+    case STMT_DEBUG_OUT:         alias_rewrite_expr(s->u.debug_out.val); break;
+    case STMT_SPINLOCK:          alias_rewrite_expr(s->u.spinlock.lock_var); break;
+    case STMT_ARENA_ALLOC:       alias_rewrite_expr(s->u.arena_alloc.size_expr); break;
+    case STMT_STATIC_VAR:        alias_rewrite_expr(s->u.static_var.init); break;
+    case STMT_TRY:               alias_rewrite_block(s->u.try_stmt.body);
+                                 alias_rewrite_block(s->u.try_stmt.catch_body); break;
+    default:                     break;
+    }
+}
+
+static void alias_rewrite_block(Stmt *blk) {
+    if (!blk) return;
+    if (blk->type == STMT_BLOCK) {
+        for (Stmt *s = blk->u.block.body; s; s = s->next)
+            alias_rewrite_stmt(s);
+    } else {
+        alias_rewrite_stmt(blk);
+    }
+}
+
+static void resolve_use_aliases(Stmt *prog) {
+    for (Stmt *s = prog; s; s = s->next)
+        alias_rewrite_stmt(s);
+}
+
 static Stmt *parse_program(void) {
     Stmt head = {0};
     Stmt *tail = &head;
@@ -3210,6 +3403,8 @@ static Stmt *parse_program(void) {
         Stmt *s = parse_statement();
         if (s) { tail->next = s; tail = s; }
     }
+    /* 全程序别名归一: 让作用域检查、IR/C 代码生成、直译后端看到同一份 AST */
+    resolve_use_aliases(head.next);
     return head.next;
 }
 
@@ -3533,6 +3728,20 @@ static void collect_functions(Stmt *prog, FuncTable *ft) {
     { VarType p[] = {TYPE_BOX}; ft_add(ft, "__maz_method_clear", p, 1, TYPE_BOX, 1); }
 
     for (Stmt *s = prog; s; s = s->next) {
+        if (s->type == STMT_EXTERN) {
+            /* FFI 声明也要进函数表, 否则调用点被作用域检查判 E1044。
+             * defined=0: 只有声明没有定义, IR 层据此发 declare。 */
+            VarType ptypes[MAX_PARAMS];
+            for (int i = 0; i < s->u.extern_func.param_count && i < MAX_PARAMS; i++) {
+                VarType pt = s->u.extern_func.params[i].ts.type;
+                ptypes[i] = (pt != TYPE_UNKNOWN && pt != 0) ? pt : TYPE_INT;
+                s->u.extern_func.params[i].ts.type = ptypes[i];
+            }
+            VarType ret = s->u.extern_func.ret_type.type;
+            if (ret == TYPE_UNKNOWN || ret == 0) ret = TYPE_INT;
+            s->u.extern_func.ret_type.type = ret;
+            ft_add(ft, s->u.extern_func.name, ptypes, s->u.extern_func.param_count, ret, 0);
+        }
         if (s->type == STMT_FUNCTION) {
             VarType ptypes[MAX_PARAMS];
             for (int i = 0; i < s->u.func.param_count && i < MAX_PARAMS; i++) {
@@ -3636,6 +3845,10 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
         infer_expr(e->u.len.expr, sc, ft);
         e->value_type = TYPE_INT;
         break;
+    case EXPR_ARENA_ALLOC:
+        infer_expr(e->u.arena_alloc.size_expr, sc, ft);
+        e->value_type = TYPE_POINTER;
+        break;
     case EXPR_ADDRESSOF: {
         SymEntry *v = scope_lookup(sc, e->u.addr.name, TYPE_UNKNOWN);
         if (v) e->ptr_base = v->type;
@@ -3702,6 +3915,20 @@ static void infer_block(Stmt *blk, Scope *sc, FuncTable *ft) {
     } else {
         infer_stmt(blk, sc, ft);
     }
+}
+
+/* 原子操作首参的"地址语义"检查:
+ * 只认 &变量 或推断为指针类型的表达式; 值语义一律 E1050, 避免后端把值当地址。
+ * g_atomic_sem_checked 防止 infer_program 被多个后端重复调用时重复报错。 */
+static int g_atomic_sem_checked = 0;
+static void check_atomic_address(Expr *ptr, int line, int col, const char *op) {
+    if (g_maz_trust_programmer || g_atomic_sem_checked) return;
+    if (!ptr) return;
+    if (ptr->type == EXPR_ADDRESSOF) return;
+    if (ptr->value_type == TYPE_POINTER) return;
+    g_atomic_sem_checked = 1;
+    err_at(line, col, 1050,
+        "%s 首参必须是地址 (&变量 或指针表达式), 光给个值编译器小姐只能往野地址上撞", op);
 }
 
 static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
@@ -3854,6 +4081,23 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         }
         break;
     }
+    case STMT_ATOMIC:
+        /* 原子/自旋锁首参必须是"地址": 推断后按类型检查, 不再一刀切只看 & 语法 */
+        infer_expr(s->u.atomic.ptr, sc, ft);
+        infer_expr(s->u.atomic.val, sc, ft);
+        if (s->u.atomic.cmp) infer_expr(s->u.atomic.cmp, sc, ft);
+        check_atomic_address(s->u.atomic.ptr, s->line, s->col,
+                             s->u.atomic.op);
+        break;
+    case STMT_SPINLOCK:
+        if (s->u.spinlock.lock_var) {
+            infer_expr(s->u.spinlock.lock_var, sc, ft);
+            if (strcmp(s->u.spinlock.op, "lock") == 0 ||
+                strcmp(s->u.spinlock.op, "unlock") == 0)
+                check_atomic_address(s->u.spinlock.lock_var, s->line, s->col,
+                                     s->u.spinlock.op);
+        }
+        break;
     case STMT_WRITEFILE:
         infer_expr(s->u.writefile.value, sc, ft);
         break;
@@ -4997,6 +5241,34 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
         return r;
     }
+    case EXPR_ARENA_ALLOC: {
+        const char *an = e->u.arena_alloc.arena_name;
+        int brk_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = load i8*, i8** @arena_%s_brk", brk_reg, an);
+        char sz[64];
+        if (e->u.arena_alloc.size_expr &&
+            e->u.arena_alloc.size_expr->type == EXPR_NUMBER &&
+            e->u.arena_alloc.size_expr->u.num.is_int) {
+            snprintf(sz, sizeof(sz), "%lld", e->u.arena_alloc.size_expr->u.num.ival);
+        } else if (e->u.arena_alloc.size_expr) {
+            IRVal sv = ir_gen_expr(g, e->u.arena_alloc.size_expr);
+            sv = ir_convert(g, sv, TYPE_LONG_LONG, line);
+            snprintf(sz, sizeof(sz), "%s", sv.str);
+        } else {
+            strcpy(sz, "0");
+        }
+        int next_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = getelementptr i8, i8* %%r%d, i64 %s",
+                   next_reg, brk_reg, sz);
+        ir_emit_nd(g, "store i8* %%r%d, i8** @arena_%s_brk", next_reg, an);
+        /* 指针在本 IR 后端按 i64 整数表示, 与 EXPR_ADDRESSOF 对齐 */
+        int int_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = ptrtoint i8* %%r%d to i64", int_reg, brk_reg);
+        IRVal r;
+        r.type = TYPE_POINTER;
+        snprintf(r.str, sizeof(r.str), "%%r%d", int_reg);
+        return r;
+    }
     case EXPR_ADDRESSOF: {
         SymEntry *v = scope_lookup(g->scope, e->u.addr.name, TYPE_UNKNOWN);
         if (!v || v->alloca_reg < 0) {
@@ -5744,11 +6016,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         /* 创建 arena: 分配一块堆内存 (bump allocator) */
         const char *aname = s->u.arena_create.name;
         int size = s->u.arena_create.size;
-        /* 全局变量: arena 基址指针 */
-        fprintf(g->out, "@arena_%s_base = global i8* null\n", aname);
-        fprintf(g->out, "@arena_%s_brk = global i8* null\n", aname);
-        fprintf(g->out, "@arena_%s_end = global i8* null\n", aname);
-        /* 初始化: 在函数中通过 calloc 分配 */
+        /* 全局变量已在 ir_gen_program 程序级发射; 这里只做初始化 */
         int init_reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = call i8* @calloc(i64 1, i64 %d)", init_reg, size);
         ir_emit_nd(g, "store i8* %%r%d, i8** @arena_%s_base", init_reg, aname);
@@ -5760,12 +6028,36 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     }
 
     case STMT_ARENA_ALLOC: {
-        /* 从 arena 分配: bump 指针前进 */
+        /* 从 arena 分配: bump 指针前进 size 字节, 旧指针写入变量 */
         const char *aname = s->u.arena_alloc.arena_name;
         int brk_reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = load i8*, i8** @arena_%s_brk", brk_reg, aname);
-        /* 返回 brk 指针 (由赋值语句写入变量) */
-        /* 这里简化: 生成一个 alloca 并返回 */
+        /* size: 常量直接发, 表达式走 ir_gen_expr 并扩展到 i64 */
+        char size_str[64];
+        if (s->u.arena_alloc.size_expr &&
+            s->u.arena_alloc.size_expr->type == EXPR_NUMBER &&
+            s->u.arena_alloc.size_expr->u.num.is_int) {
+            snprintf(size_str, sizeof(size_str), "%lld",
+                     s->u.arena_alloc.size_expr->u.num.ival);
+        } else if (s->u.arena_alloc.size_expr) {
+            IRVal sv = ir_gen_expr(g, s->u.arena_alloc.size_expr);
+            sv = ir_convert(g, sv, TYPE_LONG_LONG, line);
+            snprintf(size_str, sizeof(size_str), "%s", sv.str);
+        } else {
+            strcpy(size_str, "0");
+        }
+        int next_reg = ir_newreg(g);
+        ir_emit_nd(g, "%%r%d = getelementptr i8, i8* %%r%d, i64 %s",
+                   next_reg, brk_reg, size_str);
+        ir_emit_nd(g, "store i8* %%r%d, i8** @arena_%s_brk", next_reg, aname);
+        /* 登记分配结果变量 (i8*), 供后续解引用/赋值语句使用 */
+        SymEntry *v = scope_lookup(g->scope, s->u.arena_alloc.var_name, TYPE_UNKNOWN);
+        if (!v) v = scope_add(g->scope, s->u.arena_alloc.var_name, TYPE_POINTER);
+        if (v->alloca_reg < 0) {
+            v->alloca_reg = ir_newreg(g);
+            ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
+        }
+        ir_emit_nd(g, "store i8* %%r%d, i8** %%v%d", brk_reg, v->alloca_reg);
         break;
     }
 
@@ -6049,6 +6341,8 @@ static void ir_emit_runtime_decls(IRGen *g) {
     fprintf(g->out, "declare void @maz_init()\n");
     fprintf(g->out, "declare void @maz_cleanup()\n");
     fprintf(g->out, "declare i8* @malloc(i32)\n");
+    fprintf(g->out, "declare i8* @calloc(i64, i64)\n");
+    fprintf(g->out, "declare void @free(i8*)\n");
     fprintf(g->out, "declare i8* @maz_str_dup(i8*)\n");
     fprintf(g->out, "declare i8* @maz_str_concat(i8*, i8*)\n");
     fprintf(g->out, "declare i32 @maz_str_cmp(i8*, i8*)\n");
@@ -6333,8 +6627,8 @@ static void ir_gen_entry(IRGen *g, Stmt *prog) {
         }
     }
     if (!entry_func) {
-        fprintf(stderr, "编译器小姐[E1046]: @entry 指定的函数 '%s' 查无此人\n", g_entry_name);
-        exit(1);
+        err_at(1, 1, 1046, "@entry 指定的函数 '%s' 查无此人", g_entry_name);
+        return;
     }
     fprintf(g->out, "; 入口函数 %s\n", g_entry_name);
     fprintf(g->out, "define void @%s() #1 {\n", g_entry_name);
@@ -6361,6 +6655,50 @@ static void ir_gen_asm_stmt(IRGen *g, Stmt *s) {
 }
 
 /* 生成完整程序 */
+/* FFI 声明查重: 避免同一函数在"外部函数声明"和"FFI declare"发两遍 */
+static int is_extern_declared(Stmt *prog, const char *name) {
+    for (Stmt *s = prog; s; s = s->next)
+        if (s->type == STMT_EXTERN && strcmp(s->u.extern_func.name, name) == 0)
+            return 1;
+    return 0;
+}
+
+/* arena 语句可以出现在 main / 函数体 / 嵌套块中; 全局变量必须发在程序级 */
+#define MAZ_MAX_ARENAS 64
+static void arena_collect_walk(Stmt *s, char names[][128], int *n) {
+    if (!s) return;
+    if (s->type == STMT_ARENA_CREATE) {
+        int dup = 0;
+        for (int i = 0; i < *n; i++)
+            if (strcmp(names[i], s->u.arena_create.name) == 0) dup = 1;
+        if (!dup && *n < MAZ_MAX_ARENAS) {
+            snprintf(names[*n], 128, "%s", s->u.arena_create.name);
+            (*n)++;
+        }
+    }
+    switch (s->type) {
+    case STMT_BLOCK:       arena_collect_walk(s->u.block.body, names, n); break;
+    case STMT_FUNCTION:    arena_collect_walk(s->u.func.body, names, n); break;
+    case STMT_MAIN:        arena_collect_walk(s->u.mainn.body, names, n); break;
+    case STMT_IF:          arena_collect_walk(s->u.iff.body, names, n);
+                           arena_collect_walk(s->u.iff.else_body, names, n); break;
+    case STMT_WHILE:       arena_collect_walk(s->u.whil.body, names, n); break;
+    case STMT_FOR:         arena_collect_walk(s->u.forr.init, names, n);
+                           arena_collect_walk(s->u.forr.step, names, n);
+                           arena_collect_walk(s->u.forr.body, names, n); break;
+    case STMT_TRY:         arena_collect_walk(s->u.try_stmt.body, names, n);
+                           arena_collect_walk(s->u.try_stmt.catch_body, names, n); break;
+    default: break;
+    }
+}
+
+static int arena_collect(Stmt *prog, char names[][128]) {
+    int n = 0;
+    for (Stmt *s = prog; s; s = s->next)
+        arena_collect_walk(s, names, &n);
+    return n;
+}
+
 static void ir_gen_program(IRGen *g, Stmt *prog, const char *filename, Platform target) {
     g->src_file = filename;
 
@@ -6396,6 +6734,18 @@ static void ir_gen_program(IRGen *g, Stmt *prog, const char *filename, Platform 
     ir_emit_struct_types(g);
     if (!g_freestanding)
         ir_emit_runtime_decls(g);
+    /* arena 全局状态放程序级, 不能插在 define { ... } 中间 */
+    {
+        char names[MAZ_MAX_ARENAS][128];
+        int n = arena_collect(prog, names);
+        if (n) fprintf(g->out, "; Arena 全局状态\n");
+        for (int i = 0; i < n; i++) {
+            fprintf(g->out, "@arena_%s_base = global i8* null\n", names[i]);
+            fprintf(g->out, "@arena_%s_brk = global i8* null\n", names[i]);
+            fprintf(g->out, "@arena_%s_end = global i8* null\n", names[i]);
+        }
+        if (n) fprintf(g->out, "\n");
+    }
 
     /* 全局错误处理变量 */
     fprintf(g->out, "\n; 错误处理全局变量\n");
@@ -6408,6 +6758,7 @@ static void ir_gen_program(IRGen *g, Stmt *prog, const char *filename, Platform 
         int emitted = 0;
         for (FuncEntry *e = g->ft->head; e; e = e->next) {
             if (e->defined) continue; /* 跳过已定义函数 */
+            if (is_extern_declared(prog, e->name)) continue; /* 下面 FFI 块统一发 */
             /* 跳过内置函数 (已在运行时声明中发出) */
             if (strcmp(e->name, "itos") == 0 || strcmp(e->name, "ltos") == 0 ||
                 strcmp(e->name, "dtos") == 0 || strcmp(e->name, "atoi") == 0 ||
@@ -6665,6 +7016,14 @@ static void auto_build_libmaz(void) {
     int rc = system(cmd);
     if (rc == 0) {
         fprintf(stderr, "[mazc] 自动构建 libmaz.a 成功\n");
+    } else {
+        /* 不再静默: 记录失败, 让找不到运行时库时的诊断给出线索 */
+        static int warned = 0;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "编译器小姐[E3004]: 自动构建 libmaz.a 失败 (C 工具链返回 %d), "
+                            "后续链接可能因缺运行时库报错\n", tool_fail_status(rc));
+        }
     }
 }
 
@@ -6850,6 +7209,9 @@ static void c_collect_strings_expr(Expr *e) {
     case EXPR_DEREF:
         c_collect_strings_expr(e->u.deref.ptr);
         break;
+    case EXPR_ARENA_ALLOC:
+        c_collect_strings_expr(e->u.arena_alloc.size_expr);
+        break;
     case EXPR_ADDRESSOF:
         break;
     default: break;
@@ -6919,7 +7281,49 @@ static void c_collect_strings_stmt(Stmt *s) {
     case STMT_MAIN:
         c_collect_strings_block(s->u.mainn.body);
         break;
-    default: break;
+    /* 以下语句同样会发射含字符串常量的表达式/子块, 必须一并预扫描;
+     * 漏掉 TRY 曾导致 __maz_cstr_N 未声明 (E4001)。 */
+    case STMT_TRY:
+        c_collect_strings_block(s->u.try_stmt.body);
+        c_collect_strings_block(s->u.try_stmt.catch_body);
+        break;
+    case STMT_FIELD_ASSIGN:
+        c_collect_strings_expr(s->u.field_assign.value);
+        break;
+    case STMT_ATOMIC:
+        c_collect_strings_expr(s->u.atomic.ptr);
+        c_collect_strings_expr(s->u.atomic.val);
+        c_collect_strings_expr(s->u.atomic.cmp);
+        break;
+    case STMT_CPU_REG:
+        c_collect_strings_expr(s->u.cpu_reg.val);
+        break;
+    case STMT_DEBUG_OUT:
+        c_collect_strings_expr(s->u.debug_out.val);
+        break;
+    case STMT_SPINLOCK:
+        c_collect_strings_expr(s->u.spinlock.lock_var);
+        break;
+    case STMT_ARENA_ALLOC:
+        c_collect_strings_expr(s->u.arena_alloc.size_expr);
+        break;
+    case STMT_STATIC_VAR:
+        c_collect_strings_expr(s->u.static_var.init);
+        break;
+    /* 显式登记"不含字符串"的语句类型: 新增 StmtType 时若忘了在上面补 case,
+     * 下面 default 会发 E1059 而非静默漏收集 (B1 复发防线)。 */
+    case STMT_CREATE:      case STMT_KILL:        case STMT_SIMPLE_CMD:
+    case STMT_GOTO:        case STMT_LABEL:       case STMT_IN:
+    case STMT_MAZ:         case STMT_BREAK:       case STMT_CONTINUE:
+    case STMT_STRUCT:      case STMT_ASM:         case STMT_ENTRY:
+    case STMT_MEMBAR:      case STMT_BORROW:      case STMT_BORROW_MUT:
+    case STMT_DROP:        case STMT_ARENA_CREATE: case STMT_ARENA_FREE:
+    case STMT_IMPORT:      case STMT_USE:         case STMT_EXTERN:
+        break;
+    default:
+        err_at(s->line, s->col, 1059,
+               "C 字符串预扫描未登记语句类型 %d, 可能漏收集字符串常量", (int)s->type);
+        break;
     }
 }
 
@@ -6986,7 +7390,11 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
         break;
     case EXPR_STRING: {
         int sid = c_get_string(e->u.str.s);
-        fprintf(out, "maz_str_dup(__maz_cstr_%d)", sid);
+        /* freestanding 不链接运行时库: 直接引用静态字符串常量 */
+        if (g_freestanding)
+            fprintf(out, "(char*)__maz_cstr_%d", sid);
+        else
+            fprintf(out, "maz_str_dup(__maz_cstr_%d)", sid);
         break;
     }
     case EXPR_IDENT: {
@@ -7129,6 +7537,20 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
             fprintf(out, ")");
         }
         break;
+    case EXPR_ARENA_ALLOC: {
+        /* GNU 语句表达式: 保存旧 brk → 推进 size → 以指针整数值返回 */
+        static int av_id = 0;
+        int id = ++av_id;
+        const char *an = e->u.arena_alloc.arena_name;
+        fprintf(out, "({ void *__maz_av%d = (void*)arena_%s_brk; "
+                     "arena_%s_brk += (size_t)(", id, an, an);
+        if (e->u.arena_alloc.size_expr)
+            c_gen_expr(out, e->u.arena_alloc.size_expr, sc);
+        else
+            fprintf(out, "0");
+        fprintf(out, "); (long long)(uintptr_t)__maz_av%d; })", id);
+        break;
+    }
     case EXPR_ADDRESSOF:
         { SymEntry *v = scope_lookup(sc, e->u.addr.name, TYPE_UNKNOWN);
         fprintf(out, "((long long)(uintptr_t)&%s)", c_var_name(e->u.addr.name, v ? v->type : TYPE_UNKNOWN)); }
@@ -7193,6 +7615,24 @@ static void c_gen_stmt_inline(FILE *out, Stmt *s, Scope *sc) {
     }
 }
 
+/* 原子操作按被指向对象的真实宽度生成, 不再硬编码 int*:
+ * &long long 变量 → (long long*), &u8 → (uint8_t*), 指针表达式 → ptr_base。 */
+static const char *c_atomic_pointee(Expr *ptr) {
+    VarType base = TYPE_UNKNOWN;
+    if (ptr && ptr->type == EXPR_ADDRESSOF && ptr->ptr_base != TYPE_UNKNOWN)
+        base = ptr->ptr_base;
+    else if (ptr && ptr->ptr_base != TYPE_UNKNOWN)
+        base = ptr->ptr_base;
+    switch (base) {
+    case TYPE_LONG_LONG: case TYPE_U64: case TYPE_S64: return "long long";
+    case TYPE_U32: case TYPE_S32: return "int";
+    case TYPE_U16: case TYPE_S16: return "uint16_t";
+    case TYPE_U8:  case TYPE_S8:  return "uint8_t";
+    case TYPE_DOUBLE: return "double";
+    default: return "int";
+    }
+}
+
 static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     if (!s) return;
     c_emit_indent(out, indent);
@@ -7208,7 +7648,8 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             } else {
                 fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(s->u.create.vars[i].name, vt));
                 if (vt == TYPE_BOX) fprintf(out, "maz_box_create()");
-                else if (vt == TYPE_TXT || vt == TYPE_DOCX) fprintf(out, "maz_str_dup(\"\")");
+                else if (vt == TYPE_TXT || vt == TYPE_DOCX)
+                    fprintf(out, g_freestanding ? "(char*)\"\"" : "maz_str_dup(\"\")");
                 else if (vt == TYPE_DOUBLE) fprintf(out, "0.0");
                 else fprintf(out, "0");
                 fprintf(out, ";\n");
@@ -7454,23 +7895,24 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         break;
     }
     case STMT_ATOMIC: {
+        const char *apty = c_atomic_pointee(s->u.atomic.ptr);
         if (strcmp(s->u.atomic.op, "add") == 0) {
-            fprintf(out, "__atomic_fetch_add((int*)(uintptr_t)");
+            fprintf(out, "__atomic_fetch_add((%s*)(uintptr_t)", apty);
             c_gen_expr(out, s->u.atomic.ptr, sc);
             fprintf(out, ", ");
             c_gen_expr(out, s->u.atomic.val, sc);
             fprintf(out, ", __ATOMIC_SEQ_CST);\n");
         } else if (strcmp(s->u.atomic.op, "cmpxchg") == 0) {
-            fprintf(out, "{ int __maz_expected = ");
+            fprintf(out, "{ %s __maz_expected = (", apty);
             c_gen_expr(out, s->u.atomic.cmp, sc);
-            fprintf(out, "; __atomic_compare_exchange_n((int*)(uintptr_t)");
+            fprintf(out, "); __atomic_compare_exchange_n((%s*)(uintptr_t)", apty);
             c_gen_expr(out, s->u.atomic.ptr, sc);
             fprintf(out, ", &__maz_expected, ");
             c_gen_expr(out, s->u.atomic.val, sc);
             fprintf(out, ", 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }\n");
         } else {
             /* xchg */
-            fprintf(out, "__atomic_exchange_n((int*)(uintptr_t)");
+            fprintf(out, "__atomic_exchange_n((%s*)(uintptr_t)", apty);
             c_gen_expr(out, s->u.atomic.ptr, sc);
             fprintf(out, ", ");
             c_gen_expr(out, s->u.atomic.val, sc);
@@ -7530,12 +7972,13 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         break;
     }
     case STMT_SPINLOCK: {
+        const char *lpty = c_atomic_pointee(s->u.spinlock.lock_var);
         if (strcmp(s->u.spinlock.op, "lock") == 0) {
-            fprintf(out, "while (__atomic_exchange_n((int*)(uintptr_t)");
+            fprintf(out, "while (__atomic_exchange_n((%s*)(uintptr_t)", lpty);
             c_gen_expr(out, s->u.spinlock.lock_var, sc);
             fprintf(out, ", 1, __ATOMIC_SEQ_CST)) __asm__ volatile(\"pause\");\n");
         } else if (strcmp(s->u.spinlock.op, "unlock") == 0) {
-            fprintf(out, "__atomic_store_n((int*)(uintptr_t)");
+            fprintf(out, "__atomic_store_n((%s*)(uintptr_t)", lpty);
             c_gen_expr(out, s->u.spinlock.lock_var, sc);
             fprintf(out, ", 0, __ATOMIC_SEQ_CST);\n");
         } else {
@@ -7546,21 +7989,25 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     }
     case STMT_ARENA_CREATE: {
         fprintf(out, "/* arena %s (%d bytes) */\n", s->u.arena_create.name, s->u.arena_create.size);
-        fprintf(out, "static uint8_t *arena_%s_base = NULL;\n", s->u.arena_create.name);
-        fprintf(out, "static uint8_t *arena_%s_brk = NULL;\n", s->u.arena_create.name);
         fprintf(out, "arena_%s_base = (uint8_t*)calloc(1, %d);\n", s->u.arena_create.name, s->u.arena_create.size);
         fprintf(out, "arena_%s_brk = arena_%s_base;\n", s->u.arena_create.name, s->u.arena_create.name);
         break;
     }
     case STMT_ARENA_ALLOC: {
-        fprintf(out, "/* arena_alloc(%s) */\n", s->u.arena_alloc.arena_name);
-        fprintf(out, "void *%s = arena_%s_brk;\n", s->u.arena_alloc.var_name, s->u.arena_alloc.arena_name);
-        fprintf(out, "arena_%s_brk += %d;\n", s->u.arena_alloc.arena_name, 8);
+        fprintf(out, "/* arena_alloc(%s, size) */\n", s->u.arena_alloc.arena_name);
+        fprintf(out, "void *%s = (void*)arena_%s_brk;\n", s->u.arena_alloc.var_name, s->u.arena_alloc.arena_name);
+        fprintf(out, "arena_%s_brk += (size_t)(", s->u.arena_alloc.arena_name);
+        if (s->u.arena_alloc.size_expr)
+            c_gen_expr(out, s->u.arena_alloc.size_expr, sc);
+        else
+            fprintf(out, "0");
+        fprintf(out, ");\n");
         break;
     }
     case STMT_ARENA_FREE: {
         fprintf(out, "free(arena_%s_base);\n", s->u.arena_free.name);
         fprintf(out, "arena_%s_base = NULL;\n", s->u.arena_free.name);
+        fprintf(out, "arena_%s_brk = NULL;\n", s->u.arena_free.name);
         break;
     }
     case STMT_BORROW:
@@ -7606,6 +8053,9 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         /* extern 声明: 在 c_gen_program 中生成, 此处无需处理 */
         break;
     default:
+        /* 新增 StmtType 必须显式登记生成逻辑, 否则报错而不是静默丢语句 */
+        err_at(s->line, s->col, 1061,
+               "C 代码生成未登记语句类型 %d", (int)s->type);
         fprintf(out, "/* unhandled stmt %d */\n", s->type);
         break;
     case STMT_IMPORT:
@@ -7662,6 +8112,8 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
 
     fprintf(out, "/* Generated by mazc from %s */\n", filename);
     fprintf(out, "#include <stdint.h>\n");
+    fprintf(out, "#include <stddef.h>\n");  /* NULL / size_t */
+    fprintf(out, "#include <stdlib.h>\n"); /* calloc / free: arena 需要 */
     if (!g_freestanding)
         fprintf(out, "#include \"maz_runtime.h\"\n");
     fprintf(out, "\n");
@@ -7696,6 +8148,18 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
     }
     if (has_static_emitted) fprintf(out, "\n");
 
+    /* Arena 静态状态必须在文件作用域发, 不能塞进函数体 (static 初始化器非法) */
+    {
+        char names[MAZ_MAX_ARENAS][128];
+        int n = arena_collect(prog, names);
+        if (n) fprintf(out, "/* Arena 全局状态 */\n");
+        for (int i = 0; i < n; i++) {
+            fprintf(out, "static uint8_t *arena_%s_base = NULL;\n", names[i]);
+            fprintf(out, "static uint8_t *arena_%s_brk = NULL;\n", names[i]);
+        }
+        if (n) fprintf(out, "\n");
+    }
+
     /* 发出共享字符串常量 (相同字符串共用一个全局变量) */
     if (c_strs) {
         for (StrConst *c = c_strs; c; c = c->next) {
@@ -7706,9 +8170,12 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
         fprintf(out, "\n");
     }
 
-    /* 前向声明 */
+    /* 前向声明 (entry 函数由下方 naked wrapper 定义为 void, 不能再声明成 int) */
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
+            if (g_freestanding && g_entry_name[0] &&
+                strcmp(s->u.func.name, g_entry_name) == 0)
+                continue;
             VarType ret = s->u.func.ret_type.type;
             if (ret == TYPE_UNKNOWN || ret == 0) ret = TYPE_INT;
             fprintf(out, "%s %s(", c_type_str(ret), s->u.func.name);
@@ -7805,6 +8272,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
         return 1;
     }
     arena_init(&g_arena);
+    g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
@@ -7825,6 +8293,11 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     }
     /* 直译后端依赖 AST 上的 value_type / ptr_base 做浮点与指针分派 */
     infer_program(prog, &g_ft);
+    if (g_error_count > 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 类型/语义检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        free(src);
+        return 1;
+    }
     char nerr[512];
     int rc = maz_native_compile_program(prog, output, kind, opt_level, nerr, sizeof(nerr));
     if (rc == 0) {
@@ -7872,6 +8345,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     }
 
     arena_init(&g_arena);
+    g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
@@ -7900,6 +8374,11 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     c_gen_program(c_file, prog, input, opt_level);
     fclose(c_file);
     free(src);
+    if (g_error_count > 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 代码生成阶段翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        remove(c_path);
+        return 1;
+    }
 
     const char *out_name = output ? output : "a.out";
 
@@ -7922,7 +8401,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
         if (rc != 0) {
             fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车 (freestanding), 零件没拼上\n");
             remove(c_path);
-            return rc;
+            return tool_fail_status(rc);
         }
         remove(c_path);
         printf("C 代码编译成功: %s -> %s (freestanding)\n", input, out_name);
@@ -7971,11 +8450,69 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     if (rc != 0) {
         fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车, 零件没拼上\n");
         remove(c_path);
-        return rc;
+        return tool_fail_status(rc);
     }
 
     remove(c_path);
     printf("C 代码编译成功: %s -> %s\n", input, out_name);
+    return 0;
+}
+
+/* 备选路径: 生成 C 代码再用宿主机 C 编译器编成 .o (不依赖 clang)。
+ * 与 LLVM IR 路径语义等价, 供多文件链接在缺 clang 的环境使用。 */
+static int compile_c_to_object(const char *input, const char *obj_path,
+                               int debug, int opt_level) {
+    if (g_freestanding) {
+        fprintf(stderr, "编译器小姐[E4002]: freestanding 内核按设计走 LLVM IR 路径, "
+                        "需要 clang 汇编 .ll (C 后端不生成内核入口/特权指令)\n");
+        return 1;
+    }
+    long size;
+    char *src = read_file(input, &size);
+    if (!src) {
+        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
+        return 1;
+    }
+    arena_init(&g_arena);
+    /* 二次解析 (IR 路径已 parse 过一次): 清空模块/别名表, 否则 use 别名重复报 E1055 */
+    g_alias_count = 0; g_export_count = 0; g_module_count = 0;
+    g_import_chain_depth = 0;
+    memset(&g_lex, 0, sizeof(g_lex));
+    g_lex.src = src; g_lex.size = size; g_lex.line = 1; g_lex.col = 0;
+    g_structs = NULL;
+    precollect_struct_names(src);
+    g_atomic_sem_checked = 0;
+    Stmt *prog = parse_program();
+    struct_collect(prog);
+    if (g_error_count > 0 || (!g_maz_trust_programmer && scope_check_program(prog) != 0)) {
+        free(src);
+        return 1;
+    }
+    char c_path[512];
+    maz_temp_path(c_path, sizeof(c_path), "mazc", (int)maz_getpid(), "_obj.c");
+    FILE *f = fopen(c_path, "w");
+    if (!f) {
+        fprintf(stderr, "编译器小姐[E3002]: 临时 C 文件 %s 创建失败\n", c_path);
+        free(src);
+        return 1;
+    }
+    c_gen_program(f, prog, input, opt_level);
+    fclose(f);
+    free(src);
+    if (g_error_count > 0) { remove(c_path); return 1; }
+    const char *hdr = find_runtime_header();
+    char incdir[512];
+    if (hdr) maz_dirname(incdir, sizeof(incdir), hdr);
+    else strcpy(incdir, ".");
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), MAZ_CC " -c %s -I%s %s -o %s 2>&1",
+             c_path, incdir, debug ? "-g" : "", obj_path);
+    int rc = system(cmd);
+    remove(c_path);
+    if (rc != 0) {
+        fprintf(stderr, "编译器小姐[E4002]: C 工具链编译 .o 失败 (clang 也不在, 两条路都没走通)\n");
+        return tool_fail_status(rc);
+    }
     return 0;
 }
 
@@ -7994,6 +8531,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     }
 
     arena_init(&g_arena);
+    g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;
@@ -8043,6 +8581,12 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     ir_gen_program(&gen, prog, input, target);
     fclose(ll_file);
     free(src);
+    if (g_error_count > 0) {
+        fprintf(stderr, "编译器小姐[E1045]: IR 生成阶段翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        if (!emit_ir) remove(ll_path);
+        free(gen.dbg.buf);
+        return 1;
+    }
 
     if (emit_ir) {
         printf("生成 LLVM IR: %s\n", ll_path);
@@ -8069,6 +8613,16 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
         else strcat(obj_path, ".o");
     }
 
+    /* 缺 clang 时降级: 生成 C 并用 MAZ_CC -c 编成 .o (纯源码 clone 也能多文件链接) */
+    {
+        char probe[256];
+        snprintf(probe, sizeof(probe), MAZ_CLANG " --version > " MAZ_NULLDEV " 2>&1");
+        if (system(probe) != 0) {
+            remove(ll_path);
+            return compile_c_to_object(input, obj_path, debug, opt_level);
+        }
+    }
+
     char opt_flag[16] = "";
     if (opt_level > 0) snprintf(opt_flag, sizeof(opt_flag), "-O%d", opt_level);
     /* 真正的交叉编译: 传递 --target=<triple> 给 clang */
@@ -8083,7 +8637,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
         fprintf(stderr, "编译器小姐[E4002]: clang 罢工了 (装个 clang, 或者体谅她用 C 模式)\n");
         remove(ll_path);
         free(gen.dbg.buf);
-        return rc;
+        return tool_fail_status(rc);
     }
 
     remove(ll_path);
@@ -8132,7 +8686,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
         int rc = system(cmd);
         if (rc != 0) {
             fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
-            return rc;
+            return tool_fail_status(rc);
         }
         printf("链接成功: %s (freestanding)\n", output);
         return 0;
@@ -8169,7 +8723,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     int rc = system(cmd);
     if (rc != 0) {
         fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
-        return rc;
+        return tool_fail_status(rc);
     }
     printf("链接成功: %s\n", output);
     return 0;
@@ -8343,7 +8897,8 @@ int main(int argc, char **argv) {
 
     if (has_src) {
         /* 单源码文件且非 freestanding: 优先走主力直译后端 (ELF/PE/WASM, 零 clang 依赖)。
-         * 只有多文件混合源码 + .o 链接时才用下方老的 LLVM IR → .o 路径 (备选)。 */
+         * freestanding 内核按设计走 LLVM IR 路径 (依赖 clang); 多文件混合源码 + .o
+         * 链接也走 IR → .o, 但缺 clang 时自动降级为 C → .o。 */
         if (n_inputs == 1 && !g_freestanding && !has_obj) {
             const char *out = output ? output : "a.out";
             return compile_c_mode(input_files[0], out, debug, opt_level, target);
@@ -8531,6 +9086,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     }
 
     arena_init(&g_arena);
+    g_atomic_sem_checked = 0;
     memset(&g_lex, 0, sizeof(g_lex));
     g_lex.src = src;
     g_lex.size = size;

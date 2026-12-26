@@ -234,14 +234,21 @@ main {
 | 控制流 | `if` `else` `for` `while` `break` `continue` `goto`（`-goto`） |
 | 函数 | `function` `return` `main` |
 | 类型 | `int` `long` `double` `char` `txt` `docx` `box` `struct` `u8`~`u64` `s8`~`s64` |
-| 其他 | `len` `set` `start` `end` `wait` `save` `discard` `maz` `-C++` `-maz` |
+| 其他 | `len` `maz` `-C++` `-maz` |
 | 模块系统 | `import` `as` `pub` `use` `namespace` |
 | 错误处理 | `try` `catch` |
-| 泛型 / FFI | `generic` `extern` |
+| FFI | `extern` |
 | 内存管理 | `arena` `arena_alloc` `arena_free` `borrow` `borrow_mut` `drop` |
 | 内核/系统 | `asm` `volatile` `static` `atomic_add` `atomic_cmpxchg` `atomic_xchg` `mb` `rmb` `wmb` `read_cr0`~`read_cr4` `write_cr0`~`write_cr4` `rdmsr` `wrmsr` `spinlock` `spin_lock` `spin_unlock` `maz_putchar` |
 
-> 部分关键字（如 `set` `start` `end` 等）以连字符形式识别（如 `-set` `-start` `-end`）。
+### 保留字 / 规划中（词法层识别，语法层未实现）
+
+| 类别 | 保留字 | 当前行为 |
+|------|--------|----------|
+| 规划中 | `generic` | 报 `E1016`「泛型还在规划中」，不会连环报 `E1001` / `E0001` |
+| 规划中 | `-set` `-start` `-end` `-wait` `-save` `-discard` | 词法层识别为 `TOK_*`，语法层落到「这句太抽象」`E1001` |
+
+> 这些名字只在枚举与关键字表里占位，**不要当成可用语法**；其余上表关键字均有对应的解析与代码生成路径。
 
 ## 运行时库
 
@@ -266,13 +273,18 @@ main {
 
 - **内联汇编**：`asm volatile(...)`，用于内核开发
 - **原子操作与内存屏障**：`atomic_add` / `atomic_cmpxchg` / `atomic_xchg`、`mb` / `rmb` / `wmb`
+  - 首参是**地址**，必须写 `&变量`（如 `atomic_add(&a, 2).`）；写成 `atomic_add(a, 2).` 会在解析期报 `E1050`，避免把变量值当地址解引用导致 segfault
+  - `spin_lock` / `spin_unlock` 同理：`spin_lock(&mylock).`，`spin_unlock(&mylock).`
 - **控制寄存器**：`read_cr0`~`read_cr4`、`write_cr0`~`write_cr4`、`rdmsr` / `wrmsr`
 - **多核 SMP**：`spinlock`、`spin_lock` / `spin_unlock`
 - **内核入口**：`@entry 函数名` 指令；`#[interrupt]` 中断处理函数标记
-- **Arena 与借用检查**：`arena` 系列与 `borrow` / `borrow_mut` / `drop`（轻量借用检查）
+- **Arena 与借用检查**：`arena A(1024).` 创建；`arena_alloc(A, size)` 按 `size` 字节推进 bump 指针（可写可不写结尾句号），`arena_free(A).` 释放。size 在 IR 与 C 两条路径都生效，多次 alloc 各自生成独立变量名；Arena 全局状态在程序级发射。**表达式形式** `p(int*) <== arena_alloc(A, 8).` 会返回分配到的指针，可配合 `*(int)(p) <== 42.` 读写
+- **原子/自旋锁**：首参按被指向对象的真实宽度做原子操作（`&long` → `long long*`、`&u8` → `uint8_t*`），也接受指针表达式；值语义首参报 `E1050`
+- **模块与 FFI**：`import "mod.txt" as m.` + `use m::add.` 后可直接调 `add(3,4)`（别名在解析后统一重写，作用域检查与各后端看到同一符号）；`extern "C" function puts(txt) -> int.` 的参数支持 `名字(类型)` 与只写类型两种形式，声明会登记进函数表；ABI 目前只实现 `"C"`，其它写 `E1060`
 - **模块系统**：`import` / `use` / `pub` / `as` 与 `命名空间::成员`
-- **错误处理**：表达式后缀 `?` 传播错误，`try` / `catch` 语句块
-- **泛型**：`generic` 与 `box(T)` 等泛型参数
+- **错误处理**：表达式后缀 `?` 传播错误，`try` / `catch` 语句块（这两者不在直译后端支持子集内，会自动回退 C 工具链，详见 README「直译后端边界」）
+- **诊断体系**：编译期错误统一走 `E代码 + [行:列]`；借用冲突（`E1012`/`E1014`/`E1015`）、导出/别名溢出（`E1056`/`E1057`/`E1055`）、头文件缺失（`E1058`）、模块缺失/循环依赖（`E1052`/`E1051`）都不再裸 `exit(1)`
+- **泛型**：`box(T)` 泛型参数可用；独立 `generic` 语句尚未实现（见上表保留字）
 
 ## 完整示例
 

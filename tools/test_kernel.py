@@ -16,7 +16,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOST_CC = 'clang' if sys.platform != 'win32' else 'gcc'
+# 自包含: 编 mazc 本体用哪个 C 编译器都行, 不必硬依赖 clang
+HOST_CC = ('clang' if shutil.which('clang') else 'gcc') if sys.platform != 'win32' else 'gcc'
 
 
 def run(cmd, **kw):
@@ -48,13 +49,17 @@ def main():
         kernel = os.path.join(ROOT, 'examples', 'kernel.txt')
         logic = os.path.join(ROOT, 'examples', 'kernel_logic.txt')
 
-        # 1) freestanding 编译
+        # 1) freestanding 编译 (该路径走 LLVM IR -> .o, README 已声明依赖 clang)
         elf = os.path.join(tmp, 'kernel.elf')
-        r = mrun(['--freestanding', '-e', '_start', kernel, '-o', elf])
-        is_elf = (r.returncode == 0 and os.path.exists(elf) and
-                  open(elf, 'rb').read(4) == b'\x7fELF')
-        ok &= check('freestanding 内核编译为 ELF', is_elf,
-                    r.stderr.strip()[:80] if not is_elf else '')
+        is_elf = False
+        if shutil.which('clang') is None:
+            print('%-36s SKIP   (freestanding 按设计走 LLVM IR, 需 clang)' % 'freestanding 内核编译为 ELF')
+        else:
+            r = mrun(['--freestanding', '-e', '_start', kernel, '-o', elf])
+            is_elf = (r.returncode == 0 and os.path.exists(elf) and
+                      open(elf, 'rb').read(4) == b'\x7fELF')
+            ok &= check('freestanding 内核编译为 ELF', is_elf,
+                        r.stderr.strip()[:80] if not is_elf else '')
 
         # 2) Unicorn 模拟执行 COM1
         try:

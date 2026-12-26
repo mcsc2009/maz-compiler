@@ -32,6 +32,22 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
 - LLVM IR / OBJ / C 模式保留为备选 (需 clang/gcc)
 
+#### 直译后端边界 (逐项标注)
+
+主力后端只覆盖上表列出的子集; 下列构造会打印 `[E2001][行:列]` 并回退到 C 工具链 (`--force-c` 可强制走该路径), **不属于直译后端能力**:
+
+| 构造 | 直译后端 | 回退后 |
+|------|----------|--------|
+| `?` 错误传播、`try` / `catch` | 不支持 | C 工具链 (`E2001`) |
+| `https_get` / `https_post`、正则、socket/TLS、多线程 | 不支持 | C 工具链 + 运行时库 |
+| `extern "C" function ...` FFI 声明与调用 | 不支持 | C 工具链 (声明进函数表, IR/C 发 declare) |
+| `arena` / `arena_alloc` / `arena_free`、`borrow` / `drop` | 不支持 | C 工具链 (IR 路径亦可用, 见下)；表达式形式 `arena_alloc(A, size)` 返回分配指针 |
+| `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链; 首参必须 `&变量`, 否则解析期报 `E1050` |
+| 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
+| 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
+
+`https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
+
 ### 其他特性
 
 - **中文风格语法**：语句以句号 `.` 结尾，箭头 `<==` 表示赋值/输入、`==>` 表示输出，例如 `out ==> "你好".`；多个输出项之间也用 `==>` 连接，如 `out ==> a ==> b.`
@@ -39,7 +55,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 - **丰富类型**：`int` `long` `double` `char` `txt` `docx` `box`，以及 `u8`~`u64` / `s8`~`s64` 固定宽度整数、`struct`、指针
 - **多后端**：LLVM IR（`.ll`）、目标文件（`.o`）、C 代码转译、可执行文件，支持多文件编译链接与交叉编译（`--target`）
 - **标准库**：字符串处理、正则、HTTP/HTTPS、socket/TLS、多线程、文件 I/O
-- **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性）
+- **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性；原子/spinlock 首参须写 `&变量`）
 - **图形 IDE**：基于 GLFW + Dear ImGui，内置文件浏览器、编译输出面板、EXE/IR/OBJ 三种编译模式
 - **跨平台**：Windows（MinGW-w64 / g++）与 Linux（gcc/g++）均可构建
 
@@ -59,6 +75,7 @@ maz/
 ├── examples/kernel.txt       maz 迷你内核 (验证 freestanding 内核能力)
 ├── examples/kernel_logic.txt 内核计算逻辑子集 (WASM 可运行版)
 ├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
+├── tools/test_bugfix_regression.py  A/B 类 bug 修复回归 (只需 gcc + ar)
 ├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
@@ -251,7 +268,10 @@ out ==> a ==> b.
 - **IR / OBJ 编译模式**依赖 `clang`（用于把 LLVM IR 汇编为目标文件）；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式，二者零外部依赖。直译 ELF 生成时自动加可执行权限，可直接运行。
 - **Windows 下的 HTTPS / TLS 功能**：由于 MinGW-w64 通常不附带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现（`https_get` / `https_post` / TLS 系列返回空值或错误），其余功能（字符串、列表、I/O、socket 网络、线程等）完整可用。Linux 版保留完整 HTTPS / TLS 支持。
 - IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe。
-- 内核开发、SMP、Arena/借用检查等特性走 freestanding + LLVM IR 路径（依赖 `clang`），仍在实验阶段，接口可能变化；WASM 沙箱不支持内核特权指令，见上文「迷你内核」。
+- 内核开发、SMP、Arena/借用检查等特性走 freestanding + LLVM IR 路径（依赖 `clang`），仍在实验阶段，接口可能变化；WASM 沙箱不支持内核特权指令，见上文「迷你内核」。Arena 也可经 C 回退路径使用，`arena_alloc(A, size)` 的 `size` 在 IR / C 两路径均生效。
+- `import` 的循环依赖 / 模块缺失统一走 `E1051` / `E1052` + `[行:列]` 诊断；`generic` 只报一次 `E1016` 并跳过该语句，不会连环触发 `E0001`。编译期诊断已全量收编为 `E代码 + [行:列]`，不再裸 `exit(1)`。
+- 多文件链接在缺 `clang` 时自动降级为「生成 C → 宿主 C 编译器编 `.o` → 链接」，纯源码 clone 也能用；`freestanding` 内核按设计仍走 LLVM IR 路径（依赖 clang），缺 clang 时给 `E4002` 明确诊断而非静默失败。
+- C 工具链调用失败时 `mazc` 返回非 0（`system()` 的 wait status 已归一化），CI / 脚本可直接用退出码判错。
 - 内核里逐字符遍历字符串请用 `*(u8)(p)` 按字节解引用（IR 路径的 `char` 值语义为 32 位，直接 `*p` 会按 4 字节读取）。
 
 ## 许可

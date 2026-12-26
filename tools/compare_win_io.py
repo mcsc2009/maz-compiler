@@ -176,7 +176,9 @@ def build_cback_compiler(work, target):
             f.write('#!/bin/sh\nexec ' + HOST_CC + ' "$@"\n')
     os.chmod(wrapper, 0o755)
     rt_o = os.path.join(cdir, 'maz_runtime.o')
-    rc, _, err = run([cc, '-c', '-O2', os.path.join(ROOT, 'maz_runtime.c'), '-o', rt_o])
+    # 自包含: 显式关闭 curl/OpenSSL, 不依赖宿主的 libcurl-dev 头文件
+    rc, _, err = run([cc, '-c', '-O2', '-DMAZ_ENABLE_CURL=0', '-DMAZ_ENABLE_OPENSSL=0',
+                      os.path.join(ROOT, 'maz_runtime.c'), '-o', rt_o])
     if rc:
         raise RuntimeError(cc + ' 编译 maz_runtime.c 失败: ' + err.decode(errors='replace'))
     rc, _, err = run([ar, 'rcs', os.path.join(cdir, 'libmaz.a'), rt_o])
@@ -188,6 +190,7 @@ def build_cback_compiler(work, target):
     out = os.path.join(cdir, 'mazc_c' + ('.exe' if is_win else ''))
     cmd = ['gcc', '-o', out, os.path.join(ROOT, 'mazc.c'),
            '-std=c99', '-O2', '-w', '-D_GNU_SOURCE',
+           '-DMAZ_NET_LIBS=',  # 运行时已按无 curl/OpenSSL 构建, 链接别再带 -lcurl/-lssl
            '-DMAZ_CC=' + '"' + wrapper + '"']
     rc, _, err = run(cmd)
     if rc:
@@ -210,12 +213,19 @@ def main():
     print('工作目录:', work)
     print('模式: 零 Wine 等价确认' + (' + Wine 加分实测' if args.with_wine else ''))
     try:
+        # 纯源码 clone 不应被交叉工具链卡死: 缺 MinGW 时只跳过「C 回退 PE」,
+        # 其余三段证据链 (直译 ELF vs C 回退 ELF 语义 / 数据段 / Win32 导入) 照常真跑
+        win_cback = True
+        if not IS_WIN and shutil.which(MINGW) is None:
+            win_cback = False
+            print('提示: 未找到 %s, 跳过「C 回退 PE」对比, 其余证据链照常验证' % MINGW)
+            print('      需要时安装: sudo apt install mingw-w64 或 pacman -S mingw-w64-ucrt-x86_64-gcc')
         native_cc = os.path.join(work, 'mazc_native' + ('.exe' if IS_WIN else ''))
         rc, _, err = run(['gcc', '-o', native_cc, os.path.join(ROOT, 'mazc.c'),
                           '-std=c99', '-O2', '-w', '-D_GNU_SOURCE'])
         if rc:
             raise RuntimeError('编译 mazc 失败: ' + err.decode(errors='replace'))
-        c_win = build_cback_compiler(work, 'win')
+        c_win = build_cback_compiler(work, 'win') if win_cback else None
         c_linux = build_cback_compiler(work, 'linux')
         wine_ok = args.with_wine and has_wine()
         if args.with_wine and not wine_ok:
@@ -250,10 +260,11 @@ def main():
             # B: C 回退 -> cfallback.exe (PE) + cfallback.elf (ELF)
             c_exe = os.path.join(fdir, 'cfallback.exe')
             c_elf = os.path.join(fdir, 'cfallback.elf')
-            rc, _, err = run([c_win, '--force-c', '--target', 'windows-x86_64', maz, '-o', c_exe])
-            if rc:
-                print('%-12s C回退 PE 编译失败: %s' % (name, err.decode(errors='replace')))
-                all_ok = False; continue
+            if c_win:
+                rc, _, err = run([c_win, '--force-c', '--target', 'windows-x86_64', maz, '-o', c_exe])
+                if rc:
+                    print('%-12s C回退 PE 编译失败: %s' % (name, err.decode(errors='replace')))
+                    all_ok = False; continue
             rc, _, err = run([c_linux, '--force-c', '--target', 'linux-x86_64', maz, '-o', c_elf])
             if rc:
                 print('%-12s C回退 ELF 编译失败: %s' % (name, err.decode(errors='replace')))
@@ -324,6 +335,9 @@ def main():
         print('-' * 88)
         if all_ok:
             print('结果: 100% 重合 —— Linux 用户零 Wine 即可确认两份 .exe 等价。')
+            if not win_cback:
+                print('  注意: 缺 MinGW, 「C 回退 PE」产物未生成, 未做 .exe 逐字节对比;')
+                print('        上表三段证据链 (语义/数据段/Win32 导入) 均已真实执行验证。')
             print('  证据 (1) 直译 ELF vs C回退 ELF: 退出码/stdout/写出文件全一致 (真实执行)')
             print('  证据 (2) 直译 ELF vs 直译 PE   : 数据段逐字节一致 (同一份 nc_layout_data)')
             print('  证据 (3) 直译 PE Win32 I/O 导入: kernel32 6 项齐备 (零 CRT/零外部工具链)')

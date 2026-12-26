@@ -55,6 +55,10 @@ def main():
         if r.returncode != 0:
             print('打包运行时失败:\n' + r.stderr[-2000:])
             return 1
+        # 自包含: 缺 clang 时多文件链接会降级为生成 C -> .o, 该 .c 里
+        # #include "maz_runtime.h" 需要在工作目录可找到
+        shutil.copy(os.path.join(ROOT, 'maz_runtime.h'),
+                    os.path.join(tmp, 'maz_runtime.h'))
 
         # 1) 同一份源码, 任意后缀 / 无后缀 / 带 BOM / 中文与空格文件名
         names = ['hello.txt', 'hello.maz', 'hello.mz', 'hello.png', 'hello.o',
@@ -96,7 +100,7 @@ def main():
             ok &= good
             print('%-26s %-6s %s' % (name + ' (对象嗅探)', 'OK' if good else 'FAIL',
                                      '按内容识别为目标文件' if good else r.stderr.strip()[:60]))
-            # 与 maz 源码混合链接应成功
+            # 与 maz 源码混合链接应成功 (缺 clang 时 mazc 自动降级 C -> .o)
             src = os.path.join(tmp, 'hello.txt')
             out2 = os.path.join(tmp, 'mix_' + name.replace('.', '_'))
             r = mrun([src, obj, '-o', out2])
