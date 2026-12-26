@@ -279,7 +279,10 @@ let Python run (code(txt)) { ... }
 - **WASM 不参与**：这个功能要 spawn 进程，WASM 沙箱干不了，`--target wasm` 会明确拒绝，不会产生 `.wasm`、不新增 import。
 - 诊断码：`E1070` 别名、`E1071` 值解析/含换行、`E1072` 行数不足、`E1073` 多余行（警告）、`E1074` 子进程非零退出、`E1075` 路径、`E1076` 通道块非法语句、`E1077` 信任开关、`E1078` I/O 项声明/箭头、`E1079` 预留。
 
-> 当前进度：前端语法、AST、诊断、**运行期核心**与**运行期路径变量**均已实现。带 `--allow-runtime` 的样例走 C 工具链路径（`E2001` 回退），由 `maz_foreign_exec` 完成 spawn / 双管道 / 先全写再全读 / 退出码归一化，按类型格式化与解析回填，Linux 与 Windows（MinGW C 回退产物）均可；WASM 明确排除。原生直译后端的 IAT 扩项（P3）与 ELF syscall（P4）按阶段补齐，当前不产原生 ELF/PE 的 spawn 代码。
+> 当前进度：前端语法、AST、诊断、**运行期核心**、**运行期路径变量**与**原生 PE 直译（P3）**均已实现。
+> 三条路径并存：C 工具链回退（`E2001`，Linux 与 MinGW 交叉产物）、**原生 Windows PE 直译**（扩 IAT 到 15 项 kernel32 导入、内嵌 `mh_foreign_exec` 等 helper blob、代码段重排到 0x1400，零 CRT、零外部工具链）。
+> 两者都由 `maz_foreign_exec` / `mh_foreign_exec` 完成 spawn / 双管道 / 先全写再全读 / 退出码归一化，按类型格式化与解析回填。
+> WASM 明确排除；ELF 直译 syscall 路径（P4）尚未接入，ELF 目标仍回退 C。PE 的 `mh_foreign_*` 解析 helper 机器码已在 Linux 上原样 mmap 实跑验证，spawn 全程动态执行需 wine（沙箱暂无，回归脚本记为 SKIP）。
 
 ## 关键字一览
 

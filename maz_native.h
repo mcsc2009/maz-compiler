@@ -35,30 +35,53 @@ typedef enum { MAZ_NATIVE_ELF, MAZ_NATIVE_PE, MAZ_NATIVE_WASM } MazNativeKind;
 
 #define NC_IMAGE_BASE    0x400000ull
 #define NC_ELF_CODE_ADDR 0x400100ull
-#define NC_PE_CODE_ADDR  0x401200ull
+/* P3/R3 重布局: 导入区从 0x1000 扩到 0x1400 (0x400 字节), 代码段起点后移 */
+#define NC_PE_CODE_ADDR  0x401400ull
+#define NC_PE_CODE_RVA   0x1400u       /* 代码段起始 RVA; helper blob 从此处发射 */
+#define NC_PE_IMP_SIZE   0x400u        /* 导入区总尺寸 (0x1000..0x1400) */
 #define NC_DATA_ADDR     0x404000ull
-/* PE kernel32.dll 导入表: ILT @ 0x1100, IAT @ 0x1140 (分离, 符合 PE 规范) */
-#define NC_PE_ILT_RVA    0x1100u
-#define NC_PE_IAT_RVA    0x1140u
+/* PE kernel32.dll 导入表: 导入描述符/名称/hint-name 在 0x1000..0x1200,
+ * ILT @ 0x1200, IAT @ 0x1280 (分离, 符合 PE 规范), 代码从 0x1400 起。 */
+#define NC_PE_ILT_RVA    0x1200u
+#define NC_PE_IAT_RVA    0x1280u
 enum {
     PE_GetStdHandle = 0, PE_WriteFile, PE_ExitProcess,
     PE_ReadFile, PE_CreateFileA, PE_GetFileSize, PE_CloseHandle,
+    /* P3: 外部运行时编排 (spawn/双管道/等待) 所需 kernel32 项 */
+    PE_CreatePipe, PE_SetHandleInformation, PE_CreateProcessA,
+    PE_PeekNamedPipe, PE_WaitForSingleObject, PE_GetExitCodeProcess,
+    PE_TerminateProcess, PE_GetTickCount,
     PE_IMPORT_COUNT
 };
 #define NC_PE_IAT(n) (NC_IMAGE_BASE + NC_PE_IAT_RVA + (uint64_t)(n) * 8)
-#define NC_MAX_CODE_SIZE (15 * 1024)   /* 受代码段(0x400100)到数据段(0x404000)间距硬约束 */
+/* P3: PE 专有 helper 索引 (接在 MH_COUNT 之后, 顺序与 gen_helpers_win.py ORDER 一致) */
+#define MH_WIN_FR_PATH_OK          (MH_COUNT + 0)
+#define MH_WIN_FOREIGN_EXEC        (MH_COUNT + 1)
+#define MH_WIN_FOREIGN_NEXT_LINE   (MH_COUNT + 2)
+#define MH_WIN_FOREIGN_ATOI        (MH_COUNT + 3)
+#define MH_WIN_FOREIGN_ATOD        (MH_COUNT + 4)
+#define MH_WIN_FOREIGN_CHAR        (MH_COUNT + 5)
+/* PE 代码段起点 0x1400 → 数据段 0x4000, 间距 0x2C00 = 11264B */
+#define NC_MAX_CODE_SIZE (11 * 1024)
 #define NC_MAX_DATA_SIZE (64 * 1024)   /* 文件内实际数据段大小 (字符串常量 + 缓冲) */
 /* 数据段布局 (与 maz_native_helpers.c 一致):
  *   0x404000        : heap_ptr
  *   +0x8..+0x98     : itoa/ftoa/written/nl 缓冲
- *   +0xA0..+0x10000 : 字符串常量区 (~64KB)
+ *   +0x98           : 堆越界保护开关
+ *   +0xA0..+0xC0    : P3 foreign 运行时 scratch (cursor/end/status/parse_err)
+ *   +0xC0..+0x10000 : 字符串常量区 (~64KB)
  *   +0x10000        : 堆基址 0x414000, 堆上限 0x2414000 (32MB, BSS 零填充)
  * 堆放在文件数据之后, 由 ELF p_memsz / PE VirtualSize 声明为 BSS,
  * 因此 32MB 堆不会撑大输出文件; 越界时 mh_alloc 返回 0, 不会写空指针。 */
 #define NC_HEAP_PTR_ADDR NC_DATA_ADDR
 #define NC_ITOA_BUF_OFF  0x8ull
 #define NC_FTOA_BUF_OFF  0x48ull
-#define NC_STR_BASE      (NC_DATA_ADDR + 0xA0ull)
+/* P3: 原生 PE 的 foreign 运行时状态, 与 maz_native_helpers_win.c 的 FR_* 一致 */
+#define NC_FR_CURSOR     (NC_DATA_ADDR + 0xA0ull)
+#define NC_FR_END        (NC_DATA_ADDR + 0xA8ull)
+#define NC_FR_STATUS     (NC_DATA_ADDR + 0xB0ull)
+#define NC_FR_PERR       (NC_DATA_ADDR + 0xB8ull)
+#define NC_STR_BASE      (NC_DATA_ADDR + 0xC0ull)
 #define NC_HEAP_BASE     (NC_DATA_ADDR + 0x10000ull)
 #define NC_HEAP_LIMIT    (NC_DATA_ADDR + 0x2010000ull)
 #define NC_DATA_FILE_END NC_HEAP_BASE
@@ -551,6 +574,37 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
             else if (io_has_expr(&s->u.io.items[i])) nc_collect_expr(c, s->u.io.items[i].expr);
         }
         break;
+    case STMT_SET_RUNTIME:
+        /* P3: 字面量形式登记编译期别名表里的解释器路径 */
+        if (!s->u.set_runtime.path_is_var && s->u.set_runtime.path)
+            nc_add_string(c, s->u.set_runtime.path);
+        break;
+    case STMT_RUN_BLOCK: {
+        /* P3: 脚本路径 / 解释器字面量 / 换行符 / 诊断文案 / 块内 I/O 字符串
+         * 都必须在 nc_layout_data 之前登记, 否则 strs[].addr 为 0 (B1 同类坑)。 */
+        if (!s->u.run_block.script_is_var && s->u.run_block.script)
+            nc_add_string(c, s->u.run_block.script);
+        int ai = runtime_alias_find_scoped(s->u.run_block.alias, NULL);
+        if (ai >= 0 && !g_runtime_aliases[ai].is_var && g_runtime_aliases[ai].path)
+            nc_add_string(c, g_runtime_aliases[ai].path);
+        nc_add_string(c, "\n");
+        nc_collect_stmt(c, s->u.run_block.body);
+        char diag[256];
+        snprintf(diag, sizeof(diag),
+                 "编译器小姐[E1074][%d:%d]: 外部运行时执行失败 / 子进程非零退出\\n",
+                 s->line, s->col);
+        nc_add_string(c, arena_strdup(&g_arena, diag));
+        snprintf(diag, sizeof(diag),
+                 "编译器小姐[E1072][%d:%d]: stdout 行数不足\\n", s->line, s->col);
+        nc_add_string(c, arena_strdup(&g_arena, diag));
+        snprintf(diag, sizeof(diag),
+                 "编译器小姐[E1071][%d:%d]: 值解析失败\\n", s->line, s->col);
+        nc_add_string(c, arena_strdup(&g_arena, diag));
+        snprintf(diag, sizeof(diag),
+                 "编译器小姐[E1073][%d:%d]: stdout 多余行, 尾部忽略\\n", s->line, s->col);
+        nc_add_string(c, arena_strdup(&g_arena, diag));
+        break;
+    }
     case STMT_ASSIGN: nc_collect_expr(c, s->u.assign.value); break;
     case STMT_INDEX_ASSIGN:
         nc_collect_expr(c, s->u.index_assign.index);
@@ -851,13 +905,29 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
             /* P1: 编译期别名表登记, 不产生目标代码, 不因此回退 */
             break;
         case STMT_RUN_BLOCK:
-            /* P1: 运行期核心 (P2) 尚未接入; 原生直译 (P3/P4) 也尚未扩 IAT/syscall。
-             * WASM 沙箱天然干不了 spawn 进程这种活 (c->reject_goto 即 WASM 模式)。 */
-            if (c->reject_goto)
+            /* P3: PE 直译后端已扩 IAT 并内嵌 spawn helper, 不再回退 C。
+             * WASM 沙箱天然干不了 spawn 进程; ELF syscall 路径留 P4。 */
+            if (c->reject_goto) {
                 snprintf(err, errsz, "外部运行时编排要 spawn 进程, WASM 沙箱装不下");
-            else
-                snprintf(err, errsz, "外部运行时编排走 C 工具链路径 (原生直译 P3/P4 待接入)");
-            return 1;
+                return 1;
+            }
+            if (!c->is_pe) {
+                snprintf(err, errsz, "外部运行时编排的 ELF 直译 syscall 路径 (P4) 待接入");
+                return 1;
+            }
+            /* 花括号是子进程 stdin/stdout 通道, 天然只收 in/out (语法统一, 场所分工) */
+            {
+                Stmt *inner = (s->u.run_block.body && s->u.run_block.body->type == STMT_BLOCK)
+                              ? s->u.run_block.body->u.block.body : s->u.run_block.body;
+                for (Stmt *p = inner; p; p = p->next) {
+                    if (p->type != STMT_IN && p->type != STMT_OUT) {
+                        snprintf(err, errsz, "子进程通道花括号里只收 in / out");
+                        return 1;
+                    }
+                    if (nc_check_stmt(c, p, err, errsz)) return 1;
+                }
+            }
+            break;
         default:
             snprintf(err, errsz, "这条语句直译后端没学过 (逃课了) → 走 C 模式 (备选)");
             return 1;
@@ -1297,6 +1367,223 @@ static int ng_out_item(NC *c, int kind, char *str, Expr *ex, char *err, int errs
     return 0;
 }
 
+/* ==================================================================
+ * P3: 原生 PE 外部运行时编排的代码生成
+ * ------------------------------------------------------------------
+ * 运行期核心在 maz_native_helpers_win.c 的 mh_foreign_* (kernel32 IAT, 无 CRT)。
+ * 这里按 maz 类型把花括号内 out 链格式化成一行一值, 调用 spawn helper,
+ * 再按 in 链顺序解析回填; next 为 no-op; 诊断走 helper_ps + ExitProcess。
+ * ================================================================== */
+static int ng_foreign_str(NC *c, const char *varname, const char *lit,
+                          char *err, int errsz) {
+    /* 结果: rax=ptr, rdx=len */
+    if (varname) {
+        int idx = nl_find(c, varname);
+        if (idx < 0) {
+            snprintf(err, errsz, "foreign 路径变量 '%s' 没登记 (作用域检查放水了)", varname);
+            return 1;
+        }
+        x_mov_r64_rm64(c, X_RAX, X_RBP, c->locals[idx].off);
+        x_mov_r64_rm64(c, X_RDX, X_RBP, c->locals[idx].off - 8);
+    } else {
+        int si = nc_add_string(c, lit ? lit : "");
+        if (si < 0) { snprintf(err, errsz, "foreign 字符串常量太多, 数据区写不下了"); return 1; }
+        x_mov_rax_imm64(c, c->strs[si].addr);
+        x_mov_r_imm32_se(c, X_RDX, (int32_t)c->strs[si].len);
+    }
+    return 0;
+}
+
+/* 打一条 E码 + [行:列] 诊断并 ExitProcess(1) (不返回) */
+static void ng_foreign_diag_exit(NC *c, Stmt *s, int ecode, const char *what) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "编译器小姐[E%d][%d:%d]: %s\n",
+             ecode, s->line, s->col, what);
+    int si = nc_add_string(c, arena_strdup(&g_arena, buf));
+    x_mov_rax_imm64(c, c->strs[si].addr);
+    x_mov_r64_r64(c, X_RDI, X_RAX);
+    x_mov_r_imm32_se(c, X_RSI, (int32_t)c->strs[si].len);
+    x_call_label(c, c->helper_ps);
+    x_mov_r_imm32_se(c, X_RCX, 1);
+    /* Win64 ABI: rsp 16 字节对齐 + 32B shadow space */
+    ncb_put8(&c->code, 0x48); ncb_put8(&c->code, 0x83);
+    ncb_put8(&c->code, 0xE4); ncb_put8(&c->code, 0xF0);
+    x_sub_rsp(c, 32);
+    x_call_iat(c, NC_PE_IAT(PE_ExitProcess));
+}
+
+/* 打印一条警告 (E1073), 不退出 */
+static void ng_foreign_warn(NC *c, Stmt *s, int ecode, const char *what) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "编译器小姐[E%d][%d:%d]: %s\n",
+             ecode, s->line, s->col, what);
+    int si = nc_add_string(c, arena_strdup(&g_arena, buf));
+    x_mov_rax_imm64(c, c->strs[si].addr);
+    x_mov_r64_r64(c, X_RDI, X_RAX);
+    x_mov_r_imm32_se(c, X_RSI, (int32_t)c->strs[si].len);
+    x_call_label(c, c->helper_ps);
+}
+
+static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
+    if (!c->is_pe || c->reject_goto) {
+        snprintf(err, errsz, "foreign run 只走 PE 直译后端 (P3)");
+        return 1;
+    }
+    Stmt *body = s->u.run_block.body;
+    Stmt *inner = (body && body->type == STMT_BLOCK) ? body->u.block.body : body;
+
+    /* acc = "" 压在栈上: [rsp]=ptr, [rsp+8]=len */
+    x_mov_r_imm32(c, X_RAX, 0);
+    x_push(c, X_RAX); c->push_depth++;   /* len */
+    x_push(c, X_RAX); c->push_depth++;   /* ptr */
+
+    /* ---- 写侧: out 链每个值 item 各占一行; next 为 no-op ---- */
+    for (Stmt *p = inner; p; p = p->next) {
+        if (p->type != STMT_OUT) continue;
+        for (int i = 0; i < p->u.io.count; i++) {
+            IOItem *it = &p->u.io.items[i];
+            if (it->kind == OUT_NEXT) continue;  /* 块内 no-op, 不占值行 */
+            if (it->kind == OUT_STRING) {
+                int si = nc_add_string(c, it->str);
+                if (si < 0) { snprintf(err, errsz, "foreign 字符串常量太多"); return 1; }
+                x_mov_rax_imm64(c, c->strs[si].addr);
+                x_mov_r_imm32_se(c, X_RDX, (int32_t)c->strs[si].len);
+            } else if (io_has_expr(it)) {
+                Expr *ex = it->expr;
+                if (nc_is_strtype(ex->value_type)) {
+                    if (ng_str_expr(c, ex, err, errsz)) return 1;
+                } else if (nc_is_f64(ex->value_type)) {
+                    if (ng_expr(c, ex, err, errsz)) return 1;  /* xmm0 = double */
+                    x_mov_rax_imm64(c, c->ftoa_buf_addr);
+                    x_mov_r64_r64(c, X_RDI, X_RAX);
+                    ng_call_h(c, MH_IDX_FTOA);                  /* rax = len */
+                    x_mov_r64_r64(c, X_RDX, X_RAX);
+                    x_mov_rax_imm64(c, c->ftoa_buf_addr);
+                } else {
+                    if (ng_expr(c, ex, err, errsz)) return 1;
+                    if (nc_type_bits(ex->value_type) == 32) x_ext32_rax(c);
+                    x_push(c, X_RAX); c->push_depth++;
+                    x_mov_rax_imm64(c, c->itoa_buf_addr);
+                    x_mov_r64_r64(c, X_RSI, X_RAX);
+                    x_pop(c, X_RDI); c->push_depth--;
+                    ng_call_h(c, MH_IDX_ITOA);                   /* rax=ptr, rdx=len */
+                }
+            } else continue;
+
+            /* acc = concat(acc, item) */
+            x_push(c, X_RDX); c->push_depth++;  /* ilen */
+            x_push(c, X_RAX); c->push_depth++;  /* iptr */
+            x_pop(c, X_R9); c->push_depth--;    /* r9 = iptr */
+            x_pop(c, X_R8); c->push_depth--;    /* r8 = ilen */
+            x_pop(c, X_RDI); c->push_depth--;   /* rdi = acc ptr */
+            x_pop(c, X_RSI); c->push_depth--;   /* rsi = acc len */
+            x_mov_r64_r64(c, X_RDX, X_R9);
+            x_mov_r64_r64(c, X_RCX, X_R8);
+            ng_call_h(c, MH_IDX_STR_CONCAT);     /* rax=newptr, rdx=newlen */
+            /* acc = concat(acc, "\n") */
+            x_push(c, X_RDX); c->push_depth++;
+            x_push(c, X_RAX); c->push_depth++;
+            x_pop(c, X_RDI); c->push_depth--;
+            x_pop(c, X_RSI); c->push_depth--;
+            int si = nc_add_string(c, "\n");
+            x_mov_rax_imm64(c, c->strs[si].addr);
+            x_mov_r64_r64(c, X_RDX, X_RAX);
+            x_mov_r_imm32_se(c, X_RCX, 1);
+            ng_call_h(c, MH_IDX_STR_CONCAT);
+            /* 放回 acc: [rsp]=ptr, [rsp+8]=len */
+            x_push(c, X_RDX); c->push_depth++;
+            x_push(c, X_RAX); c->push_depth++;
+        }
+    }
+
+    /* ---- 六个参数: rdi=ip, rsi=ilen, rdx=sp, rcx=slen, r8=input, r9=inlen ---- */
+    char alias_nm[256];
+    snprintf(alias_nm, sizeof(alias_nm), "__maz_rt_%s", s->u.run_block.alias);
+    int alias_local = nl_find(c, alias_nm);
+    if (alias_local >= 0) {
+        if (ng_foreign_str(c, alias_nm, NULL, err, errsz)) return 1;
+    } else {
+        int ai = runtime_alias_find_scoped(s->u.run_block.alias, NULL);
+        if (ai < 0 || g_runtime_aliases[ai].is_var) {
+            snprintf(err, errsz, "运行时别名 '%s' 未以字面量形式 set 过 (跨函数不可见)",
+                     s->u.run_block.alias);
+            return 1;
+        }
+        if (ng_foreign_str(c, NULL, g_runtime_aliases[ai].path, err, errsz)) return 1;
+    }
+    x_push(c, X_RDX); c->push_depth++;   /* ilen */
+    x_push(c, X_RAX); c->push_depth++;   /* iptr */
+    if (s->u.run_block.script_is_var) {
+        if (ng_foreign_str(c, s->u.run_block.script_var, NULL, err, errsz)) return 1;
+    } else {
+        if (ng_foreign_str(c, NULL, s->u.run_block.script, err, errsz)) return 1;
+    }
+    x_push(c, X_RDX); c->push_depth++;   /* slen */
+    x_push(c, X_RAX); c->push_depth++;   /* sptr */
+    x_pop(c, X_RDX); c->push_depth--;    /* sptr */
+    x_pop(c, X_RCX); c->push_depth--;    /* slen */
+    x_pop(c, X_RDI); c->push_depth--;    /* iptr */
+    x_pop(c, X_RSI); c->push_depth--;    /* ilen */
+    x_pop(c, X_R8);  c->push_depth--;    /* input ptr */
+    x_pop(c, X_R9);  c->push_depth--;    /* input len */
+    ng_call_h(c, MH_WIN_FOREIGN_EXEC);
+
+    /* 失败: rax==0 → E1074 + ExitProcess(1) */
+    int exec_ok_l = nc_new_label(c);
+    x_test_r64_r64(c, X_RAX, X_RAX);
+    x_jcc(c, 1, exec_ok_l);  /* ne */
+    ng_foreign_diag_exit(c, s, 1074, "外部运行时执行失败 / 子进程非零退出");
+    nc_bind(c, exec_ok_l);
+
+    /* ---- 读侧: in 链每个变量消费一行, 按类型回填 ---- */
+    for (Stmt *p = inner; p; p = p->next) {
+        if (p->type != STMT_IN) continue;
+        for (int i = 0; i < p->u.io.count; i++) {
+            IOItem *it = &p->u.io.items[i];
+            if (it->kind != OUT_VAR) continue;
+            int idx = nl_find(c, it->str);
+            if (idx < 0) {
+                snprintf(err, errsz, "foreign in 项 '%s' 没登记 (作用域检查放水了)", it->str);
+                return 1;
+            }
+            VarType vt = c->locals[idx].type;
+            int have_l = nc_new_label(c);
+            ng_call_h(c, MH_WIN_FOREIGN_NEXT_LINE);   /* rax=ptr, rdx=len */
+            x_test_r64_r64(c, X_RAX, X_RAX);
+            x_jcc(c, 1, have_l);
+            ng_foreign_diag_exit(c, s, 1072, "stdout 行数不足");
+            nc_bind(c, have_l);
+            if (nc_is_strtype(vt)) {
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+                x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8, X_RDX);
+                continue;
+            }
+            x_mov_r64_r64(c, X_RDI, X_RAX);
+            x_mov_r64_r64(c, X_RSI, X_RDX);
+            int h = (vt == TYPE_DOUBLE) ? MH_WIN_FOREIGN_ATOD :
+                    (vt == TYPE_CHAR) ? MH_WIN_FOREIGN_CHAR : MH_WIN_FOREIGN_ATOI;
+            ng_call_h(c, h);   /* rax=值/位模式, rdx=1成功/0失败 */
+            int parse_ok_l = nc_new_label(c);
+            x_test_r64_r64(c, X_RDX, X_RDX);
+            x_jcc(c, 1, parse_ok_l);
+            ng_foreign_diag_exit(c, s, 1071, "值解析失败");
+            nc_bind(c, parse_ok_l);
+            nc_store_typed(c, c->locals[idx].off, vt);
+        }
+    }
+
+    /* ---- 多余行: E1073 警告, 尾部忽略, 退出码仍 0 ---- */
+    int warn_l = nc_new_label(c), done_l = nc_new_label(c);
+    ng_call_h(c, MH_WIN_FOREIGN_NEXT_LINE);
+    x_test_r64_r64(c, X_RAX, X_RAX);
+    x_jcc(c, 1, warn_l);
+    x_jmp(c, done_l);
+    nc_bind(c, warn_l);
+    ng_foreign_warn(c, s, 1073, "stdout 多余行, 尾部忽略");
+    nc_bind(c, done_l);
+    return 0;
+}
+
 static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
     for (; s; s = s->next) {
         if (!s) break;
@@ -1655,10 +1942,32 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (ng_stmt(c, s->u.block.body, err, errsz)) return 1;
             break;
         case STMT_SET_RUNTIME:
-            break;  /* P1: 编译期别名表登记, 无目标代码 */
+            /* §9: 变量形式发射函数内隐藏槽 (native 等价的"隐藏 C 变量"),
+             * 因此别名跨函数不可见; 字面量形式仍走编译期全局表, 无目标代码。 */
+            if (s->u.set_runtime.path_is_var) {
+                char nm[256];
+                snprintf(nm, sizeof(nm), "__maz_rt_%s", s->u.set_runtime.alias);
+                int dst = nl_find(c, nm);
+                if (dst < 0) {
+                    dst = nl_add(c, arena_strdup(&g_arena, nm), TYPE_TXT);
+                    if (dst < 0) { snprintf(err, errsz, "foreign 别名局部槽塞不下"); return 1; }
+                }
+                int src = nl_find(c, s->u.set_runtime.path_var);
+                if (src < 0) {
+                    snprintf(err, errsz, "foreign 路径变量 '%s' 没登记",
+                             s->u.set_runtime.path_var);
+                    return 1;
+                }
+                x_mov_r64_rm64(c, X_RAX, X_RBP, c->locals[src].off);
+                x_mov_r64_rm64(c, X_RDX, X_RBP, c->locals[src].off - 8);
+                x_mov_rm64_r64(c, X_RBP, c->locals[dst].off, X_RAX);
+                x_mov_rm64_r64(c, X_RBP, c->locals[dst].off - 8, X_RDX);
+            }
+            break;
         case STMT_RUN_BLOCK:
-            snprintf(err, errsz, "外部运行时编排 (P3/P4 接入) 不该走到原生直译生成层");
-            return 1;
+            /* P3: PE 直译后端原生 spawn (kernel32 IAT, 不链 CRT) */
+            if (ng_foreign_run(c, s, err, errsz)) return 1;
+            break;
         default:
             snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
             return 1;
@@ -1688,7 +1997,8 @@ static void nc_emit_helpers(NC *c) {
     const uint32_t *hoffs = c->is_pe ? maz_helper_win_offs : maz_helper_offs;
     size_t hsize = c->is_pe ? MAZ_HELPER_WIN_CODE_SIZE : MAZ_HELPER_CODE_SIZE;
     ncb_write(&c->code, hcode, hsize);
-    for (int i = 0; i < MH_COUNT; i++) {
+    int nh = c->is_pe ? MAZ_HELPER_WIN_COUNT : MH_COUNT;
+    for (int i = 0; i < nh; i++) {
         c->h_fn[i] = nc_new_label(c);
         nc_bind_at(c, c->h_fn[i], hbase_pos + hoffs[i]);
     }
@@ -1972,7 +2282,7 @@ static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, 
 static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, const char *out_path, char *err, int errsz) {
     FILE *out = fopen(out_path, "wb");
     if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
-    size_t text_len = code->len + 0x200;
+    size_t text_len = code->len + NC_PE_IMP_SIZE;   /* P3: 导入区扩到 0x400 */
     size_t text_raw = (text_len + 0x1FF) & ~(size_t)0x1FF;
     size_t data_raw = (data->len + 0x1FF) & ~(size_t)0x1FF;
     /* .data VirtualSize 覆盖 32MB 堆 (BSS), SizeOfRawData 只含实际数据段 */
@@ -1993,9 +2303,9 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     unsigned char opt[240]; memset(opt, 0, 240);
     uint16_t magic = 0x20B; memcpy(opt + 0, &magic, 2);
     uint32_t size_code = (uint32_t)text_raw; memcpy(opt + 12, &size_code, 4);
-    uint32_t ep_rva = 0x1200 + (uint32_t)entry_pos;
+    uint32_t ep_rva = NC_PE_CODE_RVA + (uint32_t)entry_pos;
     memcpy(opt + 16, &ep_rva, 4);
-    uint32_t base_code_rva = 0x1200; memcpy(opt + 20, &base_code_rva, 4);
+    uint32_t base_code_rva = NC_PE_CODE_RVA; memcpy(opt + 20, &base_code_rva, 4);
     uint64_t image_base = NC_IMAGE_BASE; memcpy(opt + 24, &image_base, 8);
     uint32_t sec_align = 0x1000; memcpy(opt + 32, &sec_align, 4);
     uint32_t file_align = 0x200; memcpy(opt + 36, &file_align, 4);
@@ -2030,15 +2340,19 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     fwrite(sh, 1, 40, out);
     for (size_t i = 64 + 4 + 20 + 240 + 80; i < 0x200; i++) fputc(0, out);
     /* IMAGE_IMPORT_DESCRIPTOR: ILT 与 IAT 分离, 避免 loader 写 IAT 时破坏 ILT */
-    unsigned char imp[0x200]; memset(imp, 0, 0x200);
+    unsigned char imp[NC_PE_IMP_SIZE]; memset(imp, 0, NC_PE_IMP_SIZE);
     uint32_t oft = NC_PE_ILT_RVA, name_rva = 0x1030, ft = NC_PE_IAT_RVA;
     memcpy(imp + 0, &oft, 4);
     memcpy(imp + 12, &name_rva, 4);
     memcpy(imp + 16, &ft, 4);
     memcpy(imp + 0x30, "kernel32.dll", 13);
+    /* 顺序必须与 maz_native.h 的 PE_* 枚举、gen_helpers_win.py 的 IMPORTS 一致 */
     static const char *imp_names[PE_IMPORT_COUNT] = {
         "GetStdHandle", "WriteFile", "ExitProcess",
-        "ReadFile", "CreateFileA", "GetFileSize", "CloseHandle"
+        "ReadFile", "CreateFileA", "GetFileSize", "CloseHandle",
+        "CreatePipe", "SetHandleInformation", "CreateProcessA",
+        "PeekNamedPipe", "WaitForSingleObject", "GetExitCodeProcess",
+        "TerminateProcess", "GetTickCount"
     };
     int hoff = 0x40;
     for (int i = 0; i < PE_IMPORT_COUNT; i++) {
@@ -2050,9 +2364,16 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
         memcpy(imp + hoff + 2, imp_names[i], (size_t)nlen);
         hoff += (2 + nlen + 1) & ~1; /* 2 字节对齐 */
     }
-    fwrite(imp, 1, 0x200, out);
+    /* 防重叠: hint/name 表不得侵入 ILT, ILT/IAT 不得越过导入区 */
+    if ((size_t)hoff > NC_PE_ILT_RVA - 0x1000 ||
+        (NC_PE_IAT_RVA - 0x1000) + PE_IMPORT_COUNT * 8 > NC_PE_IMP_SIZE) {
+        fclose(out);
+        snprintf(err, errsz, "PE 导入区重布局越界 (hint=%d, 项数=%d)", hoff, PE_IMPORT_COUNT);
+        return 1;
+    }
+    fwrite(imp, 1, NC_PE_IMP_SIZE, out);
     fwrite(code->buf, 1, code->len, out);
-    for (size_t i = 0x200 + code->len; i < text_raw; i++) fputc(0, out);
+    for (size_t i = NC_PE_IMP_SIZE + code->len; i < text_raw; i++) fputc(0, out);
     fwrite(data->buf, 1, data->len, out);
     for (size_t i = data->len; i < data_raw; i++) fputc(0, out);
     fclose(out);

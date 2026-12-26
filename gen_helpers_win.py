@@ -55,6 +55,9 @@ ORDER = [
     'mh_box_at', 'mh_box_set', 'mh_box_push', 'mh_box_pop',
     'mh_box_clear', 'mh_ftoa', 'mh_itoa',
     'mh_scan_str', 'mh_scan_int', 'mh_readfile', 'mh_writefile',
+    'mh_fr_path_ok',
+    'mh_foreign_exec', 'mh_foreign_next_line', 'mh_foreign_atoi',
+    'mh_foreign_atod', 'mh_foreign_char',
 ]
 text_secs = {s['name'][6:]: s for s in secs if s['name'].startswith('.text$mh_')}
 rdata_secs = [s for s in secs if s['name'].startswith('.rdata')]
@@ -75,9 +78,12 @@ for s in rdata_secs:
 IMPORTS = [
     'GetStdHandle', 'WriteFile', 'ExitProcess',
     'ReadFile', 'CreateFileA', 'GetFileSize', 'CloseHandle',
+    'CreatePipe', 'SetHandleInformation', 'CreateProcessA',
+    'PeekNamedPipe', 'WaitForSingleObject', 'GetExitCodeProcess',
+    'TerminateProcess', 'GetTickCount',
 ]
-IAT_RVA = 0x1140
-CODE_RVA = 0x1200   # PE 代码段起始 RVA; helper blob 从此处发射
+IAT_RVA = 0x1280    # 与 maz_native.h 的 NC_PE_IAT_RVA 一致 (P3 重布局)
+CODE_RVA = 0x1400   # 与 NC_PE_CODE_RVA 一致; helper blob 从此处发射
 
 reloc_count = 0
 for fn in ORDER:
@@ -111,7 +117,8 @@ lines = ['/* 由 maz_native_helpers_win.c + gen_helpers_win.py 自动生成, 请
          'static const unsigned char maz_helper_win_code[] = {']
 for i in range(0, len(blob), 16):
     lines.append('    ' + ','.join(str(b) for b in blob[i:i + 16]) + ',')
-lines += ['};', 'static const uint32_t maz_helper_win_offs[MH_COUNT] = {']
+lines += ['};', f'#define MAZ_HELPER_WIN_COUNT {len(ORDER)}',
+          'static const uint32_t maz_helper_win_offs[MAZ_HELPER_WIN_COUNT] = {']
 lines.append('    ' + ','.join(str(func_off[fn]) for fn in ORDER) + ',')
 lines += ['};', '#endif', '']
 open(out, 'w').write('\n'.join(lines))

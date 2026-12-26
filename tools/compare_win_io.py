@@ -84,9 +84,15 @@ FIXTURES = [
 ''', '42\nhello_win\n', ['io_out.txt']),
 ]
 
+# P3: 原生 PE 的 kernel32 导入表扩到 15 项 (新增 spawn/双管道/等待 9 项)
 IO_APIS = {'kernel32.dll!readfile', 'kernel32.dll!writefile',
            'kernel32.dll!createfilea', 'kernel32.dll!getfilesize',
            'kernel32.dll!closehandle', 'kernel32.dll!getstdhandle'}
+FOREIGN_APIS = {'kernel32.dll!createpipe', 'kernel32.dll!sethandleinformation',
+                'kernel32.dll!createprocessa', 'kernel32.dll!peeknamedpipe',
+                'kernel32.dll!waitforsingleobject', 'kernel32.dll!getexitcodeprocess',
+                'kernel32.dll!terminateprocess', 'kernel32.dll!gettickcount'}
+PE_IMPORT_NAMES = IO_APIS | FOREIGN_APIS | {'kernel32.dll!exitprocess'}
 
 def run(cmd, cwd=None, stdin=b'', env=None):
     p = subprocess.run(cmd, cwd=cwd, input=stdin, stdout=subprocess.PIPE,
@@ -145,6 +151,51 @@ def pe_imports(path):
                     if hoff is not None:
                         names.add((dll + '!' + d[hoff + 2:d.index(b'\0', hoff + 2)].decode('latin1')).lower())
     return names
+
+def pe_import_layout(path):
+    """P3/R3 重布局证据: ILT/IAT 分离、hint-name 不侵入 ILT、
+    IAT 不越过导入区、代码段起点后移到 0x1400。返回 (ok, 说明)。"""
+    info = pe_sections(path)
+    if info[0] is None:
+        return False, 'not a PE'
+    (imp_rva, _, secs), d = info
+    off = pe_rva2off(secs, imp_rva)
+    if off is None:
+        return False, 'no import dir'
+    oft, _, _, n_rva, ft = struct.unpack_from('<IIIII', d, off)
+    peh = struct.unpack_from('<I', d, 0x3c)[0]
+    ep_rva, base_code = struct.unpack_from('<II', d, peh + 24 + 16)
+    hn_end = 0
+    tbl = pe_rva2off(secs, oft)
+    if tbl is not None:
+        for j in range(256):
+            th, = struct.unpack_from('<I', d, tbl + j * 8)
+            if not th:
+                break
+            hoff = pe_rva2off(secs, th)
+            if hoff is None:
+                continue
+            e = d.index(b'\0', hoff + 2) - hoff + 2 + 1
+            hn_end = max(hn_end, th + e)
+    n_imp = 0
+    ti = pe_rva2off(secs, ft)
+    if ti is not None:
+        for j in range(256):
+            th, = struct.unpack_from('<I', d, ti + j * 8)
+            if not th:
+                break
+            n_imp += 1
+    checks = [
+        (oft == 0x1200, 'ILT RVA=0x%x' % oft),
+        (ft == 0x1280, 'IAT RVA=0x%x' % ft),
+        (oft != ft, 'ILT/IAT 分离'),
+        (hn_end < oft, 'hint-name 不侵入 ILT (end=0x%x)' % hn_end),
+        (ft + (n_imp + 1) * 8 <= 0x1400, 'IAT 不越过导入区'),
+        (base_code == 0x1400, 'BaseOfCode=0x%x' % base_code),
+        (n_imp == len(PE_IMPORT_NAMES), '导入项数=%d' % n_imp),
+    ]
+    bad = [m for ok, m in checks if not ok]
+    return not bad, '; '.join(bad) if bad else 'ILT/IAT 分离且不重叠, 代码段 0x1400'
 
 def elf_data(path):
     """直译 ELF 数据段: nc_write_elf 固定 data_off=0x4000, vaddr=0x404000。"""
@@ -304,7 +355,8 @@ def main():
 
             # (3) 静态 Win32 I/O 桥接: native.exe 导入齐备
             nimp = pe_imports(n_exe)
-            ok_iat = IO_APIS.issubset(nimp)
+            ok_iat = PE_IMPORT_NAMES.issubset(nimp)
+            ok_layout, layout_msg = pe_import_layout(n_exe)
 
             # 可选: Wine 动态实测两份 .exe
             wine_str = 'n/a'
@@ -326,12 +378,12 @@ def main():
                     wres.append((rc, out, files))
                 wine_str = 'OK' if (wres[0] == wres[1]) else 'DIFF'
 
-            row_ok = ok_sem and ok_data and ok_iat
+            row_ok = ok_sem and ok_data and ok_iat and ok_layout
             all_ok = all_ok and row_ok
             print('%-12s %-10s %-10s %-10s %-10s %-10s %s' %
                   (name, 'OK' if ok_sem else 'DIFF',
                    'OK' if ok_data else 'DIFF',
-                   'OK' if ok_iat else 'DIFF',
+                   'OK' if (ok_iat and ok_layout) else 'DIFF',
                    'OK' if nout == cout else 'DIFF',
                    'OK' if nfiles == cfiles else 'DIFF',
                    wine_str))
@@ -340,6 +392,7 @@ def main():
                 print('  cfall.elf  rc=%d out=%r err=%r files=%r' % (crc, cout, cerr, cfiles))
                 print('  data elf=%d pe=%d equal=%s; native imports=%s' %
                       (len(ed), len(pd), ok_data, sorted(nimp)))
+                print('  P3 重布局: %s' % layout_msg)
         print('-' * 88)
         if all_ok:
             print('结果: 100% 重合 —— Linux 用户零 Wine 即可确认两份 .exe 等价。')
@@ -348,7 +401,9 @@ def main():
                 print('        上表三段证据链 (语义/数据段/Win32 导入) 均已真实执行验证。')
             print('  证据 (1) 直译 ELF vs C回退 ELF: 退出码/stdout/写出文件全一致 (真实执行)')
             print('  证据 (2) 直译 ELF vs 直译 PE   : 数据段逐字节一致 (同一份 nc_layout_data)')
-            print('  证据 (3) 直译 PE Win32 I/O 导入: kernel32 6 项齐备 (零 CRT/零外部工具链)')
+            print('  证据 (3) 直译 PE kernel32 导入: %d 项齐备 (含 P3 spawn/双管道/等待), 零 CRT' %
+                  len(PE_IMPORT_NAMES))
+            print('  证据 (3b) P3/R3 重布局: ILT 0x1200 / IAT 0x1280 分离, hint-name 不侵入, 代码段 0x1400')
             print('  => 直译 .exe 与 C回退 .exe 语义一致; Windows 用户直接用原生 PE 即可,')
             print('     Linux 用户不必安装 Wine 也能确认这件事。')
         else:
