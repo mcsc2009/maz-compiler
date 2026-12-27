@@ -974,14 +974,20 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
 static int ng_expr(NC *c, Expr *e, char *err, int errsz);
 static int ng_stmt(NC *c, Stmt *s, char *err, int errsz);
 
+/* callee 入口 rsp 必须是 ≡8 (mod 16), 亦即 call 前 rsp 16 对齐。
+ * 函数体起始 rsp ≡ 8 (mod 16): 入口存根 call main → ≡0, prologue
+ * push rbp → ≡8, 再 sub 16 倍数的帧大小仍 ≡8。push_depth 每 +1
+ * 让 rsp 再减 8, 故**偶数** push_depth 时需补 8 字节才对齐
+ * (旧实现按奇数补, 基准反了: Win64 API/helper 里的 movaps 会崩)。
+ * ng_call_unpad 必须用同一判据恢复, 否则栈会错乱。 */
 static void ng_call_pad(NC *c, int shadow) {
-    int pad = (c->push_depth & 1) ? 8 : 0;
+    int pad = (c->push_depth & 1) ? 0 : 8;
     if (pad) { ncb_put8(&c->code,0x48); ncb_put8(&c->code,0x83); ncb_put8(&c->code,0xEC); ncb_put8(&c->code,0x08); }
     if (shadow) x_sub_rsp(c, 32);
 }
 static void ng_call_unpad(NC *c, int shadow) {
     if (shadow) x_add_rsp(c, 32);
-    if (c->push_depth & 1) x_add_rsp(c, 8);
+    if (!(c->push_depth & 1)) x_add_rsp(c, 8);
 }
 
 static void ng_emit_cmp(NC *c, int cc) {
@@ -2568,9 +2574,25 @@ static int nw_find_func(NW *w, const char *name) {
         if (strcmp(w->funcs[i].name, name) == 0) return i;
     return -1;
 }
-static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname) {
+/* P5 延伸 (WASM): 与 nc_* 的 nl_find_ex 一致, 按 (name, type) 复合键查;
+ * type=TYPE_UNKNOWN 匹配任意类型 (无类型后缀语句沿用既有消歧)。
+ * 返回数组下标; 槽号/帧偏移用 locals[idx].idx。 */
+static int nw_find_ex(NW *w, const char *name, VarType type) {
     for (int i = 0; i < w->nlocals; i++)
-        if (strcmp(w->locals[i].name, name) == 0) return i; /* 返回数组下标; 槽号/帧偏移用 locals[idx].idx */
+        if (strcmp(w->locals[i].name, name) == 0 &&
+            (type == TYPE_UNKNOWN || w->locals[i].type == type)) return i;
+    return -1;
+}
+/* EXPR_IDENT 查表键: 优先类型后置, 退化到 infer_expr 推断出的真实类型。
+ * 刻意不用 nc_expr_type: 使用点的 coerce_type 只是生成层目标类型提示,
+ * 不能参与变量槽查找 (与 nl_find_ident 完全同一口径)。 */
+static inline VarType nw_ident_type(const Expr *e) {
+    VarType t = e->u.ident.explicit_type.type;
+    return t == TYPE_UNKNOWN ? e->value_type : t;
+}
+static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname) {
+    int ex = nw_find_ex(w, name, type);
+    if (ex >= 0) return ex;
     if (w->nlocals >= NC_MAX_LOCALS) return -1;
     w->locals[w->nlocals].name = name;
     w->locals[w->nlocals].type = type;
@@ -2587,6 +2609,9 @@ static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname)
 }
 static int nw_local(NW *w, const char *name, VarType type) {
     return nw_local_ex(w, name, type, NULL);
+}
+static int nw_local_ident(NW *w, const Expr *e) {
+    return nw_local_ex(w, e->u.ident.name, nw_ident_type(e), NULL);
 }
 /* 预扫描函数/块内所有局部变量, 使类型已知后再分配真实 local 索引 (i64 组在前, f64 组在后) */
 static int nw_collect_locals_stmt(NW *w, Stmt *s);
@@ -2624,10 +2649,8 @@ static void nw_collect_locals(NW *w, Stmt *s) {
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
                 if (it->kind != OUT_VAR) continue;
-                int ex = -1;
-                for (int j = 0; j < w->nlocals; j++)
-                    if (strcmp(w->locals[j].name, it->str) == 0) { ex = j; break; }
-                if (ex < 0) nw_local(w, it->str, it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT);
+                VarType ity = it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT;
+                if (nw_find_ex(w, it->str, ity) < 0) nw_local(w, it->str, ity);
             }
             break;
         default: break;
@@ -3020,7 +3043,7 @@ static int nw_str_expr(NW *w, Expr *e, char *err, int errsz) {
         return 0;
     }
     if (e->type == EXPR_IDENT) {
-        int idx = nw_local(w, e->u.ident.name, e->value_type);
+        int idx = nw_local_ident(w, e);
         if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
         if (!nc_is_strtype(w->locals[idx].type)) {
             snprintf(err, errsz, "变量 '%s' 不是字符串, 字符串helper表示无能为力", e->u.ident.name);
@@ -3127,7 +3150,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         else wi_i64c(&w->w, e->u.num.ival);
         return 0;
     case EXPR_IDENT: {
-        int idx = nw_local(w, e->u.ident.name, e->value_type);
+        int idx = nw_local_ident(w, e);
         if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
         if (w->frame_mode && nc_is_f64(w->locals[idx].type)) {
             nw_vget(w, idx, 0);
@@ -3473,11 +3496,9 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
                 if (it->kind != OUT_VAR) continue;
-                int idx = -1;
-                for (int j = 0; j < w->nlocals; j++)
-                    if (strcmp(w->locals[j].name, it->str) == 0) { idx = j; break; }
-                VarType vt = idx >= 0 ? w->locals[idx].type :
-                             (it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT);
+                VarType ity = it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT;
+                int idx = nw_find_ex(w, it->str, ity);
+                VarType vt = idx >= 0 ? w->locals[idx].type : ity;
                 if (idx < 0) {
                     idx = nw_local(w, it->str, vt);
                     if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
@@ -3516,11 +3537,9 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
                 if (it->kind != OUT_VAR) continue;
-                int idx = -1;
-                for (int j = 0; j < w->nlocals; j++)
-                    if (strcmp(w->locals[j].name, it->str) == 0) { idx = j; break; }
+                VarType nt = it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT;
+                int idx = nw_find_ex(w, it->str, nt);
                 if (idx < 0) {
-                    VarType nt = it->ts.type != TYPE_UNKNOWN ? it->ts.type : TYPE_TXT;
                     idx = nw_local(w, it->str, nt);
                     if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
                 }

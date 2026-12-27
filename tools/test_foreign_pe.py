@@ -7,8 +7,10 @@
   (2) 把 PE 里嵌入的 Win32 helper 机器码原样 mmap 到固定地址, 在 Linux 上
       **真实执行** mh_foreign_next_line / atoi / atod / char (换值解析路径),
       这些 helper 不调 Win32 API, 只走 mh_alloc 的固定数据段;
-  (3) 核对 ELF/WASM 目标仍按 P4/沙箱边界明确拒绝, 不假装能跑。
-无 wine, PE 的 spawn 动态执行记 SKIP (静态证据链 + helper 实跑覆盖其余部分)。
+  (3) 核对 ELF/WASM 目标仍按 P4/沙箱边界明确拒绝, 不假装能跑;
+  (4) 全 IAT 桩 (15 项 Win32 API 用 Linux 原语实现) 在 Linux 上**全程动态执行**
+      PE 生成代码 + mh_foreign_exec: 正常值往返 / E1071 / E1072 / E1073 /
+      E1074 / §9 运行期路径变量, 不再记 SKIP。无 wine 也能覆盖 spawn 全链路。
 """
 import os, re, sys, shutil, struct, subprocess, tempfile
 
@@ -25,6 +27,216 @@ IMP_NAMES = [
     'GetExitCodeProcess', 'TerminateProcess', 'GetTickCount',
 ]
 
+# 全 IAT 桩: 把 PE 的 .text/.data 原样 mmap 到 0x400000, 15 个 IAT 槽填成
+# ms_abi 桩 (用 pipe/fork/execv/ioctl/waitpid 等 Linux 原语模拟 Win32 API),
+# 然后从 PE 入口跳进去真跑。这样 PE 生成代码 + 内嵌 helper blob +
+# mh_foreign_exec 的 spawn 全链路都在 Linux 上动态验证, 无需 wine。
+SPAWN_HARNESS = r'''#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+
+#define BASE 0x400000ull
+#define HPROC_TAG 0x100000000ull   /* 进程 handle 与 fd handle 区分 */
+
+typedef struct { uint64_t a, b; } R;
+static jmp_buf jb;
+static int exit_code = -1;
+static pid_t g_pid = -1;
+static int g_exited = 0, g_code = 1;
+
+/* Win64 STARTUPINFOA (104B) / PROCESS_INFORMATION (24B) */
+typedef struct {
+    uint32_t cb;
+    char *lpReserved, *lpDesktop, *lpTitle;
+    uint32_t dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars,
+             dwFillAttribute, dwFlags;
+    uint16_t wShowWindow, cbReserved2;
+    unsigned char *lpReserved2;
+    uint64_t hStdInput, hStdOutput, hStdError;
+} SI;
+typedef struct { uint64_t hProcess, hThread; uint32_t dwProcessId, dwThreadId; } PI;
+
+static uint64_t g_stdin_fd = 0;
+static uint64_t __attribute__((ms_abi)) stub_GetStdHandle(int32_t n) {
+    if (n == (int32_t)-10) return g_stdin_fd;   /* STD_INPUT_HANDLE */
+    return (n == (int32_t)-12) ? 2 : 1;
+}
+static int __attribute__((ms_abi)) stub_WriteFile(uint64_t h, const void *b,
+                                                  uint32_t l, uint32_t *w, void *o) {
+    ssize_t n = write((int)h, b, l);
+    if (n < 0) n = 0;
+    if (w) *w = (uint32_t)n;
+    return 1;
+}
+static int __attribute__((ms_abi)) stub_ReadFile(uint64_t h, void *b,
+                                                 uint32_t l, uint32_t *g, void *o) {
+    ssize_t n = read((int)h, b, l);
+    if (n < 0) n = 0;
+    if (g) *g = (uint32_t)n;
+    return 1;
+}
+static void __attribute__((ms_abi)) stub_ExitProcess(uint32_t c) {
+    exit_code = (int)c; longjmp(jb, 1);
+}
+static uint64_t __attribute__((ms_abi)) stub_CreateFileA(const char *path,
+        uint32_t acc, uint32_t share, void *sec, uint32_t disp, uint32_t flg, void *tpl) {
+    int fd = open(path, O_RDONLY);
+    return fd < 0 ? (uint64_t)-1 : (uint64_t)fd;
+}
+static uint32_t __attribute__((ms_abi)) stub_GetFileSize(uint64_t h, uint32_t *hi) {
+    (void)h; if (hi) *hi = 0; return 0;
+}
+static int __attribute__((ms_abi)) stub_CloseHandle(uint64_t h) {
+    if ((h & HPROC_TAG) == HPROC_TAG) return 1;   /* 进程/线程 handle 不是 fd */
+    close((int)h);
+    return 1;
+}
+static int __attribute__((ms_abi)) stub_CreatePipe(uint64_t *r, uint64_t *w,
+                                                   void *sa, uint32_t sz) {
+    int fds[2];
+    if (pipe(fds) < 0) return 0;
+    *r = (uint64_t)fds[0]; *w = (uint64_t)fds[1];
+    return 1;
+}
+static int __attribute__((ms_abi)) stub_SetHandleInformation(uint64_t h,
+                                                            uint32_t mask, uint32_t flags) {
+    if (flags == 0) fcntl((int)h, F_SETFD, FD_CLOEXEC);
+    return 1;
+}
+static int __attribute__((ms_abi)) stub_CreateProcessA(const char *app, char *cmd,
+        void *pa, void *ta, int inherit, uint32_t flags, void *env,
+        const char *dir, SI *si, PI *pi) {
+    (void)app; (void)pa; (void)ta; (void)inherit; (void)flags; (void)env; (void)dir;
+    if (!cmd || !si || !pi) return 0;
+    if (si->cb != sizeof(SI)) {
+        fprintf(stderr, "[spawn-stub] STARTUPINFOA cb=%u expect=%zu\n", si->cb, sizeof(SI));
+        return 0;
+    }
+    char ip[512], sp[512];
+    const char *p = cmd; int i = 0;
+    if (*p == '"') p++;
+    while (*p && *p != '"' && i < 511) ip[i++] = *p++;
+    ip[i] = 0;
+    if (*p == '"') p++;               /* 越过第一个结束引号 */
+    while (*p && *p != '"') p++;      /* 跳过中间的空白 */
+    if (*p == '"') p++;               /* 越过第二个起始引号 */
+    i = 0;
+    while (*p && *p != '"' && i < 511) sp[i++] = *p++;
+    sp[i] = 0;
+    g_pid = fork();
+    if (g_pid < 0) return 0;
+    if (g_pid == 0) {
+        dup2((int)si->hStdInput, 0);
+        dup2((int)si->hStdOutput, 1);
+        dup2((int)si->hStdError, 2);
+        char *av[3]; av[0] = ip; av[1] = sp; av[2] = 0;
+        execv(ip, av);
+        _exit(127);
+    }
+    g_exited = 0; g_code = 1;
+    pi->hProcess = HPROC_TAG | (uint64_t)g_pid;
+    pi->hThread  = HPROC_TAG | (uint64_t)g_pid;
+    pi->dwProcessId = (uint32_t)g_pid; pi->dwThreadId = (uint32_t)g_pid;
+    return 1;
+}
+static int __attribute__((ms_abi)) stub_PeekNamedPipe(uint64_t h, void *buf,
+        uint32_t n, uint32_t *rd, uint32_t *av, uint32_t *left) {
+    (void)buf; (void)n; (void)rd; (void)left;
+    int a = 0;
+    ioctl((int)h, FIONREAD, &a);
+    if (av) *av = (uint32_t)a;
+    return 1;
+}
+static uint32_t __attribute__((ms_abi)) stub_WaitForSingleObject(uint64_t h, uint32_t ms) {
+    (void)h;
+    if (g_exited) return 0;
+    int st = 0;
+    pid_t r = waitpid(g_pid, &st, WNOHANG);
+    if (r == g_pid) {
+        g_exited = 1;
+        g_code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        return 0;   /* WAIT_OBJECT_0 */
+    }
+    if (ms) { struct timespec ts = {0, (long)ms * 1000000L}; nanosleep(&ts, 0); }
+    return 0x102;  /* WAIT_TIMEOUT */
+}
+static int __attribute__((ms_abi)) stub_GetExitCodeProcess(uint64_t h, uint32_t *code) {
+    (void)h; if (code) *code = (uint32_t)g_code; return 1;
+}
+static int __attribute__((ms_abi)) stub_TerminateProcess(uint64_t h, uint32_t c) {
+    (void)h; (void)c; if (g_pid > 0) kill(g_pid, SIGKILL); return 1;
+}
+static uint32_t __attribute__((ms_abi)) stub_GetTickCount(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull);
+}
+static uint64_t __attribute__((ms_abi)) stub_zero(void) { return 0; }
+
+#include <ucontext.h>
+static void segv(int s, siginfo_t *si, void *v) {
+    (void)s; (void)si;
+    ucontext_t *uc = (ucontext_t *)v;
+    fprintf(stderr, "[spawn-stub] SEGV rip=0x%llx rsp=0x%llx\n",
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RIP],
+            (unsigned long long)uc->uc_mcontext.gregs[REG_RSP]);
+    _exit(99);
+}
+int main(int argc, char **argv) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, 0);
+    size_t span = 0x2414000ull - BASE;
+    void *m = mmap((void*)BASE, span, PROT_READ|PROT_WRITE|PROT_EXEC,
+                   MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
+    if (m != (void*)BASE) { fprintf(stderr, "[spawn-stub] mmap fail\n"); return 2; }
+    g_stdin_fd = (argc > 2) ? (uint64_t)open(argv[2], O_RDONLY) : 0;
+    FILE *f = fopen(argv[1], "rb");
+    uint32_t peh, ep_rva;
+    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
+    fseek(f, peh + 24 + 16, SEEK_SET); fread(&ep_rva, 4, 1, f);
+    uint32_t sh = peh + 24 + 240;
+    uint32_t t_vsize, t_vaddr, t_rsize, t_roff, d_vsize, d_vaddr, d_rsize, d_roff;
+    fseek(f, sh + 8, SEEK_SET);
+    fread(&t_vsize,4,1,f); fread(&t_vaddr,4,1,f); fread(&t_rsize,4,1,f); fread(&t_roff,4,1,f);
+    fseek(f, sh + 40 + 8, SEEK_SET);
+    fread(&d_vsize,4,1,f); fread(&d_vaddr,4,1,f); fread(&d_rsize,4,1,f); fread(&d_roff,4,1,f);
+    fseek(f, t_roff, SEEK_SET);
+    fread((void*)(BASE + t_vaddr), 1, t_rsize, f);
+    fseek(f, d_roff, SEEK_SET);
+    fread((void*)(BASE + d_vaddr), 1, d_rsize < 0x10000 ? d_rsize : 0x10000, f);
+    fclose(f);
+    volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;
+    for (int i = 0; i < 15; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
+    iat[0]  = (uint64_t)(uintptr_t)&stub_GetStdHandle;
+    iat[1]  = (uint64_t)(uintptr_t)&stub_WriteFile;
+    iat[2]  = (uint64_t)(uintptr_t)&stub_ExitProcess;
+    iat[3]  = (uint64_t)(uintptr_t)&stub_ReadFile;
+    iat[4]  = (uint64_t)(uintptr_t)&stub_CreateFileA;
+    iat[5]  = (uint64_t)(uintptr_t)&stub_GetFileSize;
+    iat[6]  = (uint64_t)(uintptr_t)&stub_CloseHandle;
+    iat[7]  = (uint64_t)(uintptr_t)&stub_CreatePipe;
+    iat[8]  = (uint64_t)(uintptr_t)&stub_SetHandleInformation;
+    iat[9]  = (uint64_t)(uintptr_t)&stub_CreateProcessA;
+    iat[10] = (uint64_t)(uintptr_t)&stub_PeekNamedPipe;
+    iat[11] = (uint64_t)(uintptr_t)&stub_WaitForSingleObject;
+    iat[12] = (uint64_t)(uintptr_t)&stub_GetExitCodeProcess;
+    iat[13] = (uint64_t)(uintptr_t)&stub_TerminateProcess;
+    iat[14] = (uint64_t)(uintptr_t)&stub_GetTickCount;
+    void (*entry)(void) = (void (*)(void))(BASE + ep_rva);
+    if (setjmp(jb) == 0) entry();
+    fprintf(stderr, "[spawn-stub] exit=%d\n", exit_code);
+    return 0;
+}
+'''
 
 def main():
     tmp = tempfile.mkdtemp(prefix='maz_foreign_pe_')
@@ -240,11 +452,102 @@ int main(int argc, char **argv) {
               and os.path.exists(os.path.join(tmp, 'z.elf')),
               r3.stderr.strip()[:200])
 
-        skipped.append('PE spawn 动态执行 (无 wine, 静态证据链 + helper 实跑已覆盖)')
+        # ---- PE spawn 全程动态执行 (全 IAT 桩, 不再记 SKIP) ----
+        w('spawn_stub.c', SPAWN_HARNESS)
+        hs = run([HOST_CC, '-O2', '-w', '-o', 'spawn_stub', 'spawn_stub.c'])
+        check('P3 全 IAT spawn 桩编译', hs.returncode == 0, hs.stderr.strip()[:300])
+
+        def spawn(exe, stdin_file=None, timeout=30):
+            args = ['./spawn_stub', exe] + ([stdin_file] if stdin_file else [])
+            return run(args, timeout=timeout)
+
+        def pe_case(name, src, tag, want_out, want_diag=None, want_exit=0,
+                    want_stderr_contains=None, stdin_file=None):
+            w(name + '.txt', src)
+            c = run([mazc, '--allow-runtime', '--target', 'windows-x86_64',
+                     name + '.txt', '-o', tag + '.exe'])
+            if c.returncode or 'E2001' in c.stderr:
+                check(name + ' PE 生成', False, c.stderr.strip()[:200]); return
+            e = spawn(tag + '.exe', stdin_file)
+            diag_ok = (want_diag is None) or (want_diag in e.stderr)
+            err_ok = (want_stderr_contains is None) or (want_stderr_contains in e.stderr)
+            exit_ok = ('[spawn-stub] exit=%d' % want_exit) in e.stderr
+            check(name + ' PE spawn 全程动态执行',
+                  e.returncode == 0 and e.stdout == want_out and diag_ok
+                  and err_ok and exit_ok and 'SEGV' not in e.stderr,
+                  'out=%r err=%r' % (e.stdout.strip()[:120], e.stderr.strip()[:160]))
+
+        w('short.py', 'import sys\nsys.stdin.read()\nprint(7)\n')
+        w('four.py', 'import sys\nsys.stdin.read()\nprint(7)\nprint(8)\nprint(3.5)\nprint("abc")\n')
+        w('bad.py', 'import sys\nsys.stdin.read()\nsys.stderr.write("oops\\n")\nsys.exit(3)\n')
+        w('path.txt', '/usr/bin/python3\n')
+
+        if hs.returncode == 0:
+            # 正常值往返 (目标样例, 已有 native.exe)
+            e = spawn('native.exe')
+            check('P3a PE spawn 值往返 7,8,3.5 (入口到 ExitProcess 全程)',
+                  e.returncode == 0 and e.stdout == '7,8,3.5\n'
+                  and '[spawn-stub] exit=0' in e.stderr and 'SEGV' not in e.stderr,
+                  'out=%r err=%r' % (e.stdout.strip()[:120], e.stderr.strip()[:160]))
+
+            pe_case('spawn_warn', '''set Python <== ("/usr/bin/python3").
+main {
+  create a(int),b(long).
+  let Python run ("std.py") {
+    in <== a(int) <== b(long).
+  }
+  out ==> a(int) ==> "," ==> b(long) ==> next.
+}
+''', 'warn', '7,8\n', want_diag='E1073', want_exit=0)
+
+            pe_case('spawn_eof', '''set Python <== ("/usr/bin/python3").
+main {
+  create a(int),b(long),c(double).
+  let Python run ("short.py") {
+    in <== a(int) <== b(long) <== c(double).
+  }
+}
+''', 'eof', '', want_diag='E1072', want_exit=1)
+
+            pe_case('spawn_parse', '''set Python <== ("/usr/bin/python3").
+main {
+  create a(int),b(long),c(double).
+  let Python run ("four.py") {
+    in <== a(int) <== b(long) <== c(double) <== a(int).
+  }
+}
+''', 'parse', '', want_diag='E1071', want_exit=1)
+
+            pe_case('spawn_exit', '''set Python <== ("/usr/bin/python3").
+main {
+  create a(int).
+  let Python run ("bad.py") {
+    in <== a(int).
+  }
+}
+''', 'badexit', '', want_diag='E1074', want_exit=1,
+                  want_stderr_contains='oops')
+
+            # §9: 运行期路径变量, 解释器路径由 stdin 输入
+            # (桩把 STD_INPUT_HANDLE 映射到文件 fd)
+            pe_case('spawn_s9', '''main {
+  create address(txt), a(int),b(long),c(double),user_in(long long).
+  out ==> "path?" ==> next.
+  in <== address(txt).
+  set Python <== (address(txt)).
+  user_in(long long) <== 42.
+  let Python run ("std.py") {
+    out ==> user_in(long long).
+    in <== a(int) <== b(long) <== c(double).
+  }
+  out ==> a(int) ==> "," ==> b(long) ==> "," ==> c(double) ==> next.
+}
+''', 's9', 'path?\n7,8,3.5\n', want_exit=0, stdin_file='path.txt')
+
         print('-' * 92)
         if skipped:
             print('SKIP:', '; '.join(skipped))
-        print('结果:', '全部通过 —— P3 原生 PE 外部运行时编排有回归覆盖' if ok else '有失败项')
+        print('结果:', '全部通过 —— P3 原生 PE 编排(含 spawn 全程动态执行)有回归覆盖' if ok else '有失败项')
         return 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

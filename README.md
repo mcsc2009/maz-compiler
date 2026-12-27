@@ -45,8 +45,8 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链; 首参必须 `&变量`, 否则解析期报 `E1050` |
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
-| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3：扩 IAT 到 15 项 kernel32、零 CRT）；**Linux ELF 原生支持**（P4：裸 syscall `pipe2`/`fork`/`execve`/`wait4`、零 libc）；C 工具链回退仍保留（`--force-c`） | **WASM 明确排除** (沙箱无法 spawn 进程) |
-| `create a(int),a(long),a(double).` 同名多类型变量 | **原生支持**（P5：局部变量表改 `(name, type)` 复合键，各占独立栈槽、互不覆盖） | C 回退路径同样按复合键消歧 |
+| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3：扩 IAT 到 15 项 kernel32、零 CRT；spawn 全链路由全 IAT 桩在 Linux 上动态验证）；**Linux ELF 原生支持**（P4：裸 syscall `pipe2`/`fork`/`execve`/`wait4`、零 libc）；C 工具链回退仍保留（`--force-c`） | **WASM 明确排除** (沙箱无法 spawn 进程) |
+| `create a(int),a(long),a(double).` 同名多类型变量 | **原生支持**（P5：局部变量表改 `(name, type)` 复合键，各占独立栈槽、互不覆盖；WASM `nw_*` locals 同等复合键，A10 矩阵含 A） | C 回退路径同样按复合键消歧 |
 | 代码超过代码段物理上限（ELF 0x3F00 / PE 0x2C00） | 不支持（长链等大代码量场景） | C 工具链 (`E2001`) |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
@@ -85,9 +85,9 @@ maz/
 ├── tools/test_io_unified.py   6 类 I/O 统一(类型后置/长链)回归测试
 ├── tools/test_runtime_frontend.py 外部运行时编排前端(语法/AST/诊断)回归
 ├── tools/test_foreign_runtime.py 外部运行时编排核心(协议/值往返/诊断)回归
-├── tools/test_foreign_pe.py  外部运行时编排 PE 直译(IAT 重布局/helper 机器码实跑)回归
+├── tools/test_foreign_pe.py  外部运行时编排 PE 直译(IAT 重布局/helper 实跑/spawn 全 IAT 桩动态执行)回归
 ├── tools/test_foreign_elf.py 外部运行时编排 ELF 直译(裸 syscall/零 libc/协议诊断)回归
-├── tools/test_same_name_multitype.py 同名多类型(PE IAT 桩实跑/ELF 真跑)回归
+├── tools/test_same_name_multitype.py 同名多类型(PE IAT 桩/ELF/WASM 真跑)、使用点类型分离/box 扩容回归
 ├── tools/test_p6_release.py   P6 文档同步/错误收口/发布产物验收
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
@@ -217,6 +217,15 @@ x86_64-w64-mingw32-gcc -c -O2 -fno-builtin -fno-stack-protector \
     -ffunction-sections -fdata-sections maz_native_helpers_win.c -o /tmp/hw.o
 python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 ```
+
+### Win64 调用栈对齐
+
+PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`callee` 入口 `rsp ≡ 8 mod 16`）。
+函数体起始 `rsp ≡ 8`，故 `ng_call_pad` 在 **`push_depth` 为偶数**时补 8 字节、
+`ng_call_unpad` 用同一判据恢复。早期实现按奇数补，基准反了：桩里一用 `movaps`
+（真实 Windows 的 `WriteFile` 等 API 内部常见）就会崩。全 IAT 桩动态回归
+（`tools/test_foreign_pe.py`）覆盖了该路径，正常值往返与 E1071/E1072/E1073/E1074
+诊断均真跑通过。
 
 ### 图形界面
 

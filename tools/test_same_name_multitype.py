@@ -457,8 +457,83 @@ main {
               and open(whdr, 'rb').read() == open(os.path.join(ROOT, 'maz_native_helpers_win.h'), 'rb').read(),
               gw.stderr.strip()[:160])
 
+        # ---------- L. WASM nw_* locals 复合键 (A10 用例矩阵补 A) ----------
+        # P5 遗留: nw_local_ex 原按名字单键查, create a(int),a(long),a(double).
+        # 三个值在 WASM 里共用一个 local。现按 (name, type) 复合键, 与
+        # nl_find_ex / scope_lookup 同一口径; 用 node tools/run_wasm.js 真跑。
+        NODE = shutil.which('node')
+        WASM_HOST = os.path.join(ROOT, 'tools', 'run_wasm.js')
+
+        def wasm_run(src, tag):
+            c = comp(src, tag + '.wasm', ('--target', 'wasm'))
+            if c.returncode:
+                return None, c.stderr.strip()[:200]
+            magic = b''
+            fp = os.path.join(tmp, tag + '.wasm')
+            if os.path.exists(fp): magic = open(fp, 'rb').read(4)
+            if magic != b'\x00asm': return None, 'no wasm magic'
+            if not NODE: return None, 'node 缺失'
+            e = run([NODE, WASM_HOST, tag + '.wasm'])
+            return (e.returncode, e.stdout, e.stderr), ''
+
+        wkr, wwhy = wasm_run(base, 'l1')
+        check('L01 WASM 同名多类型三值互不覆盖 7,8,3.5',
+              wkr is not None and wkr[0] == 0 and wkr[1] == '7,8,3.5\n',
+              wwhy or repr(wkr[1] if wkr else None))
+        wkr, wwhy = wasm_run(rev, 'l2')
+        check('L02 WASM 声明顺序变体 3,1.5,2',
+              wkr is not None and wkr[1] == '3,1.5,2\n',
+              wwhy or repr(wkr[1] if wkr else None))
+        rvalue = '''main {
+  create a(int),a(long),a(double),x(int).
+  a(int) <== 7.
+  a(long) <== 8.
+  a(double) <== 3.5.
+  x(int) <== a(int).
+  out ==> x(int) ==> "," ==> a(int) ==> "," ==> a(long) ==> next.
+}
+'''
+        wkr, wwhy = wasm_run(rvalue, 'l3')
+        check('L03 WASM 右值 name(type) 精确点名 → 7,7,8',
+              wkr is not None and wkr[1] == '7,7,8\n',
+              wwhy or repr(wkr[1] if wkr else None))
+        # I/O 流入链同名不同类型 (WASM 生成层手写单键循环已改 nw_find_ex)
+        wio = '''main {
+  create a(int),a(long).
+  in <== a(int) <== a(long).
+  out ==> a(int) ==> "," ==> a(long) ==> next.
+}
+'''
+        c = comp(wio, 'l4.wasm', ('--target', 'wasm'))
+        wio_out = None
+        if c.returncode == 0 and NODE:
+            e = run([NODE, WASM_HOST, 'l4.wasm'], stdin='7\n8\n')
+            wio_out = e.stdout
+        check('L04 WASM I/O 流入链同名多类型 → 7,8',
+              c.returncode == 0 and wio_out == '7,8\n',
+              c.stderr.strip()[:160] + ' out=' + repr(wio_out))
+        # 与 ELF / C 回退三路径输出一致
+        e, why = elf_run(base, 'l1')
+        c = comp(base, 'l1c', ('--force-c',))
+        co = run(['./l1c']).stdout if c.returncode == 0 else None
+        check('L05 WASM / ELF / C 回退四路径输出一致 (A10 矩阵含 A)',
+              wkr is not None and e is not None and co == '7,8,3.5\n'
+              and e[1] == '7,8,3.5\n', why or '')
+        check('L06 nw_find_ex 复合键 + nw_local_ident 口径',
+              'static int nw_find_ex(NW *w, const char *name, VarType type)' in nh
+              and 'type == TYPE_UNKNOWN || w->locals[i].type == type' in nh
+              and 'static int nw_local_ident(NW *w, const Expr *e)' in nh
+              and 'int ex = nw_find_ex(w, name, type);' in nh, '')
+        check('L07 收集/生成层不再手写单键循环',
+              nh.count('nw_find_ex(w, it->str, ') == 3
+              and 'if (strcmp(w->locals[j].name, it->str) == 0)' not in nh
+              and nh.count('nw_local_ident(w, e)') == 2, '')
+        check('L08 nw_local_ident 不用 coerce_type (与 nl_find_ident 同口径)',
+              'return t == TYPE_UNKNOWN ? e->value_type : t;' in nh
+              and 'nc_expr_type(e)' not in nh.split('nw_local_ident')[1].split('static int nw_local_ex')[0], '')
+
         print('-' * 96)
-        print('结果:', '全部通过 —— P5 同名多类型/使用点类型分离/mh_box_set 扩容有回归覆盖' if ok else '有失败项')
+        print('结果:', '全部通过 —— P5/使用点类型分离/box 扩容/WASM 复合键/PE spawn 有回归覆盖' if ok else '有失败项')
         return 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
