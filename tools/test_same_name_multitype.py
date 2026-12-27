@@ -276,8 +276,97 @@ main {
               wr.returncode == 0 and os.path.exists(os.path.join(tmp, 'z.wasm')),
               wr.stderr.strip()[:160])
 
+        # ---------- J. 使用点目标类型与复合键分离 ----------
+        # 原 bug: infer_stmt 的 STMT_INDEX_ASSIGN 把右值根节点 value_type 覆盖成
+        # TYPE_LONG_LONG, 裸 EXPR_IDENT 因此被 nl_find_ident 拿错误类型查槽,
+        # 报 "变量 's' 未登记 (作用域检查竟然放水了, 内部错误)"。
+        box_src = lambda rhs, decl: '''main {
+  create b(box), %s.
+  %s
+  b.push(0).
+  b[0] <== %s.
+  out ==> b[0] ==> next.
+}
+''' % (decl[0], decl[1], rhs)
+        one = ('s(int).', 's(int) <== 7.')
+        multi = ('s(int), s(long long).', 's(int) <== 7.\n  s(long long) <== 99.')
+
+        e, why = elf_run(box_src('s', one), 'j1')
+        check('J01 box 右值裸变量不再报「未登记」(原污染 bug)',
+              e is not None and e[0] == 0 and '变量 \'s\' 未登记' not in e[2]
+              and e[1] == '7\n', why or repr(e[1] if e else None))
+        # C 回退需要运行时头 + 现编的 libmaz.a (脚本自包含, 桩掉 curl/OpenSSL)
+        shutil.copy(os.path.join(ROOT, 'maz_runtime.h'), os.path.join(tmp, 'maz_runtime.h'))
+        rt_o = os.path.join(tmp, 'maz_runtime.o')
+        rb = run([HOST_CC, '-c', '-O2', '-std=c99', '-w',
+                  '-DMAZ_ENABLE_CURL=0', '-DMAZ_ENABLE_OPENSSL=0',
+                  os.path.join(ROOT, 'maz_runtime.c'), '-o', rt_o])
+        if rb.returncode == 0:
+            run(['ar', 'rcs', os.path.join(tmp, 'libmaz.a'), rt_o])
+        c = comp(box_src('s', one), 'j1c', ('--force-c',))
+        rc_ = run(['./j1c']) if c.returncode == 0 and os.path.exists(os.path.join(tmp, 'j1c')) else None
+        check('J02 同用例 C 回退输出一致',
+              rc_ is not None and rc_.stdout == '7\n',
+              c.stderr.strip()[:160])
+        p, why = pe_stub_run(box_src('s', one), 'j1')
+        check('J03 同用例 PE 桩实跑一致',
+              p is not None and p[1] == '7\n', why or repr(p[1] if p else None))
+
+        e, why = elf_run(box_src('s(int)', multi), 'j2')
+        check('J04 右值 name(type) 精确点名 s(int) → 7',
+              e is not None and e[1] == '7\n', why or repr(e[1] if e else None))
+        e, why = elf_run(box_src('s(long long)', multi), 'j3')
+        check('J05 右值 name(type) 双词类型后缀 s(long long) → 99',
+              e is not None and e[1] == '99\n', why or repr(e[1] if e else None))
+        e, why = elf_run(box_src('s', multi), 'j4')
+        check('J06 裸变量按既有隐式消歧 (头插最后一个同名) → 99',
+              e is not None and e[1] == '99\n', why or repr(e[1] if e else None))
+
+        # field_assign 覆盖点: 右值仍是裸变量
+        fsrc = '''struct Point {
+  x(int).
+  y(double).
+}.
+main {
+  create p(Point), s(int).
+  s(int) <== 7.
+  p.x <== s.
+  out ==> p.x ==> next.
+}
+'''
+        e, why = elf_run(fsrc, 'j5')
+        check('J07 field_assign 右值裸变量 → 7',
+              e is not None and e[1] == '7\n', why or repr(e[1] if e else None))
+
+        # WASM 同等: 使用点目标类型由 coerce_type 传递, 不污染 value_type
+        wj = comp(box_src('s', one), 'j.wasm', ('--target', 'wasm'))
+        magic = open(os.path.join(tmp, 'j.wasm'), 'rb').read(4) if os.path.exists(os.path.join(tmp, 'j.wasm')) else b''
+        check('J08 WASM 同等生成 (右值裸变量不报未登记)',
+              wj.returncode == 0 and magic == b'\x00asm'
+              and '变量 \'s\' 未登记' not in wj.stderr, wj.stderr.strip()[:160])
+
+        mc = open(os.path.join(ROOT, 'mazc.c'), encoding='utf-8').read()
+        check('J09 Expr 有独立 coerce_type 字段且 new_expr 初始化',
+              'VarType coerce_type;' in mc and 'e->coerce_type = TYPE_UNKNOWN;' in mc, '')
+        check('J10 四处语句级覆盖改写 coerce_type, 不再覆盖 value_type',
+              all(x in mc for x in (
+                  's->u.field_assign.value->coerce_type = vt;',
+                  's->u.index_assign.value->coerce_type = TYPE_LONG_LONG;',
+                  's->u.index_assign.value->coerce_type = TYPE_INT;',
+                  's->u.deref_assign.value->coerce_type = base;'))
+              and 's->u.index_assign.value->value_type = TYPE_LONG_LONG' not in mc
+              and 's->u.deref_assign.value->value_type = base' not in mc, '')
+        check('J11 nc_expr_type 分离读取口径, nl_find_ident 仍用真实类型',
+              'static inline VarType nc_expr_type(const Expr *e)' in nh
+              and 'VarType t = e->u.ident.explicit_type.type;' in nh
+              and nh.count('nc_expr_type(e)') >= 6, '')
+        check('J12 表达式位置 name(type) 由 parse_primary 专用解析',
+              'int typed = io_is_type_kw(peek_type());' in mc
+              and 'e->u.ident.explicit_type = ts;' in mc
+              and 'static int io_is_type_kw(TokenType t);' in mc, '')
+
         print('-' * 96)
-        print('结果:', '全部通过 —— P5 同名多类型变量有回归覆盖' if ok else '有失败项')
+        print('结果:', '全部通过 —— P5 同名多类型变量与使用点目标类型分离有回归覆盖' if ok else '有失败项')
         return 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -586,6 +586,7 @@ static void expect(TokenType t) {
 
 /* ========== 前向声明 ========== */
 static int struct_lookup_exists(const char *name);
+static int io_is_type_kw(TokenType t);   /* P5 延伸: 表达式位置的 name(type) 判据 */
 
 /* ========== 类型系统 ========== */
 typedef enum {
@@ -716,7 +717,9 @@ typedef enum {
 typedef struct Expr Expr;
 struct Expr {
     ExprType type;
-    VarType value_type;       /* 推断或声明的类型 */
+    VarType value_type;       /* 推断或声明的类型 (真实类型, 不得被使用点覆盖) */
+    VarType coerce_type;      /* 使用点的目标类型提示 (TYPE_UNKNOWN 表示无);
+                              * 生成层按此类型处理结果, 不污染 value_type */
     VarType ptr_base;         /* 指针基类型 */
     int aux_id;               /* 辅助ID（字符串常量编号等） */
     int line;                 /* 源码行号（调试信息用） */
@@ -1285,6 +1288,7 @@ static Expr *new_expr(ExprType t) {
     Expr *e = arena_calloc(&g_arena, sizeof(Expr));
     e->type = t;
     e->value_type = TYPE_UNKNOWN;
+    e->coerce_type = TYPE_UNKNOWN;
     e->line = g_lex.line;
     e->col = g_last_tok_col;
     if (t == EXPR_IDENT) {
@@ -1508,6 +1512,27 @@ static Expr *parse_factor(void) {
         }
 
         if (peek_type() == TOK_LPAREN) {
+            /* P5 延伸: name(type) 是"类型化变量引用", 不是函数调用。
+             * 统一 I/O 之外的地方 (赋值右值 / 索引赋值右值 / 字段赋值右值 /
+             * 一般表达式) 也能用类型后置精确点名同名不同类型变量,
+             * 与 nl_find_ident 的 (name, type) 复合键对齐。 */
+            SrcState sv = save_src_state();
+            get_token(); /* 消费 ( */
+            int typed = io_is_type_kw(peek_type());
+            if (typed) {
+                /* "long long" 在词法层是两个 TOK_LONG_LONG 词元 */
+                while (io_is_type_kw(peek_type())) get_token();
+                typed = (peek_type() == TOK_RPAREN);
+            }
+            restore_src_state(sv);
+            if (typed) {
+                TypeSpec ts = parse_optional_type_suffix();  /* 吃 ( type ) */
+                Expr *e = new_expr(EXPR_IDENT);
+                e->col = ident_col;
+                e->u.ident.name = name;
+                e->u.ident.explicit_type = ts;
+                return e;
+            }
             get_token();
             Expr **args = NULL;
             int argc = 0;
@@ -4357,7 +4382,8 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
             if (idx >= 0) {
                 VarType vt = infer_expr(s->u.field_assign.value, sc, ft);
                 if (vt == TYPE_UNKNOWN || vt == 0) vt = fty;
-                s->u.field_assign.value->value_type = vt;
+                /* 目标类型只作生成层提示, 不改 value_type (P5 复合键) */
+                s->u.field_assign.value->coerce_type = vt;
             } else {
                 infer_expr(s->u.field_assign.value, sc, ft);
             }
@@ -4371,12 +4397,16 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         VarType base_type = v ? v->type : TYPE_INT;
         infer_expr(s->u.index_assign.index, sc, ft);
         VarType val_type = infer_expr(s->u.index_assign.value, sc, ft);
+        /* 目标类型只作生成层提示 (coerce_type), **绝不覆盖 value_type**:
+         * value_type 是 P5 的 (name, type) 复合键退化依据, 覆盖它会让
+         * nl_find_ident() 拿 TYPE_LONG_LONG 去查 create 成 TYPE_INT 的槽,
+         * 落空报"变量未登记"。 */
         /* 如果是 box，值应为 i64 */
         if (base_type == TYPE_BOX && val_type != TYPE_LONG_LONG)
-            s->u.index_assign.value->value_type = TYPE_LONG_LONG;
+            s->u.index_assign.value->coerce_type = TYPE_LONG_LONG;
         /* 如果是 txt，值应为 int (字符码) */
         if ((base_type == TYPE_TXT || base_type == TYPE_DOCX) && val_type != TYPE_INT)
-            s->u.index_assign.value->value_type = TYPE_INT;
+            s->u.index_assign.value->coerce_type = TYPE_INT;
         break;
     }
     case STMT_DEREF_ASSIGN: {
@@ -4386,7 +4416,7 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         VarType base = s->u.deref_assign.explicit_base;
         if (base == TYPE_UNKNOWN || base == 0) base = s->u.deref_assign.ptr->ptr_base;
         if (base != TYPE_UNKNOWN && base != 0 && val_type != base)
-            s->u.deref_assign.value->value_type = base;
+            s->u.deref_assign.value->coerce_type = base;  /* 同上: 不污染复合键 */
         break;
     }
     case STMT_RETURN:

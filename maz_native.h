@@ -673,6 +673,14 @@ static int nl_find_ex(NC *c, const char *name, VarType type) {
 static int nl_find(NC *c, const char *name) {
     return nl_find_ex(c, name, TYPE_UNKNOWN);
 }
+/* 生成层读取表达式结果类型时的口径: 使用点若声明了目标类型提示
+ * (coerce_type, 由 infer_stmt 的 index/field/deref 赋值写入), 按目标类型
+ * 处理截断/浮点转换; 否则用真实推断类型 value_type。
+ * nl_find_ident 刻意**不**走这里: 查变量槽必须用真实类型, 避免被使用点
+ * 的目标类型误导 (P5 复合键)。 */
+static inline VarType nc_expr_type(const Expr *e) {
+    return (e && e->coerce_type != TYPE_UNKNOWN) ? e->coerce_type : (e ? e->value_type : TYPE_UNKNOWN);
+}
 /* EXPR_IDENT 的查表键: 优先类型后置, 退化到语义检查推断出的真实类型。
  * 与 C 后端 c_gen_expr 的 scope_lookup(...)+c_var_name(name, v->type) 消歧一致:
  * infer_expr 已把 e->value_type 设为 scope_lookup 命中的那个变量的类型。 */
@@ -1149,7 +1157,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
     }
     case EXPR_DEREF: {
         if (ng_expr(c, e->u.deref.ptr, err, errsz)) return 1;
-        VarType base = e->value_type;
+        VarType base = nc_expr_type(e);
         if (base == TYPE_UNKNOWN || base == 0) base = e->ptr_base;
         if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
         x_load_from_rax(c, nc_type_bits(base), nc_type_unsigned(base));
@@ -1293,12 +1301,12 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         else if (arith == 9) { x_xchg_rax_rcx(c); x_sar_rax_cl(c); }
         else ng_emit_cmp(c, cc);
         /* int 为 32 位有符号: 算术结果须按结果类型截断, 与 C 回退 int 一致 */
-        if (nc_type_bits(e->value_type) == 32) x_ext32_rax(c);
+        if (nc_type_bits(nc_expr_type(e)) == 32) x_ext32_rax(c);
         return 0;
     }
     case EXPR_UNARY:
         if (ng_expr(c, e->u.unary.operand, err, errsz)) return 1;
-        if (nc_is_f64(e->value_type) || nc_is_f64(e->u.unary.operand->value_type)) {
+        if (nc_is_f64(nc_expr_type(e)) || nc_is_f64(e->u.unary.operand->value_type)) {
             if (!nc_is_f64(e->u.unary.operand->value_type)) x_int_to_double_bits(c);
             if (e->u.unary.op == TOK_NOT) {
                 /* !x ⇔ x == 0.0 */
@@ -1322,7 +1330,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         if (e->u.unary.op == TOK_NOT) { x_test_r64_r64(c, X_RAX, X_RAX); x_setcc(c, 0); x_movzx_rax_al(c); }
         else if (e->u.unary.op == TOK_BIT_NOT) x_not_rax(c);
         else x_neg_rax(c);
-        if (nc_type_bits(e->value_type) == 32) x_ext32_rax(c);
+        if (nc_type_bits(nc_expr_type(e)) == 32) x_ext32_rax(c);
         return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
@@ -3187,7 +3195,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     case EXPR_DEREF: {
         if (nw_expr(w, e->u.deref.ptr, err, errsz)) return 1; /* i64 地址 */
         wi_addr32(&w->w); /* i32.wrap_i64 */
-        VarType base = e->value_type;
+        VarType base = nc_expr_type(e);
         if (base == TYPE_UNKNOWN || base == 0) base = e->ptr_base;
         if (base == TYPE_UNKNOWN || base == 0) base = TYPE_INT;
         if (nc_is_f64(base)) {
@@ -3293,7 +3301,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         default: snprintf(err, errsz, "这个二元运算符直译后端没配对成功 → 走 C 模式 (备选)"); return 1;
         }
         /* int 为 32 位有符号: 整数运算结果按类型截断, 与 C 回退一致 */
-        nw_trunc_type(w, e->value_type);
+        nw_trunc_type(w, nc_expr_type(e));
         return 0;
     iextend:
         wi_op(&w->w, 0xAD);
@@ -3319,11 +3327,11 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         if (e->u.unary.op == TOK_BIT_NOT) {
             if (nw_expr(w, e->u.unary.operand, err, errsz)) return 1;
             wi_i64c(&w->w, -1); wi_op(&w->w, 0x85);
-            nw_trunc_type(w, e->value_type);
+            nw_trunc_type(w, nc_expr_type(e));
             return 0;
         }
         if (nw_neg(w, e->u.unary.operand, err, errsz)) return 1;
-        nw_trunc_type(w, e->value_type);
+        nw_trunc_type(w, nc_expr_type(e));
         return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
