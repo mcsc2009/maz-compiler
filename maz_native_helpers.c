@@ -139,10 +139,31 @@ __attribute__((used, noinline)) MAZ_ABI int64_t mh_box_at(uint64_t box, int64_t 
     return b->items[idx];
 }
 
+/* 与 maz_runtime.c 的 maz_box_set 语义对齐: idx >= size 时按 2 的幂扩容,
+ * 并把 [size, idx) 补零, 令 size = idx+1。因此空 box 上 b[0] <== v. 也能生效
+ * (旧实现 idx >= size 直接 return, 静默吞掉赋值, 与 C 回退路径输出不一致)。
+ * bump 堆不能 realloc, 扩容时另分配新数组并拷贝 (旧数组留在堆里, 与 mh_box_push 一致);
+ * mh_alloc 越界返回 0 时安全退化。 */
 __attribute__((used, noinline)) MAZ_ABI void mh_box_set(uint64_t box, int64_t idx, int64_t val) {
-    if (!box) return;
+    if (!box || idx < 0) return;
     MazBox *b = (MazBox *)box;
-    if (idx < 0 || idx >= b->size) return;
+    if (b->size < 0 || b->cap < 0 || b->size > b->cap) return;
+    uint64_t uidx = (uint64_t)idx;
+    if (uidx >= (uint64_t)b->cap) {
+        uint64_t ncap = b->cap ? (uint64_t)b->cap : 4;
+        /* 上限防 ncap 溢出成 0 导致死循环; 实际分配由 mh_alloc 的 32MB 堆检查兜底 */
+        while (ncap <= uidx && ncap < (1ull << 40)) ncap *= 2ull;
+        if (ncap <= uidx) return;
+        int64_t *ni = (int64_t *)mh_alloc(ncap * 8ull);
+        if (!ni) return;
+        for (int64_t i = 0; i < b->size; i++) ni[i] = b->items[i];
+        b->items = ni;
+        b->cap = (int64_t)ncap;
+    }
+    if (idx >= b->size) {
+        for (int64_t i = b->size; i < idx; i++) b->items[i] = 0;
+        b->size = idx + 1;
+    }
     b->items[idx] = val;
 }
 

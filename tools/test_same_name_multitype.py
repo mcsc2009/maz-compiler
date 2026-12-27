@@ -365,8 +365,100 @@ main {
               and 'e->u.ident.explicit_type = ts;' in mc
               and 'static int io_is_type_kw(TokenType t);' in mc, '')
 
+        # ---------- K. mh_box_set 扩容语义对齐 C 后端 ----------
+        # 旧 helper 在 idx >= size 时直接 return, 空 box 上 b[0] <== 7. 被静默吞掉,
+        # 直译后端读出 0, 而 maz_runtime.c 的 maz_box_set 会自动扩容输出 7。
+        empty = '''main {
+  create b(box).
+  b[0] <== 7.
+  out ==> b[0] ==> next.
+}
+'''
+        sparse = '''main {
+  create b(box).
+  b[5] <== 7.
+  out ==> b[0] ==> "," ==> b[4] ==> "," ==> b[5] ==> next.
+}
+'''
+        e, why = elf_run(empty, 'k1')
+        check('K01 空 box 赋值 ELF 直译 → 7',
+              e is not None and e[0] == 0 and e[1] == '7\n', why or repr(e[1] if e else None))
+        p, why = pe_stub_run(empty, 'k1')
+        check('K02 空 box 赋值 PE 桩实跑 → 7',
+              p is not None and p[0] == 0 and p[1] == '7\n' and '[stub] exit=0' in p[2],
+              why or repr(p[1] if p else None))
+        c = comp(empty, 'k1c', ('--force-c',))
+        rc_ = run(['./k1c']) if c.returncode == 0 and os.path.exists(os.path.join(tmp, 'k1c')) else None
+        check('K03 空 box 赋值 C 回退 → 7 (三路径一致)',
+              rc_ is not None and rc_.stdout == '7\n', c.stderr.strip()[:160])
+        e, why = elf_run(sparse, 'k2')
+        check('K04 稀疏索引 ELF 补零 → 0,0,7',
+              e is not None and e[1] == '0,0,7\n', why or repr(e[1] if e else None))
+        c = comp(sparse, 'k2c', ('--force-c',))
+        rc_ = run(['./k2c']) if c.returncode == 0 and os.path.exists(os.path.join(tmp, 'k2c')) else None
+        check('K05 稀疏索引 C 回退 → 0,0,7',
+              rc_ is not None and rc_.stdout == '0,0,7\n', c.stderr.strip()[:160])
+        neg = '''main {
+  create b(box).
+  b[-1] <== 9.
+  b[0] <== 7.
+  out ==> b[0] ==> next.
+}
+'''
+        e, why = elf_run(neg, 'k3')
+        check('K06 负索引安全忽略, 后续赋值仍生效',
+              e is not None and e[0] == 0 and e[1] == '7\n', why or repr(e[1] if e else None))
+        huge = '''main {
+  create b(box).
+  b[99999999] <== 9.
+  b[0] <== 7.
+  out ==> b[0] ==> next.
+}
+'''
+        c = comp(huge, 'k4.elf')
+        hh = run(['./k4.elf'], timeout=10) if c.returncode == 0 else None
+        check('K07 巨索引不死循环/不崩 (10s 超时保护)',
+              c.returncode == 0 and hh is not None and hh.returncode == 0 and hh.stdout == '7\n',
+              c.stderr.strip()[:160])
+        wk = comp(empty, 'k.wasm', ('--target', 'wasm'))
+        wm = open(os.path.join(tmp, 'k.wasm'), 'rb').read(4) if os.path.exists(os.path.join(tmp, 'k.wasm')) else b''
+        check('K08 WASM 同等生成 (空 box 赋值)',
+              wk.returncode == 0 and wm == b'\x00asm', wk.stderr.strip()[:160])
+
+        hc = open(os.path.join(ROOT, 'maz_native_helpers.c'), encoding='utf-8').read()
+        rt = open(os.path.join(ROOT, 'maz_runtime.c'), encoding='utf-8').read()
+        hs = hc.find('MAZ_ABI void mh_box_set')
+        he = hc.find('__attribute__((used, noinline))', hs + 10)
+        body = hc[hs:he]
+        check('K09 helper/C 后端语义对齐 (扩容 + 补零 + size=idx+1)',
+              hs > 0 and 'mh_alloc(ncap * 8ull)' in body
+              and 'b->size = idx + 1;' in body and 'b->size = idx + 1;' in rt, '')
+        # blob 头必须与当前 helper 源码一致 (防止改源码忘重新生成)
+        env = dict(os.environ)
+        env['PATH'] = '/data/workspace/mingw-bin:' + env.get('PATH', '')
+        hobj, hhdr = os.path.join(tmp, 'h.o'), os.path.join(tmp, 'h.h')
+        g1 = run([HOST_CC, '-c', '-O2', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
+                  '-mno-red-zone', '-ffunction-sections', '-fdata-sections',
+                  os.path.join(ROOT, 'maz_native_helpers.c'), '-o', hobj])
+        if g1.returncode == 0:
+            g1 = run([PY, os.path.join(ROOT, 'gen_helpers.py'), hobj, hhdr])
+        check('K10 ELF blob 头与 helper 源码一致',
+              g1.returncode == 0 and os.path.exists(hhdr)
+              and open(hhdr, 'rb').read() == open(os.path.join(ROOT, 'maz_native_helpers.h'), 'rb').read(),
+              g1.stderr.strip()[:160])
+        wobj, whdr = os.path.join(tmp, 'hw.o'), os.path.join(tmp, 'hw.h')
+        gw = run(['x86_64-w64-mingw32-gcc', '-c', '-O2', '-fno-builtin', '-fno-stack-protector',
+                  '-ffunction-sections', '-fdata-sections',
+                  os.path.join(ROOT, 'maz_native_helpers_win.c'), '-o', wobj], env=env)
+        if gw.returncode == 0:
+            gw = run([PY, os.path.join(ROOT, 'gen_helpers_win.py'), wobj, whdr], env=env)
+        check('K11 PE blob 头与 helper 源码一致',
+              gw.returncode == 0 and os.path.exists(whdr)
+              and open(whdr, 'rb').read() == open(os.path.join(ROOT, 'maz_native_helpers_win.h'), 'rb').read(),
+              gw.stderr.strip()[:160])
+
         print('-' * 96)
-        print('结果:', '全部通过 —— P5 同名多类型变量与使用点目标类型分离有回归覆盖' if ok else '有失败项')
+        print('结果:', '全部通过 —— P5 同名多类型/使用点类型分离/mh_box_set 扩容有回归覆盖' if ok else '有失败项')
         return 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
