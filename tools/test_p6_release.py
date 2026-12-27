@@ -147,11 +147,11 @@ def main():
                   all(('tools/' + n + '.py') in names for n in
                       ('test_foreign_pe', 'test_foreign_elf', 'test_same_name_multitype')), '')
             cli = zget('maz-cli-linux.zip', 'mazc')
-            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.0.2',
-                  cli[:4] == b'\x7fELF' and b'v1.0.2' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
+            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.0.3',
+                  cli[:4] == b'\x7fELF' and b'v1.0.3' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
             notes = os.path.join(assets, 'release_notes.md')
-            check('P6g release_notes.md 已更新为 v1.0.2',
-                  os.path.exists(notes) and 'v1.0.2' in open(notes, encoding='utf-8').read(), '')
+            check('P6g release_notes.md 已更新为 v1.0.3',
+                  os.path.exists(notes) and 'v1.0.3' in open(notes, encoding='utf-8').read(), '')
 
         # ---------- 可选: 驱动全套回归 (F01) ----------
         if full:
