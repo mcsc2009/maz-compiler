@@ -161,10 +161,10 @@ sys.stdout.buffer.write(b"  x  \\n")
         rc, so, se = comp_run(src)
         check('B07 char 单字符', rc == 0 and so == 'x\n', repr(so))
 
-        # ---------- B08 docx 取整行 ----------
+        # ---------- B08 txt 取整行 (行内空格不切分) ----------
         w('doc.txt', 'a b c')
         src = maz(['s(txt)'], ['user_in(long long)'],
-                  script=fixture('docx.py', '''import sys
+                  script=fixture('txt_line.py', '''import sys
 sys.stdout.buffer.write(b"a b c\\n")
 '''), post='  out ==> s(txt) ==> next.\n')
         rc, so, se = comp_run(src)

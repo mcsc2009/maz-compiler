@@ -125,7 +125,7 @@ typedef struct { size_t pos; int label; } NCFix;
 
 typedef struct { const char *s; int len; uint64_t addr; } NCStr;
 typedef struct { const char *name; int label; int nparams; int narg_slots; Stmt *stmt; } NCFunc;
-typedef struct { const char *name; int off; VarType type; const char *struct_name; } NCLocal;
+typedef struct { const char *name; int off; VarType type; const char *struct_name; int buf_len; } NCLocal;
 typedef struct { const char *name; int label; } NCGoto;
 
 typedef struct {
@@ -489,6 +489,11 @@ static void x_load_from_rax(NC *c, int bits, int unsign) {
     x_mov_r64_r64(c, X_RAX, X_RCX);
 }
 /* 把 rdx 按位宽存到 [rax] (用于解引用赋值; rdi 保存目标地址) */
+/* movzx eax, byte [rdi+rcx] —— buf 整体扫描用 (不破坏 rdi/rcx) */
+static void x_movzx_eax_byte_rdi_rcx(NC *c) {
+    ncb_put8(&c->code, 0x0F); ncb_put8(&c->code, 0xB6);
+    ncb_put8(&c->code, 0x04); ncb_put8(&c->code, 0x0F);
+}
 static void x_store_to_rdi(NC *c, int bits) {
     if (bits == 64 || bits == 0) { ncb_put8(&c->code, 0x48); ncb_put8(&c->code, 0x89); ncb_put8(&c->code, 0x17); } /* mov [rdi], rdx */
     else if (bits == 32) { ncb_put8(&c->code, 0x89); ncb_put8(&c->code, 0x17); } /* mov [rdi], edx */
@@ -698,12 +703,20 @@ static int nl_add_ex(NC *c, const char *name, VarType type, int nslots) {
     c->locals[c->nlocals].off = -((c->next_slot + 1) * 8);
     c->locals[c->nlocals].type = type;
     c->locals[c->nlocals].struct_name = NULL;
+    c->locals[c->nlocals].buf_len = 0;
     if (nslots < 1) nslots = 1;
     c->next_slot += nslots;
     return c->nlocals++;
 }
+/* buf(N) 专用: 占 ceil(N/8) 个 8 字节槽, 并登记容量 */
+static int nl_add_buf(NC *c, const char *name, int blen) {
+    if (blen < 1) blen = 1;
+    int idx = nl_add_ex(c, name, TYPE_BUF, (blen + 7) / 8);
+    if (idx >= 0) c->locals[idx].buf_len = blen;
+    return idx;
+}
 static int nl_add(NC *c, const char *name, VarType type) {
-    int nsl = (type == TYPE_TXT || type == TYPE_DOCX) ? 2 : 1;
+    int nsl = (type == TYPE_TXT) ? 2 : 1;
     return nl_add_ex(c, name, type, nsl);
 }
 /* 结构体变量占 nfields 个 8 字节槽, 字段 i 位于 [off - 8*i] */
@@ -711,14 +724,14 @@ static int nc_struct_slots(const char *sname) {
     StructDef *sd = sname ? struct_lookup(sname) : NULL;
     return sd && sd->count > 0 ? sd->count : 1;
 }
-/* 8 字节槽线性布局仅支持标量字段; txt/docx 占双槽, 暂回退 C */
+/* 8 字节槽线性布局仅支持标量字段; txt 占双槽, 暂回退 C */
 static int nc_struct_ok(const char *sname) {
     StructDef *sd = sname ? struct_lookup(sname) : NULL;
     if (!sd || sd->count <= 0) return 0;
     for (int i = 0; i < sd->count; i++) {
         VarType ft = (VarType)sd->fields[i].type;
-        /* txt/docx 占双槽, struct 嵌套暂不支持, 均回退 C */
-        if (ft == TYPE_TXT || ft == TYPE_DOCX || ft == TYPE_STRUCT) return 0;
+        /* txt 占双槽, struct 嵌套暂不支持, 均回退 C */
+        if (ft == TYPE_TXT || ft == TYPE_STRUCT) return 0;
         if (!(ft >= TYPE_INT && ft <= TYPE_S64)) return 0;
     }
     return 1;
@@ -733,7 +746,9 @@ static int nc_field_offset(NC *c, int lidx, const char *field, int32_t *out_off,
     if (out_fty) *out_fty = fty;
     return fidx;
 }
-static int nc_is_strtype(VarType t) { return t == TYPE_TXT || t == TYPE_DOCX; }
+static int nc_is_strtype(VarType t) { return t == TYPE_TXT; }
+/* buf(N): 固定长度内联字符缓冲区, 占用 ceil(N/8) 个 8 字节栈槽 */
+static int nc_is_buf(VarType t) { return t == TYPE_BUF; }
 static int nc_is_f64(VarType t) { return t == TYPE_DOUBLE; }
 /* 固定宽度整数的位宽（0 表示平台默认 64 位）。
  * int 与 s32 一致按 32 位有符号处理, 与语言文档、C 回退 int、LLVM IR i32 对齐,
@@ -764,7 +779,7 @@ static int nc_type_ok(VarType t) {
            t == TYPE_U8 || t == TYPE_U16 || t == TYPE_U32 || t == TYPE_U64 ||
            t == TYPE_S8 || t == TYPE_S16 || t == TYPE_S32 || t == TYPE_S64 ||
            t == TYPE_CHAR || t == TYPE_DOUBLE || t == TYPE_BOX || t == TYPE_POINTER ||
-           t == TYPE_TXT || t == TYPE_DOCX || t == TYPE_STRUCT;
+           t == TYPE_TXT || t == TYPE_BUF || t == TYPE_STRUCT;
 }
 
 static int nc_check_expr(NC *c, Expr *e, char *err, int errsz);
@@ -1105,7 +1120,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     case EXPR_INDEX: {
-        /* EXPR_INDEX: base 为 box → mh_box_at, base 为字符串 → mh_str_at */
+        /* EXPR_INDEX: base 为 box → mh_box_at, buf → 内联字节, 字符串 → mh_str_at */
         VarType bt = e->u.index.base->value_type;
         if (bt == TYPE_BOX) {
             /* mh_box_at(box, idx): rdi=box, rsi=idx */
@@ -1115,6 +1130,24 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
             x_mov_r64_r64(c, X_RSI, X_RAX);
             x_pop(c, X_RDI); c->push_depth--;
             ng_call_h(c, MH_IDX_BOX_AT);
+            return 0;
+        }
+        /* buf 索引: 内联数组字节读取 (零扩展) */
+        if (bt == TYPE_BUF) {
+            Expr *base = e->u.index.base;
+            if (base->type != EXPR_IDENT) {
+                snprintf(err, errsz, "buf 下标只支持直接变量引用 → 走 C 模式 (备选)"); return 1;
+            }
+            int bi = nl_find_ident(c, base);
+            if (bi < 0 || c->locals[bi].type != TYPE_BUF) {
+                snprintf(err, errsz, "buf 变量未登记 → 走 C 模式 (备选)"); return 1;
+            }
+            if (ng_expr(c, e->u.index.index, err, errsz)) return 1;
+            x_push(c, X_RAX); c->push_depth++;
+            x_lea_rax_rbp(c, c->locals[bi].off);
+            x_pop(c, X_RCX); c->push_depth--;
+            x_add_r64_r64(c, X_RAX, X_RCX);
+            x_load_from_rax(c, 8, 1);   /* 零扩展字节 → rax */
             return 0;
         }
         /* 字符串索引: rdi=ptr, rsi=len, rdx=idx */
@@ -1130,6 +1163,17 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
     }
     case EXPR_LEN: {
         VarType bt = e->u.len.expr->value_type;
+        if (bt == TYPE_BUF) {
+            if (e->u.len.expr->type != EXPR_IDENT) {
+                snprintf(err, errsz, "len(buf) 只支持直接变量引用 → 走 C 模式 (备选)"); return 1;
+            }
+            int bi = nl_find_ident(c, e->u.len.expr);
+            if (bi < 0 || c->locals[bi].type != TYPE_BUF) {
+                snprintf(err, errsz, "buf 变量未登记 → 走 C 模式 (备选)"); return 1;
+            }
+            x_mov_r_imm32(c, X_RAX, c->locals[bi].buf_len);
+            return 0;
+        }
         if (bt == TYPE_BOX) {
             if (ng_expr(c, e->u.len.expr, err, errsz)) return 1;
             x_mov_r64_r64(c, X_RDI, X_RAX);
@@ -1356,7 +1400,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         int nslots = c->funcs[fi].narg_slots;
         if (c->is_pe && nslots > 4) { snprintf(err, errsz, "Windows ABI 的传参窗口只有 4 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
         if (!c->is_pe && nslots > 6) { snprintf(err, errsz, "SysV ABI 的传参窗口只有 6 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
-        /* 按形参槽展开: txt/docx 占 2 槽 (ptr, len), 其余占 1 槽; 先全部求值压栈再逆序装入参数寄存器 */
+        /* 按形参槽展开: txt 占 2 槽 (ptr, len), 其余占 1 槽; 先全部求值压栈再逆序装入参数寄存器 */
         for (int i = 0; i < e->u.call.argc; i++) {
             VarType pt = (i < fs->u.func.param_count) ? fs->u.func.params[i].ts.type : TYPE_UNKNOWN;
             if (nc_is_strtype(pt)) {
@@ -1690,10 +1734,19 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                     idx = nl_add_ex(c, s->u.create.vars[i].name, vt,
                                     nc_struct_slots(s->u.create.vars[i].ts.struct_name));
                     if (idx >= 0) c->locals[idx].struct_name = s->u.create.vars[i].ts.struct_name;
+                } else if (vt == TYPE_BUF) {
+                    idx = nl_add_buf(c, s->u.create.vars[i].name,
+                                     s->u.create.vars[i].ts.buf_len);
                 } else
                     idx = nl_add(c, s->u.create.vars[i].name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
-                if (vt == TYPE_BOX) {
+                if (vt == TYPE_BUF) {
+                    /* 初始化: 把 ceil(N/8) 个栈槽清零, 保证 NUL 结尾 */
+                    int nsl = (c->locals[idx].buf_len + 7) / 8;
+                    x_mov_r_imm32(c, X_RAX, 0);
+                    for (int k = 0; k < nsl; k++)
+                        x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8 * k, X_RAX);
+                } else if (vt == TYPE_BOX) {
                     ng_call_h(c, MH_IDX_BOX_CREATE);
                     x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
                 } else if (nc_is_strtype(vt)) {
@@ -1747,6 +1800,18 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                 x_pop(c, X_RSI); c->push_depth--;
                 x_mov_r64_rm64(c, X_RDI, X_RBP, c->locals[idx].off);
                 ng_call_h(c, MH_IDX_BOX_SET);
+            } else if (vt == TYPE_BUF) {
+                /* buf 下标赋值: rax = &buf[0] + idx, 写低 8 位 */
+                if (ng_expr(c, s->u.index_assign.index, err, errsz)) return 1;
+                x_push(c, X_RAX); c->push_depth++;
+                if (ng_expr(c, s->u.index_assign.value, err, errsz)) return 1;
+                x_push(c, X_RAX); c->push_depth++;
+                x_lea_rax_rbp(c, c->locals[idx].off);
+                x_pop(c, X_RDX); c->push_depth--;   /* value */
+                x_pop(c, X_RCX); c->push_depth--;   /* index */
+                x_add_r64_r64(c, X_RAX, X_RCX);
+                x_mov_r64_r64(c, X_RDI, X_RAX);
+                x_store_to_rdi(c, 8);
             } else if (nc_is_strtype(vt)) {
                 /* mh_str_set_at(ptr, len, idx, ch) → 新 [ptr,len] 存回两槽 */
                 x_mov_r64_rm64(c, X_RDI, X_RBP, c->locals[idx].off);
@@ -1818,6 +1883,35 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                     x_mov_r_imm32(c, X_RSI, 1);
                 } else {
                     Expr *oe = s->u.io.items[i].expr;
+                    /* buf 整体输出: 扫描到 NUL 或容量, 再 print_str(ptr, len) */
+                    if (oe && oe->value_type == TYPE_BUF) {
+                        if (oe->type != EXPR_IDENT) {
+                            snprintf(err, errsz, "buf 整体输出只支持直接变量引用"); return 1;
+                        }
+                        int bi = nl_find_ident(c, oe);
+                        if (bi < 0 || c->locals[bi].type != TYPE_BUF) {
+                            snprintf(err, errsz, "buf 变量未登记 (作用域检查放水了)"); return 1;
+                        }
+                        int bl = c->locals[bi].buf_len;
+                        x_lea_rax_rbp(c, c->locals[bi].off);
+                        x_mov_r64_r64(c, X_RDI, X_RAX);   /* rdi = base */
+                        x_mov_r_imm32(c, X_RCX, 0);       /* i = 0 */
+                        int lp = nc_new_label(c), dn = nc_new_label(c);
+                        nc_bind(c, lp);
+                        x_mov_r_imm32(c, X_RAX, bl);
+                        x_cmp_r64_r64(c, X_RCX, X_RAX);
+                        x_jcc(c, 5, dn);                  /* i >= cap → done */
+                        x_movzx_eax_byte_rdi_rcx(c);
+                        x_test_r64_r64(c, X_RAX, X_RAX);
+                        x_jcc(c, 0, dn);                  /* 遇 NUL → done */
+                        x_mov_r_imm32(c, X_RAX, 1);
+                        x_add_r64_r64(c, X_RCX, X_RAX);
+                        x_jmp(c, lp);
+                        nc_bind(c, dn);
+                        x_mov_r64_r64(c, X_RSI, X_RCX);   /* len */
+                        x_call_label(c, c->helper_ps);
+                        continue;
+                    }
                     /* 字符串值输出: 变量 / 字面量 / 拼接 → print_str */
                     if (oe && (nc_is_strtype(oe->value_type) || oe->type == EXPR_STRING)) {
                         if (ng_str_expr(c, oe, err, errsz)) return 1;
@@ -2268,7 +2362,7 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
             ng_prologue(&c, &sub_pos);
             int nparams = s->u.func.param_count;
             /* 参数槽: 与局部变量一致, 放 rbp 负偏移 (正偏移会写进调用者栈帧!)
-             * txt/docx 形参占 2 槽 (ptr=off, len=off-8), 与调用侧展开一致 */
+             * txt 形参占 2 槽 (ptr=off, len=off-8), 与调用侧展开一致 */
             c.nlocals = 0; c.next_slot = 0;
             int slot = 0;
             for (int i = 0; i < nparams; i++) {
@@ -2500,7 +2594,7 @@ typedef struct {
     struct {
         const char *name;
         int nparams;      /* MAZ 形参个数 */
-        int nparam_slots; /* 展开后的 WASM 参数槽数 (txt/docx 占 2) */
+        int nparam_slots; /* 展开后的 WASM 参数槽数 (txt 占 2) */
         int fidx;         /* WASM 函数索引 */
         Stmt *stmt;       /* 指向 STMT_FUNCTION, 供查参数/返回类型 */
     } funcs[NC_MAX_FUNCS];
@@ -2510,7 +2604,7 @@ typedef struct {
     int frame_size;       /* 帧字节数 */
     int mem_size;         /* 线性内存总字节数 (= 页数 * 65536) */
     int base_local, saved_local, tmp_local; /* 帧模式下附加 local: 帧基(i32)/旧sp(i32)/暂存(i64) */
-    struct { const char *name; int idx; VarType type; const char *struct_name; } locals[NC_MAX_LOCALS];
+    struct { const char *name; int idx; VarType type; const char *struct_name; int buf_len; } locals[NC_MAX_LOCALS];
     int nlocals;
     int next_slot;   /* 逻辑槽号; 字符串变量占2个, 代码生成前重排为真实 local 索引 */
     int i64_count, f64_count;
@@ -2590,17 +2684,22 @@ static inline VarType nw_ident_type(const Expr *e) {
     VarType t = e->u.ident.explicit_type.type;
     return t == TYPE_UNKNOWN ? e->value_type : t;
 }
-static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname) {
+static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname, int blen) {
     int ex = nw_find_ex(w, name, type);
     if (ex >= 0) return ex;
     if (w->nlocals >= NC_MAX_LOCALS) return -1;
+    if (type == TYPE_BUF && blen < 1) blen = 1;
     w->locals[w->nlocals].name = name;
     w->locals[w->nlocals].type = type;
     w->locals[w->nlocals].struct_name = sname;
+    w->locals[w->nlocals].buf_len = (type == TYPE_BUF) ? blen : 0;
     if (w->frame_mode) {
-        /* 帧模式: idx 为帧内字节偏移 (8 字节对齐), str 占 16 字节, struct 占 nfields*8 字节 */
+        /* 帧模式: idx 为帧内字节偏移 (8 字节对齐), str 占 16 字节,
+         * struct 占 nfields*8 字节, buf(N) 占 ceil(N/8)*8 字节 */
         w->locals[w->nlocals].idx = w->next_slot;
-        w->next_slot += nc_is_strtype(type) ? 16 : (type == TYPE_STRUCT ? nc_struct_slots(sname) * 8 : 8);
+        w->next_slot += nc_is_strtype(type) ? 16 :
+                        (type == TYPE_BUF ? ((blen + 7) / 8) * 8 :
+                         (type == TYPE_STRUCT ? nc_struct_slots(sname) * 8 : 8));
     } else {
         w->locals[w->nlocals].idx = w->next_slot;
         w->next_slot += (nc_is_strtype(type) || nc_is_f64(type)) ? 2 : 1;
@@ -2608,10 +2707,13 @@ static int nw_local_ex(NW *w, const char *name, VarType type, const char *sname)
     return w->nlocals++;
 }
 static int nw_local(NW *w, const char *name, VarType type) {
-    return nw_local_ex(w, name, type, NULL);
+    return nw_local_ex(w, name, type, NULL, 0);
+}
+static int nw_local_buf(NW *w, const char *name, int blen) {
+    return nw_local_ex(w, name, TYPE_BUF, NULL, blen);
 }
 static int nw_local_ident(NW *w, const Expr *e) {
-    return nw_local_ex(w, e->u.ident.name, nw_ident_type(e), NULL);
+    return nw_local_ex(w, e->u.ident.name, nw_ident_type(e), NULL, 0);
 }
 /* 预扫描函数/块内所有局部变量, 使类型已知后再分配真实 local 索引 (i64 组在前, f64 组在后) */
 static int nw_collect_locals_stmt(NW *w, Stmt *s);
@@ -2622,7 +2724,8 @@ static void nw_collect_locals(NW *w, Stmt *s) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
                 nw_local_ex(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.type,
-                            s->u.create.vars[i].ts.struct_name);
+                            s->u.create.vars[i].ts.struct_name,
+                            s->u.create.vars[i].ts.buf_len);
             break;
         case STMT_ASSIGN: {
             VarType vt = s->u.assign.explicit_type.type;
@@ -2687,7 +2790,7 @@ static void nw_finalize_locals(NW *w, int nparams, int nparam_slots) {
     w->i64_count = i64_next - nparam_slots;
     w->f64_count = nf;
 }
-/* WASM 值类型 (0x7E=i64, 0x7C=f64); txt/docx 展开为 2 个 i64 槽 (ptr,len) */
+/* WASM 值类型 (0x7E=i64, 0x7C=f64); txt 展开为 2 个 i64 槽 (ptr,len) */
 static uint32_t nw_valtype(VarType t) { return nc_is_f64(t) ? 0x7C : 0x7E; }
 static int nw_param_slots(VarType t) { return nc_is_strtype(t) ? 2 : 1; }
 /* WASM: 按 VarType 对栈顶 i64 值做符号/零扩展（模拟固定宽度读取）。
@@ -2737,7 +2840,8 @@ static int nw_ptr_stmt(Stmt *s) {
         case STMT_FIELD_ASSIGN: return 1; /* 结构体字段赋值需要线性内存帧 */
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++)
-                if (s->u.create.vars[i].ts.type == TYPE_STRUCT) return 1;
+                if (s->u.create.vars[i].ts.type == TYPE_STRUCT ||
+                    s->u.create.vars[i].ts.type == TYPE_BUF) return 1; /* buf 是内联字节数组, 必须有地址 */
             break;
         case STMT_ASSIGN: if (nw_ptr_expr(s->u.assign.value)) return 1; break;
         case STMT_INDEX_ASSIGN:
@@ -2803,6 +2907,23 @@ static void nw_vget(NW *w, int idx, int slot) {
 static void nw_vset(NW *w, int idx, int slot) {
     if (w->frame_mode) nw_fstore(w, (uint32_t)(w->locals[idx].idx + slot * 8));
     else wi_set(&w->w, (uint32_t)(w->locals[idx].idx + slot));
+}
+/* buf(N) 字节读写: 栈顶是 i64 下标, 帧内偏移 off 作为 memarg offset。
+ * i64.load8_u (0x31) / i64.store8 (0x3C), align=1 (memarg align 记 0)。 */
+static void nw_buf_load8(NW *w, uint32_t off) {
+    wi_addr32(&w->w);                       /* i32.wrap_i64: 下标 */
+    wi_get(&w->w, (uint32_t)w->base_local);
+    wi_op(&w->w, 0x6A);                     /* i32.add */
+    ncb_put8(&w->w, 0x31); w_u32(&w->w, 0); w_u32(&w->w, off);
+}
+/* 栈序: [下标(i64), 值(i64)] */
+static void nw_buf_store8(NW *w, uint32_t off) {
+    wi_set(&w->w, (uint32_t)w->tmp_local);  /* tmp = 值 */
+    wi_addr32(&w->w);
+    wi_get(&w->w, (uint32_t)w->base_local);
+    wi_op(&w->w, 0x6A);
+    wi_get(&w->w, (uint32_t)w->tmp_local);
+    ncb_put8(&w->w, 0x3C); w_u32(&w->w, 0); w_u32(&w->w, off); /* 0x3C = i64.store8 */
 }
 /* 结构体字段的帧内字节偏移; 返回 locals 下标, 失败返回 -1 */
 static int nw_field_offset(NW *w, const char *var, const char *field, uint32_t *out_off, VarType *out_fty) {
@@ -3163,6 +3284,16 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     }
     case EXPR_INDEX: {
         VarType bt = e->u.index.base->value_type;
+        if (bt == TYPE_BUF) {
+            if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+            Expr *base = e->u.index.base;
+            if (base->type != EXPR_IDENT) { snprintf(err, errsz, "buf 下标只支持直接变量引用"); return 1; }
+            int bi = nw_find_ex(w, base->u.ident.name, nw_ident_type(base));
+            if (bi < 0 || w->locals[bi].type != TYPE_BUF) { snprintf(err, errsz, "buf 变量未登记"); return 1; }
+            if (nw_expr(w, e->u.index.index, err, errsz)) return 1;
+            nw_buf_load8(w, (uint32_t)w->locals[bi].idx);
+            return 0;
+        }
         if (bt == TYPE_BOX) {
             if (nw_expr(w, e->u.index.base, err, errsz)) return 1;
             if (nw_expr(w, e->u.index.index, err, errsz)) return 1;
@@ -3176,7 +3307,13 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     }
     case EXPR_LEN: {
         VarType bt = e->u.len.expr->value_type;
-        if (bt == TYPE_BOX) {
+        if (bt == TYPE_BUF) {
+            Expr *be = e->u.len.expr;
+            if (be->type != EXPR_IDENT) { snprintf(err, errsz, "len(buf) 只支持直接变量引用"); return 1; }
+            int bi = nw_find_ex(w, be->u.ident.name, nw_ident_type(be));
+            if (bi < 0 || w->locals[bi].type != TYPE_BUF) { snprintf(err, errsz, "buf 变量未登记"); return 1; }
+            wi_i64c(&w->w, w->locals[bi].buf_len);
+        } else if (bt == TYPE_BOX) {
             if (nw_expr(w, e->u.len.expr, err, errsz)) return 1;
             wi_call(&w->w, NW_HBASE + WH_BOX_LEN);
         } else {
@@ -3408,6 +3545,34 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
     } else if (kind == OUT_NEXT) {
         ncb_put8(&w->w, 0x10); w_u32(&w->w, 2); /* newline = import 2 */
     } else {
+        /* buf 整体输出: 扫描到 NUL 或容量, print_str(base+off, len) */
+        if (ex && ex->value_type == TYPE_BUF) {
+            if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+            if (ex->type != EXPR_IDENT) { snprintf(err, errsz, "buf 整体输出只支持直接变量引用"); return 1; }
+            int bi = nw_find_ex(w, ex->u.ident.name, nw_ident_type(ex));
+            if (bi < 0 || w->locals[bi].type != TYPE_BUF) { snprintf(err, errsz, "buf 变量未登记"); return 1; }
+            int bl = w->locals[bi].buf_len;
+            uint32_t off = (uint32_t)w->locals[bi].idx;
+            wi_i64c(&w->w, 0); wi_gset(&w->w, 2);       /* global 2 (len_tmp) 暂作扫描计数 */
+            wi_op(&w->w, 0x02); wi_op(&w->w, 0x40);     /* block */
+            wi_op(&w->w, 0x03); wi_op(&w->w, 0x40);     /* loop */
+            wi_gget(&w->w, 2); wi_i64c(&w->w, bl); wi_op(&w->w, 0x53); /* i < cap */
+            wi_op(&w->w, 0x45);                          /* i32.eqz */
+            wi_op(&w->w, 0x0D); w_u32(&w->w, 1);        /* br_if 1: 退出 block */
+            wi_gget(&w->w, 2);
+            nw_buf_load8(w, off);
+            wi_op(&w->w, 0x50);                          /* i64.eqz: 遇 NUL */
+            wi_op(&w->w, 0x0D); w_u32(&w->w, 1);        /* br_if 1: 退出 block */
+            wi_gget(&w->w, 2); wi_i64c(&w->w, 1); wi_op(&w->w, 0x7C); wi_gset(&w->w, 2);
+            wi_op(&w->w, 0x0C); w_u32(&w->w, 0);        /* br 0: 继续 loop */
+            wi_op(&w->w, 0x0B); wi_op(&w->w, 0x0B);     /* end loop, end block */
+            wi_get(&w->w, (uint32_t)w->base_local);
+            wi_op(&w->w, 0xAD);                          /* i64.extend_i32_u */
+            wi_i64c(&w->w, (int64_t)off); wi_op(&w->w, 0x7C);
+            wi_gget(&w->w, 2);                           /* len */
+            wi_call(&w->w, 1);
+            return 0;
+        }
         /* 字符串表达式输出: nw_str_expr → ptr, len → print_str(i64,i64) */
         if (nw_is_str_expr(ex)) {
             if (nw_str_expr(w, ex, err, errsz)) return 1;
@@ -3434,9 +3599,18 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
         case STMT_CREATE:
             for (int i = 0; i < s->u.create.count; i++) {
                 VarType vt = s->u.create.vars[i].ts.type;
-                int idx = nw_local(w, s->u.create.vars[i].name, vt);
+                int idx = (vt == TYPE_BUF)
+                    ? nw_local_buf(w, s->u.create.vars[i].name, s->u.create.vars[i].ts.buf_len)
+                    : nw_local(w, s->u.create.vars[i].name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
-                if (vt == TYPE_BOX) {
+                if (vt == TYPE_BUF) {
+                    if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+                    int nsl = (w->locals[idx].buf_len + 7) / 8;
+                    for (int k = 0; k < nsl; k++) {
+                        wi_i64c(&w->w, 0);
+                        nw_fstore(w, (uint32_t)(w->locals[idx].idx + k * 8));
+                    }
+                } else if (vt == TYPE_BOX) {
                     wi_call(&w->w, NW_HBASE + WH_BOX_CREATE);
                     nw_vset(w, idx, 0);
                 } else if (nc_is_strtype(vt)) {
@@ -3474,7 +3648,12 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             for (int i = 0; i < w->nlocals; i++)
                 if (strcmp(w->locals[i].name, s->u.index_assign.name) == 0) { idx = i; break; }
             if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (索引赋值找不到人)", s->u.index_assign.name); return 1; }
-            if (w->locals[idx].type == TYPE_BOX) {
+            if (w->locals[idx].type == TYPE_BUF) {
+                if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+                if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
+                if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
+                nw_buf_store8(w, (uint32_t)w->locals[idx].idx);
+            } else if (w->locals[idx].type == TYPE_BOX) {
                 nw_vget(w, idx, 0);
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
@@ -3883,7 +4062,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         /* 26: (f64,i64,i64)->i64  ftoa(val,buf,cap)->len */
         ncb_put8(&sec,0x60); w_u32(&sec,3);
         ncb_put8(&sec,0x7C); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,1); ncb_put8(&sec,0x7E);
-        /* 27+fi: 用户函数按形参类型生成的签名 (txt/docx 展开为两个 i64, double 为 f64) */
+        /* 27+fi: 用户函数按形参类型生成的签名 (txt 展开为两个 i64, double 为 f64) */
         for (int i = 0; i < w.nfuncs; i++) {
             Stmt *fs = w.funcs[i].stmt;
             ncb_put8(&sec, 0x60);

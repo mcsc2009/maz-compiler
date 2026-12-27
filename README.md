@@ -26,7 +26,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
   - **数组 `box`**：`create x(box(int))`、`push`/`pop`/`len`/下标读写、动态扩容
   - **字符串增强**：拼接 (`+`)、比较 (`==` `!=` `<` `>` `<=` `>=`)、`len`、`s[i]` 下标读写
   - **指针**：取地址 `&x`、解引用 `*p` 与解引用赋值 (ELF/PE/WASM 三目标均原生支持, 可作函数参数传递)
-  - **类型化函数 ABI**：`double`/`txt`/`docx`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
+  - **类型化函数 ABI**：`double`/`txt`/`box`/指针参数与返回值按类型传递 (字符串占 ptr+len 双槽)
   - **输入与文件 I/O**：`in <== x(int)`、`readfile "path" <== s(txt)`、`writefile "path" ==> expr`（六类 I/O 语句变量项一律带类型后置、方向严格、允许长链；按目标类型读整数/整行字符串；ELF 用 Linux syscall、Windows PE 直调 kernel32 Win32 API、WASM 用宿主 import，三目标均零外部依赖；`writefile` 长链由 helper 的「链首截断 + 逐项追加」原生完成，不回退 C；Windows 无需 Wine / C 工具链）
   - 注：返回字符串的函数暂走 C 工具链 (多值返回); `-goto`/标签仅 ELF/PE 支持
 - 遇到后端暂不支持的构造时**自动回退**到 C 工具链模式 (备选), 保证兼容性
@@ -48,6 +48,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3：扩 IAT 到 15 项 kernel32、零 CRT；spawn 全链路由全 IAT 桩在 Linux 上动态验证）；**Linux ELF 原生支持**（P4：裸 syscall `pipe2`/`fork`/`execve`/`wait4`、零 libc）；C 工具链回退仍保留（`--force-c`） | **WASM 明确排除** (沙箱无法 spawn 进程) |
 | `create a(int),a(long),a(double).` 同名多类型变量 | **原生支持**（P5：局部变量表改 `(name, type)` 复合键，各占独立栈槽、互不覆盖；WASM `nw_*` locals 同等复合键，A10 矩阵含 A） | C 回退路径同样按复合键消歧 |
 | 代码超过代码段物理上限（ELF 0x3F00 / PE 0x2C00） | 不支持（长链等大代码量场景） | C 工具链 (`E2001`) |
+| `buf(N)` 字符缓冲区 | **原生支持**（C 回退 / ELF / PE / WASM 四路径一致，内联 N 字节，下标字节读写、整体按 C 字符串输出、`len` 返回容量） | LLVM IR 模式不支持；整体赋值/拼接/函数参数/struct 字段请用 `txt` |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
 
@@ -55,7 +56,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 
 - **中文风格语法**：语句以句号 `.` 结尾，箭头 `<==` 表示赋值/输入、`==>` 表示输出，例如 `out ==> "你好".`；多个输出项之间也用 `==>` 连接，变量项带类型后置，如 `out ==> a(int) ==> b(int).`；`in` / `out` / `readfile` / `writefile` / `https_*` 六类共用这套规定。右值/一般表达式位置同样支持 `name(type)` 精确点名同名不同类型变量（P5 复合键），使用点的目标类型提示与真实推断类型分离记录，详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)
 - **静态类型推断**：标量运算直接生成 IR，字符串/列表/I/O 走类型化运行时库
-- **丰富类型**：`int` `long` `double` `char` `txt` `docx` `box`，以及 `u8`~`u64` / `s8`~`s64` 固定宽度整数、`struct`、指针
+- **丰富类型**：`int` `long` `double` `char` `txt` `buf(N)` `box`，以及 `u8`~`u64` / `s8`~`s64` 固定宽度整数、`struct`、指针
 - **多后端**：LLVM IR（`.ll`）、目标文件（`.o`）、C 代码转译、可执行文件，支持多文件编译链接与交叉编译（`--target`）
 - **标准库**：字符串处理、正则、HTTP/HTTPS、socket/TLS、多线程、文件 I/O
 - **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性；原子/spinlock 首参须写 `&变量`）

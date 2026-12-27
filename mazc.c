@@ -102,7 +102,7 @@ typedef enum {
     TOK_DOUBLE,
     TOK_CHAR,
     TOK_TXT,
-    TOK_DOCX,
+    TOK_BUF,
     TOK_SET,
     TOK_GOTO,
     TOK_START,
@@ -301,7 +301,7 @@ static TokenType lookup_keyword(const char *s) {
         {"https_get", TOK_HTTPS_GET}, {"https_post", TOK_HTTPS_POST},
         {"len", TOK_LEN}, {"box", TOK_BOX},
         {"int", TOK_INT}, {"long", TOK_LONG_LONG}, {"double", TOK_DOUBLE},
-        {"char", TOK_CHAR}, {"txt", TOK_TXT}, {"docx", TOK_DOCX}, {"main", TOK_MAIN},
+        {"char", TOK_CHAR}, {"txt", TOK_TXT}, {"buf", TOK_BUF}, {"main", TOK_MAIN},
         {"break", TOK_BREAK}, {"continue", TOK_CONTINUE},
         {"else", TOK_ELSE},
         {"struct", TOK_STRUCT},
@@ -595,7 +595,7 @@ typedef enum {
     TYPE_DOUBLE,
     TYPE_CHAR,
     TYPE_TXT,
-    TYPE_DOCX,
+    TYPE_BUF,       /* buf(N): 固定长度内联字符缓冲区 */
     TYPE_BOX,
     TYPE_POINTER,
     TYPE_STRUCT,
@@ -612,6 +612,7 @@ typedef struct {
     char *struct_name;  /* struct name for TYPE_STRUCT */
     VarType generic_param;  /* 泛型参数: box(int) 中的 int */
     char *generic_struct_name; /* 泛型结构体名 */
+    int buf_len;            /* TYPE_BUF 的字节容量 N (buf(N)), 其余类型为 0 */
 } TypeSpec;
 
 static VarType keyword_to_type(TokenType t) {
@@ -621,7 +622,7 @@ static VarType keyword_to_type(TokenType t) {
         case TOK_DOUBLE: return TYPE_DOUBLE;
         case TOK_CHAR: return TYPE_CHAR;
         case TOK_TXT: return TYPE_TXT;
-        case TOK_DOCX: return TYPE_DOCX;
+        case TOK_BUF: return TYPE_BUF;
         case TOK_BOX: return TYPE_BOX;
         case TOK_STRUCT: return TYPE_STRUCT;
         case TOK_U8: return TYPE_U8;
@@ -642,7 +643,7 @@ static VarType string_to_type(const char *s) {
     if (strcmp(s, "double") == 0) return TYPE_DOUBLE;
     if (strcmp(s, "char") == 0) return TYPE_CHAR;
     if (strcmp(s, "txt") == 0) return TYPE_TXT;
-    if (strcmp(s, "docx") == 0) return TYPE_DOCX;
+    if (strcmp(s, "buf") == 0) return TYPE_BUF;
     if (strcmp(s, "box") == 0 || strcmp(s, "list") == 0) return TYPE_BOX;
     if (strcmp(s, "u8") == 0) return TYPE_U8;
     if (strcmp(s, "u16") == 0) return TYPE_U16;
@@ -665,6 +666,23 @@ static TypeSpec parse_type_specifier(void) {
     if (ts.base == TYPE_UNKNOWN) ts.base = keyword_to_type(tok.type);
     ts.type = ts.base;
     if (ts.base == TYPE_STRUCT) ts.struct_name = strdup(tok.text);
+    /* buf(N): 固定长度内联字符缓冲区, N 必须是十进制正整数常量 */
+    if (ts.base == TYPE_BUF) {
+        if (peek_type() != TOK_LPAREN)
+            err_at(tok.line, tok.col, 1083, "buf 要写明容量, 例如 buf(16).");
+        get_token(); /* 消费 ( */
+        Token n = get_token();
+        if (n.type != TOK_NUMBER || strchr(n.text, '.') ||
+            strspn(n.text, "0123456789") != strlen(n.text))
+            err_at(n.line, n.col, 1083, "buf 容量得是十进制正整数常量");
+        long cap = strtol(n.text, NULL, 10);
+        if (cap < 1 || cap > 4096)
+            err_at(n.line, n.col, 1084, "buf 容量需在 1..4096 之间");
+        ts.buf_len = (int)cap;
+        expect(TOK_RPAREN);
+        if (peek_type() == TOK_MUL) { get_token(); ts.is_pointer = 1; ts.type = TYPE_POINTER; }
+        return ts;
+    }
     /* 泛型参数: box(int) 或 box(txt) 语法 */
     if (peek_type() == TOK_LPAREN) {
         get_token(); /* 消费 ( */
@@ -689,6 +707,7 @@ static TypeSpec parse_optional_type_suffix(void) {
     ts.base = TYPE_UNKNOWN;
     ts.generic_param = TYPE_UNKNOWN;
     ts.generic_struct_name = NULL;
+    ts.buf_len = 0;
     if (peek_type() == TOK_LPAREN) {
         get_token();
         ts = parse_type_specifier();
@@ -1935,7 +1954,7 @@ static void skip_bad_statement(void) {
 static int io_is_type_kw(TokenType t) {
     switch (t) {
         case TOK_INT: case TOK_LONG_LONG: case TOK_DOUBLE: case TOK_CHAR:
-        case TOK_TXT: case TOK_DOCX: case TOK_BOX:
+        case TOK_TXT: case TOK_BOX: case TOK_BUF:
         case TOK_U8: case TOK_U16: case TOK_U32: case TOK_U64:
         case TOK_S8: case TOK_S16: case TOK_S32: case TOK_S64:
             return 1;
@@ -1958,7 +1977,7 @@ static int io_peek_var_suffix(void) {
 }
 
 /* §9: set / let ... run 括号里的路径参数。
- *   ("字面量") 或 (name(txt)) / (name(docx)) —— 两种形式并存。
+ *   ("字面量") 或 (name(txt)) —— 路径必须是 txt 字符串变量。
  * 变量形式复用 io_peek_var_suffix 的前瞻与专用子解析, **不走 parse_expression**:
  * `address(txt)` 在表达式位置会被 parse_primary 的"类型后缀 → 赋值路径"判定撞上
  * (§0.1 记过的老坑)。非字符串类型给 E1078。 */
@@ -1971,9 +1990,9 @@ static void parse_runtime_path_arg(int line, int col, const char *what,
         get_token();                  /* '(' */
         TypeSpec ts = parse_type_specifier();
         expect(TOK_RPAREN);
-        if (ts.type != TYPE_TXT && ts.type != TYPE_DOCX)
+        if (ts.type != TYPE_TXT)
             err_at(line, col, 1078,
-                   "%s得用 txt/docx 字符串变量 (name(txt)), 编译器小姐不认别的类型", what);
+                   "%s得用 txt 字符串变量 (name(txt)), 编译器小姐不认别的类型", what);
         *is_var = 1;
         *var_name = arena_strdup(&g_arena, id.text);
         *var_type = ts.type;
@@ -3156,7 +3175,7 @@ static Stmt *parse_statement(void) {
                 restore_src_state(saved);
                 if (next.type == TOK_INT || next.type == TOK_LONG_LONG ||
                     next.type == TOK_DOUBLE || next.type == TOK_CHAR ||
-                    next.type == TOK_TXT || next.type == TOK_DOCX ||
+                    next.type == TOK_TXT ||
                     next.type == TOK_BOX ||
                     next.type == TOK_U8 || next.type == TOK_U16 ||
                     next.type == TOK_U32 || next.type == TOK_U64 ||
@@ -3782,6 +3801,7 @@ typedef struct SymEntry {
     VarType type;
     VarType ptr_base;      /* 指针基类型 (type==TYPE_POINTER 时有效) */
     char *struct_name;   /* 结构体类型名 (type==TYPE_STRUCT 时有效) */
+    int buf_len;         /* type==TYPE_BUF 时的字节容量 */
     int alloca_reg;      /* LLVM alloca 寄存器编号 */
     int line;            /* 声明行号 */
     int is_param;
@@ -3892,7 +3912,6 @@ static int type_rank(VarType t) {
         case TYPE_LONG_LONG: return 3;
         case TYPE_DOUBLE:    return 4;
         case TYPE_TXT:
-        case TYPE_DOCX:      return 5;
         case TYPE_BOX:       return 6;
         case TYPE_POINTER:   return 7;
         case TYPE_STRUCT:   return 8;
@@ -3901,7 +3920,7 @@ static int type_rank(VarType t) {
 }
 
 static VarType promote_type(VarType a, VarType b) {
-    if (a == TYPE_TXT || a == TYPE_DOCX || b == TYPE_TXT || b == TYPE_DOCX)
+    if (a == TYPE_TXT || b == TYPE_TXT)
         return TYPE_TXT;
     if (a == TYPE_DOUBLE || b == TYPE_DOUBLE) return TYPE_DOUBLE;
     if (a == TYPE_LONG_LONG || b == TYPE_LONG_LONG) return TYPE_LONG_LONG;
@@ -4171,7 +4190,7 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
             } else if (rt == TYPE_POINTER || (e->u.binary.right->ptr_base != TYPE_UNKNOWN && e->u.binary.right->ptr_base != 0)) {
                 e->ptr_base = e->u.binary.right->ptr_base;
                 e->value_type = TYPE_POINTER;
-            } else if (lt == TYPE_TXT || lt == TYPE_DOCX || rt == TYPE_TXT || rt == TYPE_DOCX)
+            } else if (lt == TYPE_TXT || rt == TYPE_TXT)
                 e->value_type = TYPE_TXT;
             else
                 e->value_type = promote_type(lt, rt);
@@ -4346,11 +4365,15 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
                     v->ptr_base = s->u.create.vars[i].ts.base;
                 if (t == TYPE_STRUCT)
                     v->struct_name = s->u.create.vars[i].ts.struct_name;
+                if (t == TYPE_BUF)
+                    v->buf_len = s->u.create.vars[i].ts.buf_len;
             } else {
                 if (t == TYPE_POINTER)
                     exist->ptr_base = s->u.create.vars[i].ts.base;
                 if (t == TYPE_STRUCT)
                     exist->struct_name = s->u.create.vars[i].ts.struct_name;
+                if (t == TYPE_BUF)
+                    exist->buf_len = s->u.create.vars[i].ts.buf_len;
             }
         }
         break;
@@ -4405,7 +4428,7 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         if (base_type == TYPE_BOX && val_type != TYPE_LONG_LONG)
             s->u.index_assign.value->coerce_type = TYPE_LONG_LONG;
         /* 如果是 txt，值应为 int (字符码) */
-        if ((base_type == TYPE_TXT || base_type == TYPE_DOCX) && val_type != TYPE_INT)
+        if ((base_type == TYPE_TXT) && val_type != TYPE_INT)
             s->u.index_assign.value->coerce_type = TYPE_INT;
         break;
     }
@@ -5023,8 +5046,7 @@ static const char *ir_type_str(VarType t) {
         case TYPE_LONG_LONG: return "i64";
         case TYPE_DOUBLE:    return "double";
         case TYPE_CHAR:      return "i32";
-        case TYPE_TXT:
-        case TYPE_DOCX:      return "i8*";
+        case TYPE_TXT:       return "i8*";
         case TYPE_BOX:       return "%struct.MazBox*";
         case TYPE_POINTER:   return "i64";
         case TYPE_STRUCT:    return "i8*";
@@ -5137,14 +5159,14 @@ static IRVal ir_convert(IRGen *g, IRVal v, VarType target, int line) {
     }
     /* 字符串指针 (i8*) ↔ 整数地址: 内核里字符串常量常作 int 地址传递 */
     if ((target == TYPE_LONG_LONG || target == TYPE_INT) &&
-        (v.type == TYPE_TXT || v.type == TYPE_DOCX)) {
+        (v.type == TYPE_TXT)) {
         int reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = ptrtoint i8* %s to %s", reg, v.str,
                    (target == TYPE_LONG_LONG) ? "i64" : "i32");
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
         return r;
     }
-    if ((target == TYPE_TXT || target == TYPE_DOCX) && v.type == TYPE_LONG_LONG) {
+    if ((target == TYPE_TXT) && v.type == TYPE_LONG_LONG) {
         int reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = inttoptr i64 %s to i8*", reg, v.str);
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
@@ -5195,7 +5217,7 @@ static IRVal ir_to_bool(IRGen *g, IRVal v, int line) {
         int reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = fcmp one double %s, 0.000000e+00", reg, v.str);
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
-    } else if (v.type == TYPE_TXT || v.type == TYPE_DOCX) {
+    } else if (v.type == TYPE_TXT) {
         int reg = ir_newreg(g);
         ir_emit_nd(g, "%%r%d = icmp ne i8* %s, null", reg, v.str);
         snprintf(r.str, sizeof(r.str), "%%r%d", reg);
@@ -5315,11 +5337,11 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
 
         /* 字符串拼接: + */
         if (e->u.binary.op == TOK_PLUS &&
-            (lt == TYPE_TXT || lt == TYPE_DOCX || rt == TYPE_TXT || rt == TYPE_DOCX)) {
+            (lt == TYPE_TXT || rt == TYPE_TXT)) {
             IRVal l = ir_gen_expr(g, e->u.binary.left);
             IRVal r2 = ir_gen_expr(g, e->u.binary.right);
             /* 确保都是 i8* */
-            if (l.type != TYPE_TXT && l.type != TYPE_DOCX) {
+            if (l.type != TYPE_TXT) {
                 /* 转换为字符串 */
                 int reg = ir_newreg(g);
                 if (l.type == TYPE_DOUBLE) {
@@ -5332,7 +5354,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
                 snprintf(l.str, sizeof(l.str), "%%r%d", reg);
                 l.type = TYPE_TXT;
             }
-            if (r2.type != TYPE_TXT && r2.type != TYPE_DOCX) {
+            if (r2.type != TYPE_TXT) {
                 int reg = ir_newreg(g);
                 if (r2.type == TYPE_DOUBLE) {
                     ir_emit_nd(g, "%%r%d = call i8* @maz_dtos(double %s)", reg, r2.str);
@@ -5354,7 +5376,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
         }
 
         /* 字符串比较 */
-        if ((lt == TYPE_TXT || lt == TYPE_DOCX || rt == TYPE_TXT || rt == TYPE_DOCX) &&
+        if ((lt == TYPE_TXT || rt == TYPE_TXT) &&
             (e->u.binary.op == TOK_EQ || e->u.binary.op == TOK_NE ||
              e->u.binary.op == TOK_GT_OP || e->u.binary.op == TOK_LT_OP ||
              e->u.binary.op == TOK_GE || e->u.binary.op == TOK_LE)) {
@@ -5618,7 +5640,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
             r.type = TYPE_LONG_LONG;
             snprintf(r.str, sizeof(r.str), "%%r%d", reg);
             return r;
-        } else if (base.type == TYPE_TXT || base.type == TYPE_DOCX) {
+        } else if (base.type == TYPE_TXT) {
             int reg = ir_newreg(g);
             ir_emit_dbg(g, line, "%%r%d = call i32 @maz_str_at(i8* %s, i32 %s)",
                         reg, base.str, idx.str);
@@ -5639,7 +5661,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
                         reg, arg.str);
         } else {
             /* 字符串长度 */
-            if (arg.type != TYPE_TXT && arg.type != TYPE_DOCX) {
+            if (arg.type != TYPE_TXT) {
                 /* 转为字符串 */
                 int sreg = ir_newreg(g);
                 if (arg.type == TYPE_DOUBLE)
@@ -5826,7 +5848,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                 int reg = ir_newreg(g);
                 ir_emit_dbg(g, line, "%%r%d = call %%struct.MazBox* @maz_box_create()", reg);
                 ir_emit_nd(g, "store %%struct.MazBox* %%r%d, %%struct.MazBox** %%v%d", reg, v->alloca_reg);
-            } else if (vt == TYPE_TXT || vt == TYPE_DOCX) {
+            } else if (vt == TYPE_TXT) {
                 int sid = ir_get_string(g, "");
                 char gep[256];
                 ir_str_gep(g, sid, gep, sizeof(gep));
@@ -5899,7 +5921,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
             IRVal v64 = ir_convert(g, val, TYPE_LONG_LONG, line);
             ir_emit_dbg(g, line, "call void @maz_box_set(%%struct.MazBox* %%r%d, i32 %s, i64 %s)",
                         breg, idx.str, v64.str);
-        } else if (v && (v->type == TYPE_TXT || v->type == TYPE_DOCX)) {
+        } else if (v && (v->type == TYPE_TXT)) {
             /* 字符串索引赋值: 带边界检查，越界时跳过 (maz_str_set_at 已支持扩展，但此处保护) */
             int sreg = ir_newreg(g);
             ir_emit_nd(g, "%%r%d = load i8*, i8** %%v%d", sreg, v->alloca_reg);
@@ -5992,7 +6014,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                 val.type = v->type;
                 snprintf(val.str, sizeof(val.str), "%%r%d", lreg);
                 /* 字符串变量先经 maz_atoi 解析成 PID */
-                if (v->type == TYPE_TXT || v->type == TYPE_DOCX) {
+                if (v->type == TYPE_TXT) {
                     int ireg = ir_newreg(g);
                     ir_emit_dbg(g, line, "%%r%d = call i32 @maz_atoi(i8* %s)", ireg, val.str);
                     val.type = TYPE_INT;
@@ -6042,7 +6064,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                     ir_emit_dbg(g, line, "call void @maz_print_double(double %s)", val.str);
                 } else if (vt == TYPE_LONG_LONG) {
                     ir_emit_dbg(g, line, "call void @maz_print_long(i64 %s)", val.str);
-                } else if (vt == TYPE_TXT || vt == TYPE_DOCX) {
+                } else if (vt == TYPE_TXT) {
                     ir_emit_dbg(g, line, "call void @maz_print_str(i8* %s)", val.str);
                 } else if (vt == TYPE_CHAR) {
                     ir_emit_dbg(g, line, "call void @maz_print_char(i32 %s)", val.str);
@@ -6078,7 +6100,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                 ir_emit_nd(g, "%%r%d = call i8* @maz_str_dup(i8* %%r%d)", dr, reg);
                 srcreg = dr;
             }
-            if ((v->type == TYPE_TXT || v->type == TYPE_DOCX)) {
+            if ((v->type == TYPE_TXT)) {
                 if (v->alloca_reg < 0) {
                     v->alloca_reg = ir_newreg(g);
                     ir_emit_nd(g, "%%v%d = alloca i8*", v->alloca_reg);
@@ -6116,7 +6138,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
                 if (!io_has_expr(it)) continue;
                 Expr *ex = it->expr;
                 IRVal val = ir_gen_expr(g, ex);
-                if (val.type != TYPE_TXT && val.type != TYPE_DOCX) {
+                if (val.type != TYPE_TXT) {
                     int sreg = ir_newreg(g);
                     if (val.type == TYPE_DOUBLE)
                         ir_emit_nd(g, "%%r%d = call i8* @maz_dtos(double %s)", sreg, val.str);
@@ -6176,7 +6198,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
             SymEntry *v = scope_lookup(g->scope, it->str, it->ts.type);
             if (!v) v = scope_add(g->scope, it->str, it->ts.type);
             VarType vt = v->type;
-            if (vt == TYPE_TXT || vt == TYPE_DOCX) {
+            if (vt == TYPE_TXT) {
                 int reg = ir_newreg(g);
                 ir_emit_dbg(g, line, "%%r%d = call i8* @maz_scan_str()", reg);
                 if (v->alloca_reg < 0) {
@@ -6786,7 +6808,7 @@ static void ir_emit_struct_types(IRGen *g) {
             else if (ft == TYPE_LONG_LONG) fprintf(g->out, "i64");
             else if (ft == TYPE_DOUBLE) fprintf(g->out, "double");
             else if (ft == TYPE_CHAR) fprintf(g->out, "i32");
-            else if (ft == TYPE_TXT || ft == TYPE_DOCX) fprintf(g->out, "i8*");
+            else if (ft == TYPE_TXT) fprintf(g->out, "i8*");
             else if (ft == TYPE_BOX) fprintf(g->out, "%%struct.MazBox*");
             else if (ft == TYPE_POINTER) fprintf(g->out, "i64");
             else if (ft == TYPE_STRUCT) fprintf(g->out, "i8*");
@@ -7823,8 +7845,7 @@ static const char *c_type_str(VarType t) {
     case TYPE_LONG_LONG: return "long long";
     case TYPE_DOUBLE:    return "double";
     case TYPE_CHAR:      return "int";
-    case TYPE_TXT:
-    case TYPE_DOCX:      return "char*";
+    case TYPE_TXT:      return "char*";
     case TYPE_BOX:       return "MazBox*";
     case TYPE_POINTER:   return "long long";
     case TYPE_U8:        return "uint8_t";
@@ -7895,7 +7916,7 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
     case EXPR_BINARY: {
         VarType lt = e->u.binary.left->value_type;
         VarType rt = e->u.binary.right->value_type;
-        int is_str = (lt == TYPE_TXT || lt == TYPE_DOCX || rt == TYPE_TXT || rt == TYPE_DOCX);
+        int is_str = (lt == TYPE_TXT || rt == TYPE_TXT);
 
         if (is_str && e->u.binary.op == TOK_PLUS) {
             fprintf(out, "maz_str_concat(");
@@ -8007,6 +8028,13 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
             fprintf(out, ", ");
             c_gen_expr(out, e->u.index.index, sc);
             fprintf(out, ")");
+        } else if (bt == TYPE_BUF) {
+            /* buf 下标读取: 内联数组字节, 零扩展为 int */
+            fprintf(out, "((int)(unsigned char)(");
+            c_gen_expr(out, e->u.index.base, sc);
+            fprintf(out, ")[");
+            c_gen_expr(out, e->u.index.index, sc);
+            fprintf(out, "])");
         } else {
             fprintf(out, "maz_str_at(");
             c_gen_expr(out, e->u.index.base, sc);
@@ -8017,7 +8045,13 @@ static void c_gen_expr(FILE *out, Expr *e, Scope *sc) {
         break;
     }
     case EXPR_LEN:
-        if (e->u.len.expr->value_type == TYPE_BOX) {
+        if (e->u.len.expr->value_type == TYPE_BUF) {
+            /* len(buf) 返回声明容量 N */
+            SymEntry *bv = (e->u.len.expr->type == EXPR_IDENT)
+                ? scope_lookup(sc, e->u.len.expr->u.ident.name,
+                               e->u.len.expr->u.ident.explicit_type.type) : NULL;
+            fprintf(out, "%d", (bv && bv->type == TYPE_BUF && bv->buf_len > 0) ? bv->buf_len : 0);
+        } else if (e->u.len.expr->value_type == TYPE_BOX) {
             fprintf(out, "maz_box_len(");
             c_gen_expr(out, e->u.len.expr, sc);
             fprintf(out, ")");
@@ -8094,7 +8128,7 @@ static void c_gen_stmt_inline(FILE *out, Stmt *s, Scope *sc) {
             fprintf(out, ", ");
             c_gen_expr(out, s->u.index_assign.value, sc);
             fprintf(out, ")");
-        } else if (v && (v->type == TYPE_TXT || v->type == TYPE_DOCX)) {
+        } else if (v && (v->type == TYPE_TXT)) {
             { const char *vn = c_var_name(s->u.index_assign.name, v ? v->type : TYPE_UNKNOWN);
             fprintf(out, "%s = maz_str_set_at(%s, ", vn, vn); }
             c_gen_expr(out, s->u.index_assign.index, sc);
@@ -8129,7 +8163,7 @@ static const char *c_atomic_pointee(Expr *ptr) {
  * 块内 in/out 与块外共用 P0.5 的统一项结构 (IOChain / IOItem)。 */
 
 static int c_io_is_strtype(VarType vt) {
-    return vt == TYPE_TXT || vt == TYPE_DOCX;
+    return vt == TYPE_TXT;
 }
 
 static int c_io_is_intlike(VarType vt) {
@@ -8286,14 +8320,20 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
         for (int i = 0; i < s->u.create.count; i++) {
             VarType vt = s->u.create.vars[i].ts.type;
             if (vt == TYPE_UNKNOWN) vt = TYPE_INT;
-            if (vt == TYPE_STRUCT) {
+            if (vt == TYPE_BUF) {
+                /* buf(N): 固定长度内联字符缓冲区, 全 0 初始化 (保证 NUL 结尾) */
+                int bl = s->u.create.vars[i].ts.buf_len;
+                if (bl < 1) bl = 1;
+                fprintf(out, "char %s[%d] = {0};\n",
+                        c_var_name(s->u.create.vars[i].name, vt), bl);
+            } else if (vt == TYPE_STRUCT) {
                 const char *sn = s->u.create.vars[i].ts.struct_name;
                 fprintf(out, "%s %s = {0};\n", sn ? sn : "int",
                         c_var_name(s->u.create.vars[i].name, vt));
             } else {
                 fprintf(out, "%s %s = ", c_type_str(vt), c_var_name(s->u.create.vars[i].name, vt));
                 if (vt == TYPE_BOX) fprintf(out, "maz_box_create()");
-                else if (vt == TYPE_TXT || vt == TYPE_DOCX)
+                else if (vt == TYPE_TXT)
                     fprintf(out, g_freestanding ? "(char*)\"\"" : "maz_str_dup(\"\")");
                 else if (vt == TYPE_DOUBLE) fprintf(out, "0.0");
                 else fprintf(out, "0");
@@ -8337,13 +8377,23 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             fprintf(out, ", ");
             c_gen_expr(out, s->u.index_assign.value, sc);
             fprintf(out, ");\n");
-        } else if (v && (v->type == TYPE_TXT || v->type == TYPE_DOCX)) {
+        } else if (v && (v->type == TYPE_TXT)) {
             /* 字符串索引赋值: 带边界检查，越界时跳过 */
             fprintf(out, "{ int __maz_idx = ");
             c_gen_expr(out, s->u.index_assign.index, sc);
             { const char *vn = c_var_name(s->u.index_assign.name, v ? v->type : TYPE_UNKNOWN);
             fprintf(out, "; if (__maz_idx >= 0 && __maz_idx < maz_str_len(%s)) %s = maz_str_set_at(%s, __maz_idx, ",
                     vn, vn, vn); }
+            c_gen_expr(out, s->u.index_assign.value, sc);
+            fprintf(out, "); }\n");
+        } else if (v && v->type == TYPE_BUF) {
+            /* buf 下标赋值: 内联数组, 取低 8 位; 保留末字节为 NUL */
+            const char *vn = c_var_name(s->u.index_assign.name, v->type);
+            int bl = v->buf_len > 0 ? v->buf_len : 1;
+            fprintf(out, "{ int __maz_idx = ");
+            c_gen_expr(out, s->u.index_assign.index, sc);
+            fprintf(out, "; if (__maz_idx >= 0 && __maz_idx < %d) %s[__maz_idx] = (char)(",
+                    bl - 1, vn);
             c_gen_expr(out, s->u.index_assign.value, sc);
             fprintf(out, "); }\n");
         }
@@ -8383,7 +8433,7 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
                 const char *fn = "maz_print_int";
                 if (vt == TYPE_DOUBLE) fn = "maz_print_double";
                 else if (vt == TYPE_LONG_LONG) fn = "maz_print_long";
-                else if (vt == TYPE_TXT || vt == TYPE_DOCX) fn = "maz_print_str";
+                else if (vt == TYPE_TXT || vt == TYPE_BUF) fn = "maz_print_str";
                 else if (vt == TYPE_CHAR) fn = "maz_print_char";
                 else if (vt == TYPE_BOX) fn = "maz_print_str";
                 c_emit_indent(out, indent);
@@ -8470,7 +8520,7 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             if (it->kind != OUT_VAR) continue;
             SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
             VarType vt = v ? v->type : TYPE_INT;
-            if (vt == TYPE_TXT || vt == TYPE_DOCX)
+            if (vt == TYPE_TXT)
                 fprintf(out, "%s = maz_scan_str();\n", c_var_name(it->str, vt));
             else
                 fprintf(out, "%s = maz_scan_int();\n", c_var_name(it->str, vt));
@@ -8488,7 +8538,7 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             SymEntry *v = scope_lookup(sc, it->str ? it->str : "", it->ts.type);
             VarType vt = v ? v->type : TYPE_TXT;
             const char *src = first ? "__maz_io_rd" : "maz_str_dup(__maz_io_rd)";
-            if (vt == TYPE_TXT || vt == TYPE_DOCX)
+            if (vt == TYPE_TXT)
                 fprintf(out, "%s = %s;\n", c_var_name(it->str, vt), src);
             else
                 fprintf(out, "%s = maz_atoi(%s);\n", c_var_name(it->str, vt), src);
@@ -8518,7 +8568,7 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             fprintf(out, "maz_writefile(__maz_cstr_%d, ", sid);
             if (vt == TYPE_DOUBLE) { fprintf(out, "maz_dtos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
             else if (vt == TYPE_LONG_LONG) { fprintf(out, "maz_ltos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
-            else if (vt == TYPE_TXT || vt == TYPE_DOCX) { c_gen_expr(out, ex, sc); }
+            else if (vt == TYPE_TXT) { c_gen_expr(out, ex, sc); }
             else { fprintf(out, "maz_itos("); c_gen_expr(out, ex, sc); fprintf(out, ")"); }
             fprintf(out, ");\n");
         }
@@ -8558,7 +8608,7 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
             SymEntry *v = scope_lookup(sc, s->u.kill.name, s->u.kill.explicit_type.type);
             VarType vt = v ? v->type : TYPE_UNKNOWN;
             const char *vn = c_var_name(s->u.kill.name, vt);
-            if (vt == TYPE_TXT || vt == TYPE_DOCX) {
+            if (vt == TYPE_TXT) {
                 fprintf(out, "maz_kill_process((long long)maz_atoi(%s));\n", vn);
             } else if (vt == TYPE_INT || vt == TYPE_LONG_LONG || vt == TYPE_CHAR || vt == TYPE_UNKNOWN) {
                 fprintf(out, "maz_kill_process((long long)(%s));\n", vn);
