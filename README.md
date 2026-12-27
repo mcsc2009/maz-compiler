@@ -46,6 +46,8 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径 (依赖 clang) |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接; 其余回退 C |
 | `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（P3：扩 IAT 到 15 项 kernel32、零 CRT）；**Linux ELF 原生支持**（P4：裸 syscall `pipe2`/`fork`/`execve`/`wait4`、零 libc）；C 工具链回退仍保留（`--force-c`） | **WASM 明确排除** (沙箱无法 spawn 进程) |
+| `create a(int),a(long),a(double).` 同名多类型变量 | **原生支持**（P5：局部变量表改 `(name, type)` 复合键，各占独立栈槽、互不覆盖） | C 回退路径同样按复合键消歧 |
+| 代码超过代码段物理上限（ELF 0x3F00 / PE 0x2C00） | 不支持（长链等大代码量场景） | C 工具链 (`E2001`) |
 
 `https_get` 相关的运行时桩: 编译时若关闭 curl (`-DMAZ_ENABLE_CURL=0`, 或 Windows MinGW 无 libcurl/OpenSSL 开发库), `maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求; 需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库 (`libcurl4-openssl-dev`)。
 
@@ -59,7 +61,7 @@ mazc 内置了**零依赖的直接代码生成后端**, 不再需要 gcc/LLVM �
 - **系统级能力**：内联汇编、原子操作、内存屏障、控制寄存器读写、spinlock、`@entry` 内核入口等（实验性；原子/spinlock 首参须写 `&变量`）
 - **图形 IDE**：基于 GLFW + Dear ImGui，内置文件浏览器、编译输出面板、EXE/IR/OBJ 三种编译模式
 - **跨平台**：Windows（MinGW-w64 / g++）与 Linux（gcc/g++）均可构建
-- **外部运行时编排（前端已实现，运行期接入中）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。路径也可写成 `set Python <== (address(txt)).` / `let Python run (code(txt)) { ... }`，由 `in <== address(txt).` 等在运行期决定（解决开发机与用户机路径不一致）；括号内是**文件路径文本**，字面量硬编码与类型化变量项两种形式并存，变量形式别名跨函数不可见。编译期拿不到变量值，故 `maz_foreign_exec` 入口有等价运行期路径审计（危险字符 + 存在性/可执行性，失败 `E1075`），字面量形式仍走编译期审计。**当前阶段**：三条路径并存——C 工具链回退（`--force-c` 可强制）、原生 Windows PE 直译（P3）、原生 Linux ELF 直译（P4）；直译后端的局部变量表已改复合键 `(name, type)`（P5），`create a(int),a(long),a(double).` 同名不同类型各占独立栈槽、互不覆盖。ELF 侧用 `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4` 的裸 syscall 序列实现 spawn/双管道/超时/退出码归一化，`ldd` 不出现 libc；两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。Linux 真跑通值往返、换行协议、诊断与 §9 运行期路径审计；Windows 侧 PE 无 wine，spawn 全程动态执行仍记 SKIP（静态证据链 + helper 机器码实跑覆盖其余部分）。
+- **外部运行时编排（已实现）**：`set 别名 <== ("解释器路径").` 注册解释器，`let 别名 run ("脚本.py"){ ... }` 通过 stdin/stdout 通道双向传值，块内 `out` 写子进程 stdin、`in` 从其 stdout 按类型回填；一行一值、换行分隔、先全写再全读。等价于源码内嵌命令执行，**必须显式加 `--allow-runtime`**（`--trust-me` 不替代，报 `E1077`），路径还要过存在性/危险字符审计。花括号内只收 `in`/`out`，块内块外共用同一套 I/O 语法。`--target wasm` 会明确拒绝该功能。详见 [docs/LANGUAGE.md](docs/LANGUAGE.md)。路径也可写成 `set Python <== (address(txt)).` / `let Python run (code(txt)) { ... }`，由 `in <== address(txt).` 等在运行期决定（解决开发机与用户机路径不一致）；括号内是**文件路径文本**，字面量硬编码与类型化变量项两种形式并存，变量形式别名跨函数不可见。编译期拿不到变量值，故 `maz_foreign_exec` 入口有等价运行期路径审计（危险字符 + 存在性/可执行性，失败 `E1075`），字面量形式仍走编译期审计。**路径按运行目标机解释**：`set` / `let ... run` 里的路径按产物实际运行的那台机器的文件系统解释，编译器不做跨平台路径改写（E09）；跨机器部署请用 `name(txt)` 变量形式让用户在运行期输入。**当前阶段**：三条路径并存——C 工具链回退（`--force-c` 可强制）、原生 Windows PE 直译（P3）、原生 Linux ELF 直译（P4）；直译后端的局部变量表已改复合键 `(name, type)`（P5），`create a(int),a(long),a(double).` 同名不同类型各占独立栈槽、互不覆盖。ELF 侧用 `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4` 的裸 syscall 序列实现 spawn/双管道/超时/退出码归一化，`ldd` 不出现 libc；两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。Linux 真跑通值往返、换行协议、诊断与 §9 运行期路径审计；Windows 侧 PE 无 wine，spawn 全程动态执行仍记 SKIP（静态证据链 + helper 机器码实跑覆盖其余部分）。
 
 ## 目录结构
 
@@ -79,12 +81,14 @@ maz/
 ├── tools/compare_win_io.py   Windows 原生 PE vs C 回退 行为对比脚本
 ├── tools/test_bugfix_regression.py  A/B 类 bug 修复回归 (只需 gcc + ar)
 ├── tools/test_no_suffix_magic.py  输入不限后缀与魔数 回归测试
+├── tools/test_trust_me.py        信任程序员模式两态行为对照回归
 ├── tools/test_io_unified.py   6 类 I/O 统一(类型后置/长链)回归测试
 ├── tools/test_runtime_frontend.py 外部运行时编排前端(语法/AST/诊断)回归
 ├── tools/test_foreign_runtime.py 外部运行时编排核心(协议/值往返/诊断)回归
 ├── tools/test_foreign_pe.py  外部运行时编排 PE 直译(IAT 重布局/helper 机器码实跑)回归
 ├── tools/test_foreign_elf.py 外部运行时编排 ELF 直译(裸 syscall/零 libc/协议诊断)回归
 ├── tools/test_same_name_multitype.py 同名多类型(PE IAT 桩实跑/ELF 真跑)回归
+├── tools/test_p6_release.py   P6 文档同步/错误收口/发布产物验收
 ├── tools/test_kernel.py      内核能力自包含回归 (编译 + Unicorn 模拟 + WASM)
 ├── tools/run_kernel.py       Unicorn 模拟执行内核 ELF, 拦截 COM1 端口
 ├── tools/run_wasm.js         WASM 宿主 (供回归脚本使用)
@@ -160,6 +164,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc hello.anything -o output     # 输入不限后缀与魔数 (任意可读源码均可)
 ./mazc --force-c input.txt -o output # 强制走 C 工具链回退 (用于对比验证)
 ./mazc --trust-me input.txt -o output # 信任程序员模式 (关闭所有检查, 默认关闭)
+./mazc --allow-runtime input.txt -o output # 显式放行外部运行时编排 (spawn 子进程, --trust-me 不替代)
 ./mazc --help                    # 全部选项
 ```
 
