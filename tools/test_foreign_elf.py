@@ -193,8 +193,9 @@ main {
         check('P4 两份 helper blob 的 ORDER 尾部一致',
               order_tail in g1.replace('    # P4: 顺序必须与 gen_helpers_win.py 的 ORDER 一致 (两边共用 MH_IDX_* 索引)\n', '')
               and "'mh_fr_path_ok',\n    'mh_foreign_exec', 'mh_foreign_next_line', 'mh_foreign_atoi'," in g2
-              and 'MH_COUNT = 25' in open(os.path.join(ROOT, 'maz_native_helpers.h')).read()
-              and 'MAZ_HELPER_WIN_COUNT 25' in open(os.path.join(ROOT, 'maz_native_helpers_win.h')).read(), '')
+              and "'mh_round'," in g1 and "'mh_round'," in g2
+              and 'MH_COUNT = 26' in open(os.path.join(ROOT, 'maz_native_helpers.h')).read()
+              and 'MAZ_HELPER_WIN_COUNT 26' in open(os.path.join(ROOT, 'maz_native_helpers_win.h')).read(), '')
 
         # ---------- 边界 ----------
         r = comp(src, 'z.wasm', ('--target', 'wasm'))

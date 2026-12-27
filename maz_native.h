@@ -579,6 +579,9 @@ static void nc_collect_expr(NC *c, Expr *e) {
     else if (e->type == EXPR_CALL) { for (int i = 0; i < e->u.call.argc; i++) nc_collect_expr(c, e->u.call.args[i]); }
 }
 
+/* §8: 自定义进位遇负数的运行期诊断文案, 预扫描与生成层共用, 防止两处漂移 */
+#define LET8_NEG_DIAG "自定义进位 (§8) 遇到负数源值, 编译器小姐拒绝处理"
+
 static void nc_collect_stmt_one(NC *c, Stmt *s) {
     if (!s) return;
     switch (s->type) {
@@ -586,6 +589,15 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
         for (int i = 0; i < s->u.io.count; i++) {
             if (s->u.io.items[i].kind == OUT_STRING) nc_add_string(c, s->u.io.items[i].str);
             else if (io_has_expr(&s->u.io.items[i])) nc_collect_expr(c, s->u.io.items[i].expr);
+        }
+        break;
+    case STMT_LET_TRANSFORM:
+        /* §8: E1080 诊断文案必须在 nc_layout_data 之前登记, 否则 strs[].addr=0 (B1 同类坑) */
+        if (s->u.let_transform.has_rule) {
+            char diag[256];
+            snprintf(diag, sizeof(diag), "编译器小姐[E1080][%d:%d]: %s\n",
+                     s->line, s->col, LET8_NEG_DIAG);
+            nc_add_string(c, arena_strdup(&g_arena, diag));
         }
         break;
     case STMT_SET_RUNTIME:
@@ -952,6 +964,9 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
                 snprintf(err, errsz, "WASM 后端不认识 -goto/标签 (它在异世界) → 走 C 模式 (备选)");
                 return 1;
             }
+            break;
+        case STMT_LET_TRANSFORM:
+            /* §8: 槽存在性/方向已由 infer_stmt 的 E1082/E1086 精查, 不因此回退 */
             break;
         case STMT_SET_RUNTIME:
             /* P1: 编译期别名表登记, 不产生目标代码, 不因此回退 */
@@ -1761,6 +1776,52 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
                 }
             }
             break;
+        case STMT_LET_TRANSFORM: {
+            /* §8: 值转换/拷贝 + 舍入策略。源槽值 → 变换 → 写目标槽。 */
+            TypeSpec *sts = &s->u.let_transform.src_ts;
+            TypeSpec *dts = &s->u.let_transform.dst_ts;
+            int si = nl_find_ex(c, s->u.let_transform.src_name, sts->type);
+            int di = nl_find_ex(c, s->u.let_transform.dst_name, dts->type);
+            if (si < 0 || di < 0) {
+                snprintf(err, errsz, "let 变换的槽未登记 (作用域检查放水了)");
+                return 1;
+            }
+            VarType svt = c->locals[si].type, dvt = c->locals[di].type;
+            if (nc_is_f64(svt) && !nc_is_f64(dvt)) {
+                /* 浮点→整型: 调 mh_round(x, mode, N, d)。
+                 * sysv_abi: x=xmm0, mode=rdi, N=rsi, d=rdx */
+                nc_load_typed(c, c->locals[si].off, svt); /* 按源类型位宽加载, 避免高位残留 */ /* double 位模式 */
+                x_movq_xmm_rax(c, 0);
+                x_mov_r_imm32_se(c, X_RDI, s->u.let_transform.has_rule
+                                 ? s->u.let_transform.cmp_kind : 0);
+                x_mov_r_imm32_se(c, X_RSI, s->u.let_transform.frac_digits);
+                x_mov_r_imm32_se(c, X_RDX, s->u.let_transform.digit);
+                ng_call_h(c, MH_IDX_ROUND);
+                if (s->u.let_transform.has_rule) {
+                    /* 自定义进位路径 x>=0 ⇒ 结果必 >=0; 负数即 INT64_MIN 哨兵 → E1080 */
+                    int bad = nc_new_label(c), ok = nc_new_label(c);
+                    x_test_r64_r64(c, X_RAX, X_RAX);
+                    x_jcc(c, 7, bad);              /* js bad */
+                    x_jmp(c, ok);
+                    nc_bind(c, bad);
+                    ng_foreign_diag_exit(c, s, 1080, LET8_NEG_DIAG);
+                    nc_bind(c, ok);
+                }
+            } else if (!nc_is_f64(svt) && nc_is_f64(dvt)) {
+                /* 整数→浮点: 加宽, 无舍入 */
+                nc_load_typed(c, c->locals[si].off, svt); /* 按源类型位宽加载, 避免高位残留 */
+                x_cvtsi2sd_rax(c, 0);
+                x_movq_rax_xmm(c, 0);
+            } else if (!nc_is_f64(svt) && !nc_is_f64(dvt)) {
+                /* 整数→整数: 拷贝 (按目标类型位宽截断) */
+                nc_load_typed(c, c->locals[si].off, svt); /* 按源类型位宽加载, 避免高位残留 */
+            } else {
+                /* 浮点→浮点: 拷贝位模式 */
+                nc_load_typed(c, c->locals[si].off, svt); /* 按源类型位宽加载, 避免高位残留 */
+            }
+            nc_store_typed(c, c->locals[di].off, dvt);
+            break;
+        }
         case STMT_ASSIGN: {
             /* P5: 先用同一类型键精确查, 避免同名不同型时误命中别人的槽 */
             VarType vt = s->u.assign.explicit_type.type;
@@ -2580,7 +2641,7 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
 enum {
     WH_ALLOC = 0, WH_STR_CONCAT, WH_STR_CMP, WH_STR_AT, WH_STR_SET_AT,
     WH_BOX_CREATE, WH_BOX_LEN, WH_BOX_AT, WH_BOX_SET, WH_BOX_PUSH,
-    WH_BOX_POP, WH_BOX_CLEAR, WH_COUNT
+    WH_BOX_POP, WH_BOX_CLEAR, WH_ROUND, WH_COUNT
 };
 #define NW_IMPORTS 11  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
                         * 7 writefile, 8 itoa, 9 ftoa, 10 filesize */
@@ -2727,6 +2788,7 @@ static void nw_collect_locals(NW *w, Stmt *s) {
                             s->u.create.vars[i].ts.struct_name,
                             s->u.create.vars[i].ts.buf_len);
             break;
+        case STMT_LET_TRANSFORM: break;  /* §8: 两侧槽都由 create 收集 */
         case STMT_ASSIGN: {
             VarType vt = s->u.assign.explicit_type.type;
             if (vt == TYPE_UNKNOWN && s->u.assign.value) vt = s->u.assign.value->value_type;
@@ -2843,6 +2905,7 @@ static int nw_ptr_stmt(Stmt *s) {
                 if (s->u.create.vars[i].ts.type == TYPE_STRUCT ||
                     s->u.create.vars[i].ts.type == TYPE_BUF) return 1; /* buf 是内联字节数组, 必须有地址 */
             break;
+        case STMT_LET_TRANSFORM: break;  /* §8: 不引入指针操作 */
         case STMT_ASSIGN: if (nw_ptr_expr(s->u.assign.value)) return 1; break;
         case STMT_INDEX_ASSIGN:
             if (nw_ptr_expr(s->u.index_assign.index) || nw_ptr_expr(s->u.index_assign.value)) return 1;
@@ -3138,6 +3201,80 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         wi_get(&b, 5); wi_get(&b, 2); REP(0x7C); wi_addr32(&b); wi_get(&b, 3); wi_u8store(&b, 0);
         wi_get(&b, 5); wi_get(&b, 4); REP(0x7C); wi_addr32(&b); wi_i64c(&b, 0); wi_u8store(&b, 0);
         wi_get(&b, 5);
+        break;
+    }
+    case WH_ROUND: { /* §8 params: 0=x_bits 1=mode 2=N 3=d; locals 4=i 5=pw_bits 6=digit 7=carry */
+        nw_emit_body_begin(&b, 4, 0);
+        /* mode==0: 默认四舍五入 (half away from zero), 用 ±0.5 + 向零截断展开 */
+        wi_get(&b, 1); REP(0x50);            /* i64.eqz -> i32 */
+        REP(0x04); REP(0x40);               /* if (void) */
+            wi_get(&b, 0); REP(0xBF);       /* x (f64) */
+            w_f64_0(&b); REP(0x66);         /* f64.ge: x >= 0.0 */
+            REP(0x04); REP(0x40);           /* if (void) */
+                wi_get(&b, 0); REP(0xBF); w_f64(&b, 0.5); REP(0xA0); /* f64.add */
+                REP(0xB0); REP(0x0F);       /* i64.trunc_f64_s; return */
+            REP(0x05);                      /* else */
+                wi_get(&b, 0); REP(0xBF); REP(0x9A); /* f64.neg */
+                w_f64(&b, 0.5); REP(0xA0); REP(0xB0);
+                wi_i64c(&b, -1); REP(0x7E); /* i64.mul → 取负 */
+                REP(0x0F);                  /* return */
+            REP(0x0B);                      /* end if */
+        REP(0x0B);                          /* end outer if */
+
+        /* 自定义进位: x < 0 → unreachable (等价运行期 E1080 报错) */
+        wi_get(&b, 0); REP(0xBF); w_f64_0(&b); REP(0x63); /* f64.lt */
+        REP(0x04); REP(0x40); REP(0x00); REP(0x0B);       /* if unreachable end */
+
+        /* pw = 10^N: pw_bits 从 1.0 起循环 N 次乘 10.0 */
+        wi_i64c(&b, 0x3FF0000000000000LL); wi_set(&b, 5); /* 1.0 位模式 */
+        wi_i64c(&b, 0); wi_set(&b, 4);                    /* i = 0 */
+        REP(0x02); REP(0x40); REP(0x03); REP(0x40);       /* block / loop */
+            wi_get(&b, 4); wi_get(&b, 2); REP(0x53);      /* i64.lt_s: i < N */
+            REP(0x45); REP(0x0D); w_u32(&b, 1);           /* eqz + br_if 1: 退出 */
+            wi_get(&b, 5); REP(0xBF);                     /* f64.reinterpret_i64: pw */
+            w_f64(&b, 10.0); REP(0xA2);                   /* f64.mul */
+            REP(0xBD); wi_set(&b, 5);                     /* i64.reinterpret_f64 → pw_bits */
+            wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 4);
+            REP(0x0C); w_u32(&b, 0);                      /* br 0 */
+        REP(0x0B); REP(0x0B);
+
+        /* digit_N = ((i64)((x - floor(x)) * pw)) % 10 */
+        wi_get(&b, 0); REP(0xBF);                  /* x */
+        wi_get(&b, 0); REP(0xBF); REP(0x9C);       /* f64.floor(x) */
+        REP(0xA1);                                 /* f64.sub → frac */
+        wi_get(&b, 5); REP(0xBF);                  /* pw */
+        REP(0xA2); REP(0xB0);                      /* f64.mul + i64.trunc_f64_s */
+        wi_i64c(&b, 10); REP(0x81); wi_set(&b, 6); /* i64.rem_s → digit */
+
+        /* carry = digit <cmp> d, 四种 mode 用 select 选 1/0 */
+        wi_i64c(&b, 0); wi_set(&b, 7);
+#define ROUND_CMP(SELF, CMPOP) \
+        wi_get(&b, 1); wi_i64c(&b, SELF); REP(0x51); REP(0x04); REP(0x40); \
+            wi_i64c(&b, 1); wi_i64c(&b, 0); \
+            wi_get(&b, 6); wi_get(&b, 3); REP(CMPOP); \
+            REP(0x1B); wi_set(&b, 7); \
+        REP(0x0B);
+        ROUND_CMP(1, 0x55);  /* >  : i64.gt_s */
+        ROUND_CMP(2, 0x59);  /* >= : i64.ge_s */
+        ROUND_CMP(3, 0x53);  /* <  : i64.lt_s */
+        ROUND_CMP(4, 0x57);  /* <= : i64.le_s */
+#undef ROUND_CMP
+
+        /* 严格比较 (mode 1/3) 且 digit == d 且未进位 → 回落默认四舍五入 */
+        wi_get(&b, 7); REP(0x50);                 /* carry == 0 */
+        wi_get(&b, 6); wi_get(&b, 3); REP(0x51);  /* digit == d */
+        REP(0x71);                                 /* i32.and */
+        wi_get(&b, 1); wi_i64c(&b, 1); REP(0x51);
+        wi_get(&b, 1); wi_i64c(&b, 3); REP(0x51);
+        REP(0x72); REP(0x71);                      /* (mode==1 || mode==3) & ... */
+        REP(0x04); REP(0x40);
+            wi_get(&b, 0); REP(0xBF); w_f64(&b, 0.5); REP(0xA0); REP(0xB0);
+            REP(0x0F);                              /* return floor(x+0.5) */
+        REP(0x0B);
+
+        /* 结果: floor(x) + carry */
+        wi_get(&b, 0); REP(0xBF); REP(0x9C); REP(0xB0);
+        wi_get(&b, 7); REP(0x7C);                 /* i64.add */
         break;
     }
     default: break;
@@ -3623,6 +3760,39 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 }
             }
             break;
+        case STMT_LET_TRANSFORM: {
+            /* §8: 值转换/拷贝 + 舍入策略 (WASM 同等实现)。 */
+            TypeSpec *sts = &s->u.let_transform.src_ts;
+            TypeSpec *dts = &s->u.let_transform.dst_ts;
+            int si = nw_find_ex(w, s->u.let_transform.src_name, sts->type);
+            int di = nw_find_ex(w, s->u.let_transform.dst_name, dts->type);
+            if (si < 0 || di < 0) { snprintf(err, errsz, "let 变换的槽未登记"); return 1; }
+            VarType svt = w->locals[si].type, dvt = w->locals[di].type;
+            if (nc_is_f64(svt) && !nc_is_f64(dvt)) {
+                /* WH_ROUND(x_bits, mode, N, d) -> i64; 源 double 位模式 */
+                nw_vget(w, si, 0);
+                if (!w->frame_mode) wi_op(&w->w, 0xBD); /* i64.reinterpret_f64 */
+                wi_i64c(&w->w, s->u.let_transform.has_rule
+                                 ? s->u.let_transform.cmp_kind : 0);
+                wi_i64c(&w->w, s->u.let_transform.frac_digits);
+                wi_i64c(&w->w, s->u.let_transform.digit);
+                wi_call(&w->w, NW_HBASE + WH_ROUND);
+                /* 自定义进位遇负数由 WH_ROUND 内部 unreachable (等价 E1080),
+                 * 生成层不再做哨兵检查, 以免消费掉栈上的 helper 结果。 */
+                nw_trunc_type(w, dvt);
+                nw_vset(w, di, 0);
+            } else if (!nc_is_f64(svt) && nc_is_f64(dvt)) {
+                nw_vget(w, si, 0);
+                if (!nc_is_f64(svt)) wi_op(&w->w, 0xB9);       /* f64.convert_i64_s */
+                if (w->frame_mode) wi_op(&w->w, 0xBD);         /* i64.reinterpret_f64 */
+                nw_vset(w, di, 0);
+            } else {
+                nw_vget(w, si, 0);
+                nw_trunc_type(w, dvt);
+                nw_vset(w, di, 0);
+            }
+            break;
+        }
         case STMT_ASSIGN: {
             VarType vt = s->u.assign.explicit_type.type;
             if (vt == TYPE_UNKNOWN && s->u.assign.value) vt = s->u.assign.value->value_type;
@@ -3946,6 +4116,7 @@ static int nw_collect_strings(NW *w, Stmt *s) {
                 else if (io_has_expr(&s->u.io.items[i])) nw_collect_expr(w, s->u.io.items[i].expr);
             }
             break;
+        case STMT_LET_TRANSFORM: break;  /* §8: 无字符串常量 */
         case STMT_ASSIGN: nw_collect_expr(w, s->u.assign.value); break;
         case STMT_RETURN: if (s->u.ret.value) nw_collect_expr(w, s->u.ret.value); break;
         case STMT_IF:
@@ -4082,7 +4253,8 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
      * box_create()->i64, box_len(i64)->i64, box_at(i64,i64)->i64,
      * box_set(i64^3)->(), box_push(i64,i64)->(), box_pop/clear(i64)->() */
     static const uint32_t htype[WH_COUNT] = {
-        12, 13, 13, 14, 13, 15, 12,  5, 18, 17, 16, 16
+        12, 13, 13, 14, 13, 15, 12,  5, 18, 17, 16, 16,
+        20  /* §8 WH_ROUND: (i64 x_bits, i64 mode, i64 N, i64 d) -> i64 */
     };
     /* import section: 0..3 print; 4 scan_str, 5 scan_int, 6 readfile, 7 writefile, 8 itoa, 9 ftoa */
     {

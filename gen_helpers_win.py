@@ -58,6 +58,8 @@ ORDER = [
     'mh_fr_path_ok',
     'mh_foreign_exec', 'mh_foreign_next_line', 'mh_foreign_atoi',
     'mh_foreign_atod', 'mh_foreign_char',
+    # §8: let 变换舍入 helper (两侧 ORDER 必须一致)
+    'mh_round',
 ]
 text_secs = {s['name'][6:]: s for s in secs if s['name'].startswith('.text$mh_')}
 rdata_secs = [s for s in secs if s['name'].startswith('.rdata')]

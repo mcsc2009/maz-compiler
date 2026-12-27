@@ -347,8 +347,8 @@ main {
         arr = re.search(r'maz_helper_win_offs\[MAZ_HELPER_WIN_COUNT\] = \{(.*?)\};',
                         win_h, re.S).group(1)
         offs = [int(x) for x in re.findall(r'\d+', arr)]
-        check('P3 helper blob 25 个入口且尺寸可信',
-              len(offs) == 25 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
+        check('P3 helper blob 26 个入口且尺寸可信',
+              len(offs) == 26 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
         blob = d[code_off:code_off + blob_size]
         # ff 15 <rel32> → call qword [rip+rel32]; 目标必须落在 IAT 槽位
         iat_targets = []

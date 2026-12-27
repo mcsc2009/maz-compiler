@@ -613,3 +613,36 @@ __attribute__((used, noinline)) MAZ_ABI MazStr mh_foreign_char(uint64_t p, uint6
     r.ptr = (uint64_t)(unsigned char)s[a]; r.len = 1;
     return r;
 }
+
+/* ============================================================
+ * §8 let 变换: 浮点→整型舍入 / 自定义进位 (纯计算, 无 libc / libgcc)。
+ * x: 源 double; mode: 0=默认四舍五入, 1='>', 2='>=', 3='<', 4='<=';
+ * N: 阈值小数位数 1..15; d: 门槛数字 0..9。
+ * 返回 int64 结果。自定义进位路径遇 x < 0 返回 INT64_MIN 哨兵,
+ * 由生成层检测后打 E1080 并退出 (负数直接报错, 不做进位)。
+ * 默认四舍五入为 half away from zero; 用 ±0.5 + 向零截断展开,
+ * 避免 floor/ceil/round 落到 libm 调用 (会破坏零依赖)。
+ * ============================================================ */
+__attribute__((used, noinline)) MAZ_ABI int64_t mh_round(double x, int64_t mode, int64_t N, int64_t d) {
+    if (mode == 0) {
+        if (x >= 0) return (int64_t)(x + 0.5);
+        return -((int64_t)(-x + 0.5));
+    }
+    if (x < 0) return INT64_MIN;
+    double b = (double)(int64_t)x;          /* floor(x), x>=0 且在 int64 范围内 */
+    double frac = x - b;
+    double pw = 1.0;
+    for (int64_t i = 0; i < N; i++) pw *= 10.0;
+    int64_t digit = ((int64_t)(frac * pw)) % 10;
+    int carry;
+    switch (mode) {
+    case 1:  carry = digit >  d; break;
+    case 2:  carry = digit >= d; break;
+    case 3:  carry = digit <  d; break;
+    default: carry = digit <= d; break;
+    }
+    /* 严格比较且 digit == d: 不触发自定义进位, 回落默认四舍五入 */
+    if (!carry && digit == d && (mode == 1 || mode == 3))
+        return (int64_t)(x + 0.5);
+    return (int64_t)b + (carry ? 1 : 0);
+}

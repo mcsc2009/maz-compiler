@@ -835,7 +835,8 @@ typedef enum {
     /* FFI */
     STMT_EXTERN,
     /* P1: 外部运行时编排 */
-    STMT_SET_RUNTIME, STMT_RUN_BLOCK
+    STMT_SET_RUNTIME, STMT_RUN_BLOCK,
+    STMT_LET_TRANSFORM   /* §8: let 变量变换 (值转换/拷贝 + 舍入策略) */
 } StmtType;
 
 typedef struct Stmt Stmt;
@@ -980,6 +981,11 @@ struct Stmt {
                  int path_is_var; char *path_var; VarType path_var_type; } set_runtime;
         struct { char *alias; char *script; Stmt *body;
                  int script_is_var; char *script_var; VarType script_var_type; } run_block;
+        /* §8 let 变换: let <src>(<type>) ==> <dst>(<type>)[ ( <cmp> 0.xxx ) ].
+         * cmp_kind: 0=默认四舍五入, 1='>', 2='>=', 3='<', 4='<='。
+         * frac_digits=N (阈值小数位数), digit=d (末位门槛数字)。 */
+        struct { char *src_name; TypeSpec src_ts; char *dst_name; TypeSpec dst_ts;
+                 int has_rule; int cmp_kind; int frac_digits; int digit; } let_transform;
     } u;
 };
 
@@ -2177,6 +2183,71 @@ static Stmt *parse_set_runtime(Token set_tok) {
     return s;
 }
 
+/* §8: let 变量变换。语法:
+ *   let <源名>(<源类型>) ==> <目标名>(<目标类型>)[ ( <cmp> <阈值> ) ] .
+ * 与 `let Python run (...) {...}` 共用 TOK_LET, 由 case TOK_LET 分派。
+ * 阈值形如 0.d / 0.0d (N=小数位数 1..15, d=末位数字); 逐位数字比较规格见计划 §8.2。 */
+static Stmt *parse_let_transform(Token let_tok, Token a) {
+    Stmt *s = new_stmt(STMT_LET_TRANSFORM);
+    s->line = let_tok.line; s->col = let_tok.col;
+    s->u.let_transform.src_name = arena_strdup(&g_arena, a.text);
+    s->u.let_transform.src_ts = parse_optional_type_suffix();
+    s->u.let_transform.dst_name = NULL;
+    memset(&s->u.let_transform.dst_ts, 0, sizeof(TypeSpec));
+    s->u.let_transform.has_rule = 0;
+    s->u.let_transform.cmp_kind = 0;
+    s->u.let_transform.frac_digits = 0;
+    s->u.let_transform.digit = 0;
+
+    if (peek_type() == TOK_ARROW_R) get_token();
+    else err_at(let_tok.line, let_tok.col, 1082,
+                "let 变换要用 ==> 指向目标, 编译器小姐不认别的方向");
+    Token b = get_token();
+    if (b.type != TOK_IDENT)
+        lex_error("let 变换总得给个目标变量名吧, 编译器小姐没法凭空变出个名字");
+    s->u.let_transform.dst_name = arena_strdup(&g_arena, b.text);
+    s->u.let_transform.dst_ts = parse_optional_type_suffix();
+
+    if (peek_type() == TOK_LPAREN) {
+        get_token();                       /* '(' */
+        Token c = get_token();
+        int kind = 0;
+        switch (c.type) {
+        case TOK_GT_OP: kind = 1; break;
+        case TOK_GE:    kind = 2; break;
+        case TOK_LT_OP: kind = 3; break;
+        case TOK_LE:    kind = 4; break;
+        default:
+            err_at(c.line, c.col, 1085,
+                   "自定义进位规则只认 > / >= / < / <= 四种比较符");
+            break;
+        }
+        Token t = get_token();
+        /* Token.text 指向词法缓冲, 后续 expect 会覆盖它, 立刻复制进 arena */
+        char *thr = arena_strdup(&g_arena, t.text);
+        int bad = (t.type != TOK_NUMBER) || strncmp(thr, "0.", 2) != 0;
+        int nd = bad ? 0 : (int)strlen(thr) - 2;
+        if (!bad)
+            for (int i = 2; thr[i]; i++)
+                if (thr[i] < '0' || thr[i] > '9') { bad = 1; break; }
+        if (bad || nd < 1)
+            err_at(t.line, t.col, 1085,
+                   "自定义进位阈值要写成 0.d 或 0.0d (小数位全是数字), 例如 0.2 / 0.06");
+        else if (nd > 15)
+            err_at(t.line, t.col, 1081,
+                   "自定义进位阈值小数位数超过 15 位, 编译器小姐拒绝处理");
+        else {
+            s->u.let_transform.has_rule = 1;
+            s->u.let_transform.cmp_kind = kind;
+            s->u.let_transform.frac_digits = nd;
+            s->u.let_transform.digit = thr[nd + 1] - '0';
+        }
+        expect(TOK_RPAREN);
+    }
+    expect(TOK_DOT);
+    return s;
+}
+
 static Stmt *parse_statement(void) {
     Token tok = peek_token();
 
@@ -2210,10 +2281,7 @@ static Stmt *parse_statement(void) {
             }
             if (!is_var && peek_type() == TOK_RUN)
                 return parse_run_block(tok, a);
-            err_at(tok.line, tok.col, 1079,
-                   "let 变量变换 (§8) 尚未排期实现, 编译器小姐先不假装看得懂");
-            skip_bad_statement();
-            return NULL;
+            return parse_let_transform(tok, a);
         }
 
         case TOK_CREATE: {
@@ -3379,7 +3447,7 @@ static void module_prefix_symbols(Stmt *prog, const char *prefix) {
         case STMT_RUN_BLOCK:
             /* P1: 外部运行时通道块内的表达式同样要加模块前缀 */
             module_prefix_symbols(s->u.run_block.body, prefix);
-            break;
+            break;        case STMT_LET_TRANSFORM: break;  /* §8: 槽名已由 create 登记, 无需前缀改写 */
         case STMT_IF:
             module_prefix_symbols(s->u.iff.body, prefix);
             module_prefix_symbols(s->u.iff.else_body, prefix);
@@ -3488,7 +3556,7 @@ static void module_prefix_exprs_in_stmt(Stmt *s, const char *prefix) {
         break;
     case STMT_RUN_BLOCK:
         module_prefix_exprs_in_stmt(s->u.run_block.body, prefix);
-        break;
+        break;    case STMT_LET_TRANSFORM: break;  /* §8: 无表达式 */
     case STMT_FUNCTION:
         module_prefix_exprs_in_stmt(s->u.func.body, prefix);
         break;
@@ -3746,6 +3814,7 @@ static void alias_rewrite_stmt(Stmt *s) {
                                  alias_rewrite_block(s->u.try_stmt.catch_body); break;
     case STMT_RUN_BLOCK:         alias_rewrite_block(s->u.run_block.body); break;
     case STMT_SET_RUNTIME:       break;  /* 编译期别名表登记, 无表达式 */
+    case STMT_LET_TRANSFORM:     break;  /* §8: 无表达式 */
     default:                     break;
     }
 }
@@ -4078,7 +4147,7 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
             break;
         case STMT_RUN_BLOCK:
             scope_check_body(s->u.run_block.body, vars, nvars);
-            break;
+            break;        case STMT_LET_TRANSFORM: break;  /* §8: 槽存在性由 infer_stmt 用符号表精查 */
         case STMT_WRITEFILE:
             for (int i = 0; i < s->u.io.count; i++)
                 if (io_has_expr(&s->u.io.items[i]))
@@ -4531,7 +4600,31 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
         }
         infer_block(s->u.run_block.body, sc, ft);
         break;
+    case STMT_LET_TRANSFORM: {
+        /* §8 编译期校验: 源/目标槽必须 create 过且类型匹配;
+         * 自定义进位规则只允许用在浮点→整型方向。 */
+        TypeSpec *sts = &s->u.let_transform.src_ts;
+        TypeSpec *dts = &s->u.let_transform.dst_ts;
+        if (sts->type == TYPE_UNKNOWN || sts->type == 0) sts->type = TYPE_INT;
+        if (dts->type == TYPE_UNKNOWN || dts->type == 0) dts->type = TYPE_INT;
+        SymEntry *sv = scope_lookup(sc, s->u.let_transform.src_name, sts->type);
+        SymEntry *dv = scope_lookup(sc, s->u.let_transform.dst_name, dts->type);
+        if (!sv)
+            err_at(s->line, s->col, 1082,
+                   "let 变换的源槽 '%s' (指定类型) 还没 create 过, 编译器小姐查无此人",
+                   s->u.let_transform.src_name);
+        if (!dv)
+            err_at(s->line, s->col, 1082,
+                   "let 变换的目标槽 '%s' (指定类型) 还没 create 过, 编译器小姐查无此人",
+                   s->u.let_transform.dst_name);
+        if (s->u.let_transform.has_rule &&
+            !(sv && sv->type == TYPE_DOUBLE && dv && dv->type != TYPE_DOUBLE))
+            err_at(s->line, s->col, 1086,
+                   "自定义进位规则只能用在浮点→整型方向 (整→浮点是加宽, 无舍入)");
+        break;
+    }
     case STMT_SET_RUNTIME:
+        /* §9: 解释器路径变量形式的 create / 类型核对 */
         /* §9: 解释器路径变量形式的 create / 类型核对 */
         if (s->u.set_runtime.path_is_var) {
             SymEntry *v = scope_lookup(sc, s->u.set_runtime.path_var,
@@ -4797,7 +4890,7 @@ static void fold_stmt(Stmt *s) {
         if (s->u.run_block.body && s->u.run_block.body->type == STMT_BLOCK)
             for (Stmt *st = s->u.run_block.body->u.block.body; st; st = st->next)
                 fold_stmt(st);
-        break;
+        break;    case STMT_LET_TRANSFORM: break;  /* §8: 无常量可折叠 */
     case STMT_FUNCTION: {
         if (s->u.func.body) {
             if (s->u.func.body->type == STMT_BLOCK)
@@ -4932,7 +5025,7 @@ static void dce_block(Stmt *blk) {
             break;
         case STMT_RUN_BLOCK:
             if (curr->u.run_block.body) dce_block(curr->u.run_block.body);
-            break;
+            break;        case STMT_LET_TRANSFORM: break;  /* §8: 有副作用, 不可删 */
         case STMT_FUNCTION:
             if (curr->u.func.body) dce_block(curr->u.func.body);
             break;
@@ -6628,6 +6721,11 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
     case STMT_EXTERN:
         /* extern 声明: 在 ir_gen_program 中生成 declare, 此处无需处理 */
         break;
+    case STMT_LET_TRANSFORM:
+        /* §8: 舍入/自定义进位 helper 只在 C 回退与直译后端, IR 路径不支持 */
+        err_at(s->line, s->col, 1079,
+               "let 变换 (§8) 走 C 回退或直译后端, IR 路径不支持舍入 helper");
+        break;
     case STMT_SET_RUNTIME:
         /* P1: 编译期别名表登记, 无 IR */
         break;
@@ -7171,7 +7269,7 @@ static void arena_collect_walk(Stmt *s, char names[][128], int *n) {
     }
     switch (s->type) {
     case STMT_BLOCK:       arena_collect_walk(s->u.block.body, names, n); break;
-    case STMT_RUN_BLOCK:   arena_collect_walk(s->u.run_block.body, names, n); break;
+    case STMT_RUN_BLOCK:   arena_collect_walk(s->u.run_block.body, names, n); break;    case STMT_LET_TRANSFORM: break;  /* §8: 不涉及 arena */
     case STMT_FUNCTION:    arena_collect_walk(s->u.func.body, names, n); break;
     case STMT_MAIN:        arena_collect_walk(s->u.mainn.body, names, n); break;
     case STMT_IF:          arena_collect_walk(s->u.iff.body, names, n);
@@ -7830,6 +7928,7 @@ static void c_collect_strings_stmt(Stmt *s) {
     case STMT_MEMBAR:      case STMT_BORROW:      case STMT_BORROW_MUT:
     case STMT_DROP:        case STMT_ARENA_CREATE: case STMT_ARENA_FREE:
     case STMT_IMPORT:      case STMT_USE:         case STMT_EXTERN:
+    case STMT_LET_TRANSFORM: /* §8: 无字符串常量 */
     case STMT_SET_RUNTIME: /* 编译期别名表登记, 不发射字符串 */
         break;
     default:
@@ -8791,6 +8890,53 @@ static void c_gen_stmt(FILE *out, Stmt *s, Scope *sc, int indent) {
     case STMT_EXTERN:
         /* extern 声明: 在 c_gen_program 中生成, 此处无需处理 */
         break;
+    case STMT_LET_TRANSFORM: {
+        /* §8: 值转换/拷贝。仅浮点→整型需要舍入; 用 ±0.5 + 向零截断展开
+         * 默认四舍五入 (half away from zero), 不依赖 libm 的 round/floor。 */
+        TypeSpec *sts = &s->u.let_transform.src_ts;
+        TypeSpec *dts = &s->u.let_transform.dst_ts;
+        SymEntry *sv = scope_lookup(sc, s->u.let_transform.src_name, sts->type);
+        SymEntry *dv = scope_lookup(sc, s->u.let_transform.dst_name, dts->type);
+        if (!sv || !dv) break;   /* infer_stmt 已给 E1082, 这里不重复报 */
+        const char *sn = c_var_name(s->u.let_transform.src_name, sv->type);
+        const char *dn = c_var_name(s->u.let_transform.dst_name, dv->type);
+        c_emit_indent(out, indent);
+        if (sv->type == TYPE_DOUBLE && dv->type != TYPE_DOUBLE) {
+            fprintf(out, "{\n  double __maz_x = (double)%s;\n  long long __maz_r;\n", sn);
+            if (s->u.let_transform.has_rule) {
+                static const char *ops[] = { "", ">", ">=", "<", "<=" };
+                int k = s->u.let_transform.cmp_kind;
+                int N = s->u.let_transform.frac_digits;
+                int d = s->u.let_transform.digit;
+                fprintf(out,
+                    "  if (__maz_x < 0) { fprintf(stderr, "
+                    "\"编译器小姐[E1080][%d:%d]: 自定义进位 (§8) 遇到负数源值, 编译器小姐拒绝处理\\n\"); exit(1); }\n"
+                    "  double __maz_b = (double)(long long)__maz_x;\n"
+                    "  double __maz_frac = __maz_x - __maz_b;\n"
+                    "  double __maz_pw = 1.0;\n"
+                    "  for (int __maz_i = 0; __maz_i < %d; __maz_i++) __maz_pw *= 10.0;\n"
+                    "  long long __maz_dig = ((long long)(__maz_frac * __maz_pw)) %% 10;\n"
+                    "  int __maz_carry = (__maz_dig %s %d);\n"
+                    "  if (!__maz_carry && __maz_dig == %d && %d) __maz_r = (long long)(__maz_x + 0.5);\n"
+                    "  else __maz_r = (long long)__maz_b + (__maz_carry ? 1 : 0);\n",
+                    s->line, s->col, N, ops[k > 0 && k < 5 ? k : 0], d,
+                    d, (k == 1 || k == 3) ? 1 : 0);
+            } else {
+                fprintf(out,
+                    "  __maz_r = __maz_x >= 0 ? (long long)(__maz_x + 0.5) "
+                    ": -((long long)(-__maz_x + 0.5));\n");
+            }
+            c_emit_indent(out, indent);
+            fprintf(out, "  %s = (%s)__maz_r;\n", dn, c_type_str(dv->type));
+            c_emit_indent(out, indent);
+            fprintf(out, "}\n");
+        } else if (sv->type != TYPE_DOUBLE && dv->type == TYPE_DOUBLE) {
+            fprintf(out, "%s = (double)(long long)%s;\n", dn, sn);
+        } else {
+            fprintf(out, "%s = (%s)%s;\n", dn, c_type_str(dv->type), sn);
+        }
+        break;
+    }
     case STMT_SET_RUNTIME:
         /* §9: 字面量形式仍是编译期登记 (no-op); 变量形式发射函数内隐藏 C 变量,
          * 因此别名跨函数不可见 (生成层天然按 C 作用域)。 */
@@ -8867,6 +9013,7 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
 
     fprintf(out, "/* Generated by mazc from %s */\n", filename);
     fprintf(out, "#include <stdint.h>\n");
+    fprintf(out, "#include <stdio.h>\n");  /* §8 E1080 运行期诊断用 fprintf(stderr, ...) */
     fprintf(out, "#include <stddef.h>\n");  /* NULL / size_t */
     fprintf(out, "#include <stdlib.h>\n"); /* calloc / free: arena 需要 */
     if (!g_freestanding)
