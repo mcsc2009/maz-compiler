@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=maz Compiler IDE
+GenericName=maz Compiler IDE
+Comment=Cross-platform IDE for the maz compiled language
+Exec=mazc_gui
+Icon=maz
+Terminal=false
+Categories=Development;IDE;
+Keywords=maz;compiler;IDE;

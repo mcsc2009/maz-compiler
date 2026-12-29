@@ -4,7 +4,7 @@
 
 本项目已改造为**跨平台**，可在 Windows 上仅用 **g++（MinGW-w64）** 编译出图形界面 `mazc_gui.exe`，无需 clang / CMake / vcpkg；GLFW 与 Dear ImGui 源码内置于 `deps/`，无需联网。项目以 **Linux 为主要平台**，Windows 为次要兼容平台。
 
-> 本文按当前主线源码编写。v1.0.3 是最新 GitHub Release；其后 `buf(N)` 与 `let` 变换、中英双文文档与 SVG 主视觉均已合入 `master`，按项目口径随源码发布（远端推送与下一个 Release 资产另行进行）。
+> 本文按当前主线源码编写。**v1.0.4** 是最新 GitHub Release；`buf(N)`、`let` 变换、中英双文文档与图标接入均已合入 `master` 并随源码发布。
 
 ## 目录
 
@@ -15,7 +15,8 @@
 - [5. Windows 平台后端能力](#5-windows-平台后端能力)
 - [6. 为 Windows 兼容所做的改动](#6-为-windows-兼容所做的改动)
 - [7. 等价性验证](#7-等价性验证)
-- [8. 已知限制](#8-已知限制)
+- [8. 图标](#8-图标)
+- [9. 已知限制](#9-已知限制)
 
 ---
 
@@ -138,7 +139,18 @@ python3 tools/test_foreign_pe.py             # PE 直译 IAT 重布局/helper �
 
 `tools/test_foreign_runtime.py` 里仍有一条 SKIP：那是 **P2 的 C 回退 PE**（MinGW 编译带 CRT 的 `.exe`）在 Linux 无 wine 跑不了；PE 直译 spawn 全链路已由全 IAT 桩动态覆盖，两条不是一回事。
 
-## 8. 已知限制
+## 8. 图标
+
+`build_msys2.sh` 的第 4 步用 `windres` 把 `assets/maz-icon.rc` 编成 COFF `.o`（`.rsrc` 段），再链进 `mazc_gui.exe`；图标位图 `assets/maz.ico` 由主视觉 `assets/maz-icon.svg` 导出 16/24/32/48/64/128/256 七档。交叉构建（Linux 上用 MinGW 生成 Windows 包）时指定资源编译器：
+
+```bash
+WINDRES=x86_64-w64-mingw32-windres CC=x86_64-w64-mingw32-gcc \
+  CXX=x86_64-w64-mingw32-g++ bash build_msys2.sh
+```
+
+窗口标题栏图标另由 `mazc_gui.cpp` 的 `glfwSetWindowIcon` 从 `maz_icon_rgba.h` 设置，与 exe 资源图标同源。规格、`.desktop`、hicolor 主题图标与「产物图标不由 maz 负责」的边界见 [README §22](README.md#22-图标与视觉识别)。
+
+## 9. 已知限制
 
 - **Windows 下 HTTPS / TLS**：MinGW-w64 通常不带 libcurl / OpenSSL 开发库，因此 Windows 版运行时库对 `https_get` / `https_post` / TLS 系列采用桩实现（返回空值或错误）；字符串、列表、I/O、socket 网络、线程等功能完整可用。链接已自动带上 `ws2_32`。Linux 版保留完整 HTTPS / TLS。
 - **IR / OBJ 编译模式**依赖 `clang` 编译 LLVM IR；Windows 若未安装 clang，这两种模式不可用，请使用默认的主力模式或 C 回退。IR 模式也不支持 `buf(N)` 与 `let` 变换（分别按边界处理、报 `E1079`）。

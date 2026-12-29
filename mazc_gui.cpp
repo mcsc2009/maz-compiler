@@ -31,6 +31,7 @@
 #include <vector>
 #include <algorithm>
 #include "maz_portable.h"
+#include "maz_icon_rgba.h"
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -787,6 +788,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_app.window = window;
+    /* 窗口图标: 由 assets/maz-icon.svg 单源栅格化得到的 64x64 RGBA 数组,
+       不引入 PNG 解码依赖; Linux 任务栏与 Windows 标题栏共用这一份。 */
+    GLFWimage icon;
+    icon.width = MAZ_ICON_W;
+    icon.height = MAZ_ICON_H;
+    icon.pixels = const_cast<unsigned char *>(maz_icon_rgba);
+    glfwSetWindowIcon(window, 1, &icon);
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
 

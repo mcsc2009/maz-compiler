@@ -13,7 +13,7 @@ REGRESSION_SCRIPTS = [
     'test_runtime_frontend', 'test_foreign_runtime', 'test_foreign_pe',
     'test_foreign_elf', 'test_same_name_multitype', 'test_io_unified',
     'test_bugfix_regression', 'test_trust_me', 'test_no_suffix_magic',
-    'test_kernel', 'compare_win_io',
+    'test_kernel', 'compare_win_io', 'test_icon_assets',
 ]
 
 
@@ -70,8 +70,9 @@ def main():
             'test_same_name_multitype.py', 'test_p6_release.py',
             'test_buf_type.py', 'test_let_transform.py',
             'test_kernel.py', 'run_kernel.py', 'run_wasm.js',
+            'gen_icon_assets.py', 'test_icon_assets.py',
         ]
-        check('F05g README tools/ 列表覆盖全部 16 个脚本',
+        check('F05g README tools/ 列表覆盖全部 18 个脚本',
               all(n in readme for n in expected_tools),
               '缺:' + ','.join(n for n in expected_tools if n not in readme))
         check('F05h 11 套既有回归脚本都在',
@@ -149,11 +150,39 @@ def main():
                   all(('tools/' + n + '.py') in names for n in
                       ('test_foreign_pe', 'test_foreign_elf', 'test_same_name_multitype')), '')
             cli = zget('maz-cli-linux.zip', 'mazc')
-            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.0.3',
-                  cli[:4] == b'\x7fELF' and b'v1.0.3' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
+            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.0.4',
+                  cli[:4] == b'\x7fELF' and b'v1.0.4' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
+            # CLI 包的 mazc 必须是当前 mazc.c 编出的版本, 防止发布包悄悄降级
+            fresh = os.path.join(tmp, 'mazc_fresh')
+            cr = run([HOST_CC, '-o', fresh, os.path.join(ROOT, 'mazc.c'),
+                      '-std=c99', '-O2', '-D_GNU_SOURCE'], cwd=ROOT)
+            check('P6f2 CLI zip 的 mazc 与当前 mazc.c 重编结果逐字节一致',
+                  cr.returncode == 0 and os.path.exists(fresh)
+                  and cli == open(fresh, 'rb').read(),
+                  cr.stderr[-160:] if cr.returncode else '')
             notes = os.path.join(assets, 'release_notes.md')
-            check('P6g release_notes.md 已更新为 v1.0.3',
-                  os.path.exists(notes) and 'v1.0.3' in open(notes, encoding='utf-8').read(), '')
+            check('P6g release_notes.md 已更新为 v1.0.4',
+                  os.path.exists(notes) and 'v1.0.4' in open(notes, encoding='utf-8').read(), '')
+            # ---------- 图标素材在发布包内 ----------
+            icon_files = ('assets/maz-icon.svg', 'assets/maz-icon-light.svg',
+                          'assets/maz.ico', 'assets/maz-icon.rc',
+                          'assets/maz.desktop',
+                          'assets/hicolor/scalable/apps/maz.svg',
+                          'maz_icon_rgba.h')
+            for z in ('maz-linux.zip', 'maz-windows.zip'):
+                with zipfile.ZipFile(os.path.join(assets, z)) as f:
+                    names = set(f.namelist())
+                    got = {n: f.read(n) for n in icon_files if n in names}
+                check('P6h %s 带全部图标素材且与源码一致' % z,
+                      set(got) == set(icon_files)
+                      and all(got[n] == open(os.path.join(ROOT, n), 'rb').read()
+                              for n in icon_files), '缺:' + ','.join(set(icon_files) - set(got)))
+            exe = zget('maz-windows.zip', 'build/mazc_gui.exe')
+            check('P6i Windows exe 内含 .rsrc 图标资源',
+                  b'.rsrc' in exe and b'\x89PNG' in exe, '')
+            with zipfile.ZipFile(os.path.join(assets, 'maz-cli-linux.zip')) as f:
+                check('P6j CLI 包附一份 SVG 便于二次使用',
+                      'assets/maz-icon.svg' in f.namelist(), '')
 
         # ---------- 可选: 驱动全套回归 (F01) ----------
         if full:
@@ -167,7 +196,7 @@ def main():
                 good = r.returncode == 0 and ('全部通过' in res or '100% 重合' in res)
                 check('F01 ' + n, good, res)
                 if not good: fails.append(n)
-            check('F01 全套 11 套回归全绿', not fails, ','.join(fails))
+            check('F01 全套 %d 套回归全绿' % len(REGRESSION_SCRIPTS), not fails, ','.join(fails))
 
         print('-' * 98)
         print('结果:', '全部通过 —— P6 文档同步/错误收口/发布产物有回归覆盖' if ok else '有失败项')

@@ -4,7 +4,7 @@
 
 This project is **cross-platform**: on Windows you can build the graphical IDE `mazc_gui.exe` with **g++ (MinGW-w64) only** — no clang / CMake / vcpkg. GLFW and Dear ImGui sources are vendored under `deps/`, so no network access is needed. **Linux is the primary platform**; Windows is a secondary compatibility target.
 
-> Written against the current mainline source. v1.0.3 is the latest GitHub Release; the `buf(N)` and `let` transform commits, the bilingual docs and the SVG master visual after it are all merged into `master` and, by the project's convention, shipped with the source (remote push and the next Release assets happen separately).
+> Written against the current mainline source. **v1.0.4** is the latest GitHub Release; `buf(N)`, `let` transforms, the bilingual docs and icon integration are merged into `master` and shipped with the source.
 
 ## Contents
 
@@ -15,7 +15,8 @@ This project is **cross-platform**: on Windows you can build the graphical IDE `
 - [5. Windows Back-End Capabilities](#5-windows-back-end-capabilities)
 - [6. Changes Made for Windows Compatibility](#6-changes-made-for-windows-compatibility)
 - [7. Equivalence Verification](#7-equivalence-verification)
-- [8. Known Limitations](#8-known-limitations)
+- [8. Icon](#8-icon)
+- [9. Known Limitations](#9-known-limitations)
 
 ---
 
@@ -138,7 +139,18 @@ python3 tools/test_foreign_pe.py             # PE direct IAT relayout / real hel
 
 `tools/test_foreign_runtime.py` still has one SKIP: that is the **P2 C-fallback PE** (a MinGW-built `.exe` with CRT) which cannot run on Linux without wine. The direct PE spawn chain is fully covered dynamically by the full IAT stub — the two are different things.
 
-## 8. Known Limitations
+## 8. Icon
+
+Step 4 of `build_msys2.sh` uses `windres` to compile `assets/maz-icon.rc` into a COFF `.o` (`.rsrc` section) and links it into `mazc_gui.exe`; `assets/maz.ico` exports seven sizes (16/24/32/48/64/128/256) from the master `assets/maz-icon.svg`. For cross builds (producing the Windows archive on Linux with MinGW), point at the cross resource compiler:
+
+```bash
+WINDRES=x86_64-w64-mingw32-windres CC=x86_64-w64-mingw32-gcc \
+  CXX=x86_64-w64-mingw32-g++ bash build_msys2.sh
+```
+
+The window title-bar icon is set separately by `glfwSetWindowIcon` in `mazc_gui.cpp` from `maz_icon_rgba.h`, from the same source. For the geometry, `.desktop` / hicolor theme icon and the "output artifact icons are not maz's responsibility" boundary, see [README §22](README.en.md#22-icon-and-visual-identity).
+
+## 9. Known Limitations
 
 - **HTTPS / TLS on Windows**: MinGW-w64 usually lacks libcurl / OpenSSL dev packages, so the Windows runtime stubs `https_get` / `https_post` / TLS (returning empty values or errors); strings, lists, I/O, sockets and threads are fully functional. Linking automatically includes `ws2_32`. Linux keeps complete HTTPS / TLS support.
 - **IR / OBJ modes** depend on `clang` to assemble LLVM IR; without clang on Windows these modes are unavailable — use the primary direct mode or the C fallback. IR mode also supports neither `buf(N)` nor `let` transforms (handled by boundaries / `E1079`).

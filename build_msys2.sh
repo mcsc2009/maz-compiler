@@ -19,6 +19,8 @@ DEPS_DIR="$PROJECT_DIR/deps"
 CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
 AR="${AR:-ar}"
+# Windows 资源编译器; 交叉构建时可用 WINDRES=x86_64-w64-mingw32-windres 覆盖
+WINDRES="${WINDRES:-windres}"
 
 echo "=============================================="
 echo "  mazc GUI 编译器 — Windows 构建脚本 (MSYS2/MinGW)"
@@ -52,7 +54,7 @@ EOF
 # 1. 编译 GLFW (Win32 + WGL)
 # ============================================================
 echo ""
-echo "[1/4] 编译 GLFW 3.4 (Win32/WGL)..."
+echo "[1/6] 编译 GLFW 3.4 (Win32/WGL)..."
 
 GLFW_SOURCES=(
     context.c init.c input.c monitor.c platform.c vulkan.c window.c
@@ -80,7 +82,7 @@ echo "  GLFW 完成 -> $BUILD_DIR/libglfw3.a"
 # 2. 编译 Dear ImGui
 # ============================================================
 echo ""
-echo "[2/4] 编译 Dear ImGui..."
+echo "[2/6] 编译 Dear ImGui..."
 
 IMGUI_SOURCES=(imgui.cpp imgui_draw.cpp imgui_widgets.cpp imgui_tables.cpp imgui_demo.cpp
     backends/imgui_impl_glfw.cpp backends/imgui_impl_opengl3.cpp)
@@ -98,7 +100,7 @@ echo "  Dear ImGui 完成"
 # 3. 编译 mazc 编译器后端（作为库）
 # ============================================================
 echo ""
-echo "[3/4] 编译 mazc 编译器后端..."
+echo "[3/6] 编译 mazc 编译器后端..."
 # 源码更新时必须重编（否则陈旧的 mazc.o 会让新后端/修复进不了二进制）
 if [ ! -f "$BUILD_DIR/mazc.o" ] || [ "$PROJECT_DIR/mazc.c" -nt "$BUILD_DIR/mazc.o" ] || \
    [ "$PROJECT_DIR/maz_native.h" -nt "$BUILD_DIR/mazc.o" ] || \
@@ -117,7 +119,7 @@ echo "  mazc 完成"
 #      Windows 下 HTTPS/TLS 自动用桩实现，无需 libcurl/OpenSSL）
 # ============================================================
 echo ""
-echo "[3b/5] 预编译运行时库 libmaz.a..."
+echo "[3b/6] 预编译运行时库 libmaz.a..."
 "$CC" -c "$PROJECT_DIR/maz_runtime.c" -o "$BUILD_DIR/maz_runtime.o" -std=c99 -O2
 "$AR" rcs "$BUILD_DIR/libmaz.a" "$BUILD_DIR/maz_runtime.o"
 rm -f "$BUILD_DIR/maz_runtime.o"
@@ -130,7 +132,13 @@ echo "  libmaz.a + maz_runtime.h/c 已放到 $BUILD_DIR/"
 # 4. 链接 mazc_gui.exe
 # ============================================================
 echo ""
-echo "[4/5] 链接 mazc_gui.exe..."
+echo "[4/6] 编译 Windows 图标资源 (.rc -> COFF .o)..."
+"$WINDRES" -i "$PROJECT_DIR/assets/maz-icon.rc" \
+    -o "$BUILD_DIR/maz_icon_res.o" -I "$PROJECT_DIR/assets"
+echo "  资源完成 -> $BUILD_DIR/maz_icon_res.o (.rsrc)"
+
+echo ""
+echo "[5/6] 链接 mazc_gui.exe..."
 
 IMGUI_OBJS=""
 for src in "${IMGUI_SOURCES[@]}"; do
@@ -140,6 +148,7 @@ done
 "$CXX" -o "$BUILD_DIR/mazc_gui.exe" \
     "$PROJECT_DIR/mazc_gui.cpp" \
     "$BUILD_DIR/mazc.o" \
+    "$BUILD_DIR/maz_icon_res.o" \
     $IMGUI_OBJS \
     "$BUILD_DIR/libglfw3.a" \
     -I"$IMGUI_DIR" -I"$IMGUI_DIR/backends" \
@@ -153,6 +162,7 @@ echo "=============================================="
 echo "  构建成功！"
 echo "  可执行文件: $BUILD_DIR/mazc_gui.exe"
 echo "  运行方式:   双击该 exe，或在终端执行 ./build/mazc_gui.exe"
+echo "  图标: assets/maz-icon.svg 为单源主视觉, exe 图标由 windres 编入 .rsrc。"
 echo "  注意: 请保持 libmaz.a / maz_runtime.h / maz_cn.ttf 与 exe 同目录，"
 echo "        否则 GUI 内编译 maz 程序或中文显示会失败。"
 echo "=============================================="

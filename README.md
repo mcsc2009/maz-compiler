@@ -1,10 +1,17 @@
 # maz — 带图形界面的跨平台编译型语言
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/maz-icon-light.svg">
+    <img src="assets/maz-icon.svg" width="128" height="128" alt="maz">
+  </picture>
+</p>
+
 [English version](README.en.md) · [语言语法参考](docs/LANGUAGE.md) · [Language Reference](docs/LANGUAGE.en.md) · [Windows 构建说明](README_Windows.md) · [Windows Build Notes](README_Windows.en.md)
 
 **maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui + GLFW 编写的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析、作用域检查与类型推断；**主力后端是零依赖直译后端**，可直接生成 Linux ELF、Windows PE（`.exe`）与 WebAssembly（`.wasm`），生成过程不需要 gcc / clang / LLVM 参与；LLVM IR、目标文件与 C 代码转译作为备选路径保留。项目使用 **Apache-2.0** 许可，以 **Linux 为主要目标平台**、Windows 为次要兼容平台。
 
-> 本文按当前主线源码编写。**v1.0.3**（`4a1d32f`）是最新 GitHub Release；其后的 `buf(N)` 类型、`let` 变量变换与中英双文文档 / SVG 主视觉均已合入 `master`，按项目口径随源码发布（远端推送与下一个 Release 资产另行进行）。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
+> 本文按当前主线源码编写。**v1.0.4** 是最新 GitHub Release；`buf(N)` 类型、`let` 变量变换、中英双文文档与图标接入均已合入 `master` 并随源码发布。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
 
 ---
 
@@ -31,6 +38,7 @@
 - [19. 迷你内核（freestanding）](#19-迷你内核freestanding)
 - [20. 版本历史](#20-版本历史)
 - [21. 已知限制](#21-已知限制)
+- [22. 图标与视觉识别](#22-图标与视觉识别)
 - [许可](#许可)
 
 ---
@@ -296,10 +304,12 @@ maz/
 ├── maz_runtime.c / .h          类型化运行时库 (C 回退路径)
 ├── maz_portable.h              跨平台兼容层
 ├── mazc_gui.cpp / mazc_gui_api.h   图形界面 IDE (GLFW + Dear ImGui)
+├── maz_icon_rgba.h             窗口图标 64x64 RGBA 数组 (由 SVG 生成)
 ├── build.sh / build_linux.sh   Linux 一键构建
 ├── build_msys2.sh / build_windows.bat  Windows 一键构建
 ├── setup_headers.sh            运行时头文件安装脚本
 ├── deps/glfw/ deps/imgui/      内置依赖源码
+├── assets/                    图标主视觉单源与各派生 (见 §22)
 ├── docs/LANGUAGE.md            语言语法参考 (中文)
 ├── docs/LANGUAGE.en.md         语言语法参考 (English)
 ├── examples/kernel.txt         迷你内核 (freestanding 能力验证)
@@ -314,7 +324,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **14 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **15 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -332,8 +342,9 @@ maz/
 | `test_no_suffix_magic.py` | 输入不限后缀与魔数、目标文件嗅探 |
 | `test_kernel.py` | 内核能力自包含回归（编译 + Unicorn 模拟 + WASM） |
 | `compare_win_io.py` | 零 Wine 的直译 PE 与 C 回退等价确认（三段证据链） |
+| `test_icon_assets.py` | 图标单源 / 派生一致性 / `.rsrc` 与窗口图标接入（见 §22） |
 
-辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）。
+辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
 ### Windows I/O 等价性验证（零 Wine）
 
@@ -473,6 +484,7 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 | **已发布** | `6f03240` | 移除 `docx` 别名，新增 `buf(N)` 固定长度内联字符缓冲区 |
 | **已发布** | `ac19dbc` | §8 `let` 变量变换与舍入策略（四路径同等实现） |
 | **已发布** | `ac97374` | 中英双文重写 README / LANGUAGE / Windows 说明，落 SVG 单源主视觉 |
+| v1.0.4 | `master` | 图标全层接入（`.rc`/`.ico`/GLFW 窗口图标/`.desktop`/README 顶图）与 GUI 重建 |
 
 ---
 
@@ -487,6 +499,53 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 - C 工具链调用失败时 `mazc` 返回非 0（`system()` 的 wait status 已归一化），CI / 脚本可直接用退出码判错。
 - 内核里逐字符遍历字符串请用 `*(u8)(p)` 按字节解引用（IR 路径的 `char` 值语义为 32 位，直接 `*p` 会按 4 字节读取）。
 - `tools/test_foreign_runtime.py` 仍有一条 SKIP：那是 **P2 的 C 回退 PE**（MinGW 编译带 CRT 的 `.exe`）在 Linux 无 wine 跑不了；PE 直译 spawn 全链路已由全 IAT 桩动态覆盖。
+
+---
+
+## 22. 图标与视觉识别
+
+`assets/maz-icon.svg` 是**唯一的主视觉单源**（单色描边、`fill:none`、无任何文字与字形）：
+
+| 规格 | 定值 |
+|------|------|
+| 外框 | 正六边形，尖顶朝上（外接半径 44，中心 50,50） |
+| 选点 | 交替三顶点，三条径向辐条互成 120°（一条垂直向上、两条斜向下） |
+| 内环 | 同心圆环（外缘 28 / 中线 25 / 内缘 22），环心**空心、不接文字** |
+| 辐条 | 从顶点沿半径向内，**严格止于环外缘**；其延长线交于环心 |
+| 线宽 | 六边形 = 环带 = 辐条 = 6，同一个 `stroke-width` |
+| 顶点 | `stroke-linejoin="miter"`，**无圆角**；`stroke-linecap="butt"` |
+| 颜色 | 主文件 `currentColor` + `prefers-color-scheme` 自适应；`maz-icon-light.svg` 为固定浅色反色版 |
+
+几何只讲一件事：三个方向指向一个**空原点**。三个空着的顶点不是缺，是节奏（6 重对称降到 3 重，图形有了朝向）。
+
+### 单源与派生
+
+| 文件 | 角色 |
+|------|------|
+| `assets/maz-icon.svg` | 主视觉单源（唯一需要设计的图） |
+| `assets/maz-icon-light.svg` | 固定浅色反色版，结构逐字相同，仅描边色不同 |
+| `assets/maz.ico` | 多尺寸 Windows 图标（16/24/32/48/64/128/256，PNG 压缩条目） |
+| `assets/maz-icon.rc` | Windows 资源脚本，`IDI_ICON1 ICON "maz.ico"` |
+| `assets/maz.desktop` | Linux 桌面入口（`Icon=maz`） |
+| `assets/hicolor/scalable/apps/maz.svg` | hicolor 主题图标，主 SVG 副本 |
+| `maz_icon_rgba.h` | 64×64 RGBA 数组，供 `glfwSetWindowIcon` 使用，**不引入 PNG 解码依赖** |
+| `tools/gen_icon_assets.py` | 由主 SVG 重新生成以上全部派生（需 `rsvg-convert` + Pillow） |
+
+改主视觉后执行 `python3 tools/gen_icon_assets.py`，再跑 `python3 tools/test_icon_assets.py` 核对结构一致性；`test_p6_release.py` 另有发布包内素材的断言。
+
+### 接入的各层
+
+1. **`mazc_gui.exe` 图标**：`build_msys2.sh` 用 `windres` 把 `.rc` 编成 COFF `.o`（`.rsrc` 段）链进 exe；交叉构建时用 `WINDRES=x86_64-w64-mingw32-windres bash build_msys2.sh` 指定资源编译器。
+2. **GLFW 运行时窗口图标**：`mazc_gui.cpp` 在 `glfwCreateWindow` 后调 `glfwSetWindowIcon`，像素来自 `maz_icon_rgba.h`；Linux 任务栏与 Windows 标题栏共用这一份。
+3. **Linux 桌面入口**：把 `maz.desktop` 装到 `~/.local/share/applications/`、`hicolor/scalable/apps/maz.svg` 装到 `~/.local/share/icons/hicolor/scalable/apps/maz.svg`（或对应的系统级目录），`Exec` 按需改成 `mazc_gui` 的实际路径。
+4. **仓库门面**：本页顶部 `<picture>` 顶图（深主题自动切反色版）与 GitHub social preview 均从同一份 SVG 导出，不再绘制第二套图形。
+5. **发布包**：Windows 包含 `.ico` / `.rc` / SVG / `.desktop`，Linux 包含 SVG 与 `.desktop`，CLI 包附一份 SVG 便于二次使用。
+
+### 范围边界
+
+图标接入**只覆盖 maz 编译器本体与仓库门面**。**maz 编译出来的产物（原生 ELF / PE / WASM、GUI 内编译生成的 exe）自身的图标不由 maz 负责**——直译 PE 由 `maz_native.h` 手工构造，没有资源段，也不打算为产物加 `.rsrc`。产物图标归产物作者或宿主环境处理。
+
+SVG 单源把「小尺寸糊成一坨」整类问题删掉了：无需备 16/24/32 简化稿、无需管字距、无需为反色另存一份图形。`.ico` 的多尺寸只是**导出档**，不是另一版设计。
 
 ---
 

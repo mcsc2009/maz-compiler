@@ -1,0 +1,4 @@
+/* mazc_gui.exe 的 Windows 资源脚本
+ * 由 build_msys2.sh 用 windres 编译成 COFF .o 再链进 exe。
+ * 图标位图来自 assets/maz.ico（assets/maz-icon.svg 的多尺寸导出）。 */
+IDI_ICON1 ICON "maz.ico"

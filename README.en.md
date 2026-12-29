@@ -1,10 +1,17 @@
 # maz — A Cross-Platform Compiled Language with a Graphical IDE
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/maz-icon-light.svg">
+    <img src="assets/maz-icon.svg" width="128" height="128" alt="maz">
+  </picture>
+</p>
+
 [中文版](README.md) · [Language Reference (中文)](docs/LANGUAGE.md) · [Language Reference (English)](docs/LANGUAGE.en.md) · [Windows Build Notes (中文)](README_Windows.md) · [Windows Build Notes (English)](README_Windows.en.md)
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current mainline source. **v1.0.3** (`4a1d32f`) is the latest GitHub Release; the `buf(N)` type, `let` variable transforms and the bilingual docs / SVG master visual after it are all merged into `master` and, by the project's convention, shipped with the source (remote push and the next Release assets happen separately). The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **v1.0.4** is the latest GitHub Release; the `buf(N)` type, `let` variable transforms, the bilingual docs and icon integration are all merged into `master` and shipped with the source. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -31,6 +38,7 @@
 - [19. Mini Kernel (freestanding)](#19-mini-kernel-freestanding)
 - [20. Version History](#20-version-history)
 - [21. Known Limitations](#21-known-limitations)
+- [22. Icon and Visual Identity](#22-icon-and-visual-identity)
 - [License](#license)
 
 ---
@@ -296,10 +304,12 @@ maz/
 ├── maz_runtime.c / .h          Typed runtime library (C fallback path)
 ├── maz_portable.h              Cross-platform compatibility layer
 ├── mazc_gui.cpp / mazc_gui_api.h   Graphical IDE (GLFW + Dear ImGui)
+├── maz_icon_rgba.h             64x64 RGBA window-icon array (generated from the SVG)
 ├── build.sh / build_linux.sh  Linux one-shot builds
 ├── build_msys2.sh / build_windows.bat  Windows one-shot builds
 ├── setup_headers.sh            Runtime header installation script
 ├── deps/glfw/ deps/imgui/      Vendored dependency sources
+├── assets/                    Icon master and all derivatives (see §22)
 ├── docs/LANGUAGE.md            Language reference (Chinese)
 ├── docs/LANGUAGE.en.md         Language reference (English)
 ├── examples/kernel.txt         Mini kernel (freestanding capability check)
@@ -314,7 +324,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **14 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **15 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -332,8 +342,9 @@ The repository ships **14 self-contained regression suites** (they build `mazc` 
 | `test_no_suffix_magic.py` | Extension/magic-free input, object-file sniffing |
 | `test_kernel.py` | Self-contained kernel capability regression (compile + Unicorn emulation + WASM) |
 | `compare_win_io.py` | Wine-free equivalence check between direct PE and C fallback (three evidence chains) |
+| `test_icon_assets.py` | Icon single-source / derivative consistency / `.rsrc` and window-icon wiring (see §22) |
 
-Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port).
+Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 
 ### Windows I/O equivalence verification (no Wine)
 
@@ -470,6 +481,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.1 | `ab4eede` | A/B class checklist fixes, build artifacts |
 | v1.0.2 | `42a4e47` | P0.5 unified I/O, P1 front end, P2 runtime core, P3 PE IAT extension, P4 ELF syscalls, P5 same-name multi-type, P6 docs/regression/release |
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
+| v1.0.4 | `master` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
@@ -487,6 +499,53 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 - When the C toolchain invocation fails, `mazc` returns non-zero (the `system()` wait status is normalized), so CI/scripts can rely on the exit code.
 - When iterating a string character by character in the kernel, use `*(u8)(p)`; on the IR path a `char` value is 32-bit, so plain `*p` reads 4 bytes.
 - `tools/test_foreign_runtime.py` still has one SKIP: that is the **P2 C-fallback PE** (a MinGW-built `.exe` with CRT) which cannot run on Linux without wine. The direct PE spawn chain is fully covered dynamically by the full IAT stub.
+
+---
+
+## 22. Icon and Visual Identity
+
+`assets/maz-icon.svg` is the **single-source master** (single-color stroke, `fill:none`, no text or glyphs of any kind):
+
+| Parameter | Value |
+|-----------|-------|
+| Outer frame | Regular hexagon, point up (circumradius 44, center 50,50) |
+| Selected vertices | Three alternating vertices; radial spokes 120° apart (one straight up, two down-outward) |
+| Inner ring | Concentric annulus (outer 28 / midline 25 / inner 22), **empty hub, no text** |
+| Spokes | From vertices along the radius, **stopping exactly at the ring's outer edge**; their extensions meet at the ring center |
+| Stroke width | Hexagon = ring band = spokes = 6, one shared `stroke-width` |
+| Vertices | `stroke-linejoin="miter"`, **no rounded corners**; `stroke-linecap="butt"` |
+| Color | Master uses `currentColor` + `prefers-color-scheme`; `maz-icon-light.svg` is the fixed light inverse |
+
+The geometry says exactly one thing: three directions pointing at an **empty origin**. The three unused vertices are not missing — they are the rhythm (6-fold symmetry reduced to 3-fold, giving the figure an orientation).
+
+### Single source and derivatives
+
+| File | Role |
+|------|------|
+| `assets/maz-icon.svg` | Master visual (the only design artefact) |
+| `assets/maz-icon-light.svg` | Fixed light inverse; geometry identical word for word, stroke color only |
+| `assets/maz.ico` | Multi-size Windows icon (16/24/32/48/64/128/256, PNG-compressed entries) |
+| `assets/maz-icon.rc` | Windows resource script, `IDI_ICON1 ICON "maz.ico"` |
+| `assets/maz.desktop` | Linux desktop entry (`Icon=maz`) |
+| `assets/hicolor/scalable/apps/maz.svg` | hicolor theme icon, a copy of the master |
+| `maz_icon_rgba.h` | 64×64 RGBA array for `glfwSetWindowIcon`, **no PNG decoder dependency** |
+| `tools/gen_icon_assets.py` | Regenerates all derivatives from the master (needs `rsvg-convert` + Pillow) |
+
+After changing the master, run `python3 tools/gen_icon_assets.py`, then `python3 tools/test_icon_assets.py` to verify structural consistency; `test_p6_release.py` also asserts the assets inside the release archives.
+
+### Integration layers
+
+1. **`mazc_gui.exe` icon**: `build_msys2.sh` compiles the `.rc` into a COFF `.o` (`.rsrc` section) with `windres` and links it into the exe. For cross builds use `WINDRES=x86_64-w64-mingw32-windres bash build_msys2.sh`.
+2. **GLFW runtime window icon**: `mazc_gui.cpp` calls `glfwSetWindowIcon` right after `glfwCreateWindow`, with pixels from `maz_icon_rgba.h`. Linux taskbars and Windows title bars share this one array.
+3. **Linux desktop entry**: install `maz.desktop` into `~/.local/share/applications/` and `hicolor/scalable/apps/maz.svg` into `~/.local/share/icons/hicolor/scalable/apps/maz.svg` (or the system-wide equivalents); adjust `Exec` to the actual `mazc_gui` path.
+4. **Repository facade**: the `<picture>` header on this page (auto-switching to the inverse under dark mode) and the GitHub social preview both derive from the same SVG — no second drawing.
+5. **Release archives**: the Windows archive carries `.ico` / `.rc` / SVG / `.desktop`, Linux carries SVG and `.desktop`, and the CLI archive includes one SVG for reuse.
+
+### Scope
+
+Icon integration covers **only the maz compiler itself and the repository facade**. **Icons of artifacts produced by maz (native ELF / PE / WASM, and exe files compiled inside the GUI) are not maz's responsibility** — direct PE is hand-built by `maz_native.h` with no resource section, and none will be added for output artifacts. Those belong to the artifact's author or host environment.
+
+A single SVG master removes the whole "melts into a blob at small sizes" problem class: no 16/24/32 simplified variant, no letter-spacing worries, no separate drawing for the inverse. The `.ico` sizes are **export targets**, not another design.
 
 ---
 
