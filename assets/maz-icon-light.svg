@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="maz">
+  <!-- maz 编译器 / 仓库主视觉 · 反色版 (深底用)
+       与 maz-icon.svg 结构逐字相同, 仅把描边色固定为浅色 #edeff3;
+       主文件用 currentColor + prefers-color-scheme 自适应, 本版供需要
+       固定浅色的场合 (GitHub social preview 深底、.ico 导出、IDE 深主题)。 -->
+  <g fill="none" stroke="#edeff3" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter">
+    <polygon points="50.0000,6.0000 88.1051,28.0000 88.1051,72.0000 50.0000,94.0000 11.8949,72.0000 11.8949,28.0000"/>
+    <circle cx="50" cy="50" r="25"/>
+    <line x1="50.0000" y1="6.0000" x2="50.0000" y2="22.0000"/>
+    <line x1="88.1051" y1="72.0000" x2="74.2487" y2="64.0000"/>
+    <line x1="11.8949" y1="72.0000" x2="25.7513" y2="64.0000"/>
+  </g>
+</svg>

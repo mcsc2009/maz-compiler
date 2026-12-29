@@ -161,9 +161,11 @@ def main():
         check('C01 源码与头文件无 TYPE_DOCX / TOK_DOCX',
               'TYPE_DOCX' not in mc and 'TOK_DOCX' not in mc
               and 'TYPE_DOCX' not in nh and 'TOK_DOCX' not in nh, '')
-        check('C02 文档类型表/类型列表无 docx 项 (仅保留一句迁移说明)',
+        check('C02 文档类型表/类型列表无 docx 项 (仅保留迁移说明)',
               '| `docx` |' not in lang and '`txt` `docx`' not in readme
-              and lang.lower().count('docx') == 1 and 'docx' not in readme.lower(), '')
+              and '| `int` | 32 位有符号整数' in lang
+              and all(any(k in l for k in ('已移除', '已废弃', '退役', '移除', '旧版', '未发布'))
+                      for l in (lang + readme).splitlines() if 'docx' in l.lower()), '')
         check('C03 TYPE_BUF / TOK_BUF / buf_len 三处齐备',
               'TYPE_BUF' in mc and 'TOK_BUF' in mc and 'buf_len' in mc
               and 'TYPE_BUF' in nh and 'buf_len' in nh, '')
@@ -173,7 +175,7 @@ def main():
         check('C05 I/O 类型关键字含 TOK_BUF, io_peek_var_suffix 可用',
               'case TOK_TXT: case TOK_BOX: case TOK_BUF:' in mc, '')
         check('C06 文档写明 buf 语义与边界',
-              '## 字符缓冲区 buf(N)' in lang and '`buf(N)` 字符缓冲区' in readme
+              '字符缓冲区 buf(N)' in lang and '`buf(N)` 字符缓冲区' in readme
               and 'E1083' in lang and 'E1084' in lang, '')
 
         # ---------- D. IR 模式边界 (如实标注, 不假装支持) ----------

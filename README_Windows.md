@@ -1,10 +1,27 @@
 # maz 编译器 IDE — Windows 构建说明
 
-本项目已改造为 **跨平台**，可在 Windows 上仅用 **g++（MinGW-w64）** 编译出图形界面 `mazc_gui.exe`，无需 clang / CMake / vcpkg，GLFW 与 Dear ImGui 源码已内置于 `deps/`，无需联网。
+[English version](README_Windows.en.md) · [项目说明](README.md) · [Project README (English)](README.en.md) · [语言语法参考](docs/LANGUAGE.md)
 
-## 一、准备工具链（一次性）
+本项目已改造为**跨平台**，可在 Windows 上仅用 **g++（MinGW-w64）** 编译出图形界面 `mazc_gui.exe`，无需 clang / CMake / vcpkg；GLFW 与 Dear ImGui 源码内置于 `deps/`，无需联网。项目以 **Linux 为主要平台**，Windows 为次要兼容平台。
 
-推荐安装 **MSYS2**（ https://www.msys2.org/ ），安装后在 **UCRT64** 终端执行：
+> 本文按当前仓库源码状态编写。最新 Release 为 v1.0.3；其后 `buf(N)` 与 `let` 变换两个提交已在本地 `master`，尚未发布。
+
+## 目录
+
+- [1. 准备工具链](#1-准备工具链)
+- [2. 一键构建](#2-一键构建)
+- [3. 运行与配套文件](#3-运行与配套文件)
+- [4. 命令行编译器](#4-命令行编译器)
+- [5. Windows 平台后端能力](#5-windows-平台后端能力)
+- [6. 为 Windows 兼容所做的改动](#6-为-windows-兼容所做的改动)
+- [7. 等价性验证](#7-等价性验证)
+- [8. 已知限制](#8-已知限制)
+
+---
+
+## 1. 准备工具链（一次性）
+
+推荐安装 **MSYS2**（https://www.msys2.org/），安装后在 **UCRT64** 终端执行：
 
 ```bash
 pacman -S mingw-w64-ucrt-x86_64-gcc
@@ -12,7 +29,7 @@ pacman -S mingw-w64-ucrt-x86_64-gcc
 
 这会提供 `gcc` / `g++` / `ar`。
 
-## 二、一键构建
+## 2. 一键构建
 
 ### 方式 A：双击批处理（最简单）
 
@@ -39,7 +56,11 @@ bash build_msys2.sh
 CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 ```
 
-## 三、运行
+### 使用 Release 预编译包（无需构建）
+
+`maz-windows.zip` 已包含重新构建的 `build/mazc_gui.exe` 与同目录配套文件，解压后双击即可运行；包内还带 `build_msys2.sh` / `build_windows.bat` 与完整源码，便于二次构建。
+
+## 3. 运行与配套文件
 
 ```bash
 ./build/mazc_gui.exe
@@ -55,7 +76,41 @@ CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 >
 > 程序会自动从 exe 所在目录查找以上文件。
 
-## 四、本次为 Windows 兼容所做的改动
+## 4. 命令行编译器
+
+单独编译编译器本体（Windows 下由 MinGW 提供 gcc）：
+
+```bash
+gcc -o mazc.exe mazc.c -std=c99 -O2 -D_GNU_SOURCE
+```
+
+常用选项：
+
+```bash
+mazc.exe input.txt -o output.exe      # 默认直译后端；指定 .exe 或 --target windows-x86_64 出原生 PE
+mazc.exe --target windows-x86_64 input.txt -o output.exe
+mazc.exe --force-c input.txt -o output.exe    # 强制 C 工具链回退
+mazc.exe --allow-runtime input.txt -o output.exe  # 放行外部运行时编排 (spawn)
+mazc.exe --trust-me input.txt -o output.exe       # 信任程序员模式
+mazc.exe --help
+```
+
+`--allow-runtime` 与 `--trust-me` 是两道不同的闸：外部运行时编排（`set` / `let ... run`）必须显式加前者，后者不能替代（报 `E1077`）。
+
+## 5. Windows 平台后端能力
+
+Windows 产物有两条路径，行为不同但语义一致：
+
+| 路径 | 依赖 | 说明 |
+|------|------|------|
+| **PE 直译（主力）** | 无 | `maz_native.h` 直接发射 x86-64 机器码构造 PE32+；代码段 RVA `0x1400` 起；IAT 扩到 15 项 kernel32 导入（`CreatePipe` / `CreateProcessA` / `PeekNamedPipe` / `WaitForSingleObject` / `GetExitCodeProcess` / `TerminateProcess` / `GetTickCount` 等）；零 CRT |
+| **C 回退（备选）** | MinGW gcc + `libmaz.a` | 生成 C 后编译链接；IDE 内编译走此路径；遇到直译后端不支持的构造自动 `E2001` 回退 |
+
+PE 直译原生支持的能力：基础运算与控制流、六类 I/O 统一语法（含 `writefile` 长链「链首截断 + 逐项追加」）、`buf(N)`、`let` 变换与自定义进位、同名多类型复合键、指针与结构体、**外部运行时编排 spawn 全链路**（`mh_foreign_exec` 用 `CreatePipe`×3 + `CreateProcessA` + `PeekNamedPipe`/`ReadFile` + 30 秒超时 + 退出码归一化）。
+
+Win64 调用栈对齐：函数体起始 `rsp ≡ 8 (mod 16)`，`ng_call_pad` 在 `push_depth` 为**偶数**时补 8 字节，保证调用 Win32 API 前 16 字节对齐；`tools/test_foreign_pe.py` 用全 IAT 桩在 Linux 上动态验证了该路径。
+
+## 6. 为 Windows 兼容所做的改动
 
 | 文件 | 改动 |
 |------|------|
@@ -69,8 +124,25 @@ CC=gcc CXX=g++ AR=ar bash build_msys2.sh
 
 原有的 `build.sh` / `setup_headers.sh`（Linux 构建）保留，Linux 下仍可使用。
 
-## 五、已知限制
+## 7. 等价性验证
 
-- **Windows 下 HTTPS / TLS**：MinGW-w64 通常不带 libcurl / OpenSSL 开发库，因此 Windows 版运行时库对 `https_get` / `https_post` / TLS 系列采用桩实现（返回空值或错误）；字符串、列表、I/O、socket 网络、线程等功能完整可用。链接已自动带上 `ws2_32`，无需手动安装开发库。Linux 版保留完整 HTTPS / TLS。
-- **IR / OBJ 编译模式**依赖 `clang` 编译 LLVM IR；Windows 若未安装 clang，这两种模式不可用，请使用默认的 EXE（C 代码）模式。EXE 模式只需 PATH 中有 `gcc`（MSYS2 UCRT64 自带）。
+Windows 真机可直接用本机 gcc 交叉验证；Linux 上装 `x86_64-w64-mingw32-gcc` 后也能做「零 Wine」确认：
+
+```bash
+python3 tools/compare_win_io.py              # 零 Wine 等价确认（默认）
+python3 tools/compare_win_io.py --with-wine  # 可选：装了 Wine 时追加实测两份 .exe
+python3 tools/test_foreign_pe.py             # PE 直译 IAT 重布局/helper 实跑/spawn 全 IAT 桩动态执行
+```
+
+`compare_win_io.py` 的三段证据链：同源码直译 ELF 与 C 回退 ELF 真跑比对；直译 ELF 与直译 PE 数据段逐字节一致；直译 PE 的 Win32 I/O 导入齐备且 15 项 IAT 重布局核对通过。
+
+`tools/test_foreign_runtime.py` 里仍有一条 SKIP：那是 **P2 的 C 回退 PE**（MinGW 编译带 CRT 的 `.exe`）在 Linux 无 wine 跑不了；PE 直译 spawn 全链路已由全 IAT 桩动态覆盖，两条不是一回事。
+
+## 8. 已知限制
+
+- **Windows 下 HTTPS / TLS**：MinGW-w64 通常不带 libcurl / OpenSSL 开发库，因此 Windows 版运行时库对 `https_get` / `https_post` / TLS 系列采用桩实现（返回空值或错误）；字符串、列表、I/O、socket 网络、线程等功能完整可用。链接已自动带上 `ws2_32`。Linux 版保留完整 HTTPS / TLS。
+- **IR / OBJ 编译模式**依赖 `clang` 编译 LLVM IR；Windows 若未安装 clang，这两种模式不可用，请使用默认的主力模式或 C 回退。IR 模式也不支持 `buf(N)` 与 `let` 变换（分别按边界处理、报 `E1079`）。
+- **GUI 内编译**走 C 回退模式且没有 `--allow-runtime` 开关：外部运行时编排样例请用命令行编译器显式加 `--allow-runtime`。
+- **路径按运行目标机解释**：`set` 里的解释器路径与 `let ... run` 里的脚本路径按 Windows 文件系统解释，编译器不做跨平台路径改写。跨机器部署请用 `name(txt)` 变量形式让用户在运行期输入。
+- **WASM 明确排除外部运行时编排**：spawn 进程沙箱装不下，`--target wasm` 专属拒绝；其余能力 WASM 同等实现。
 - 交叉编译验证环境：Ubuntu 22.04 + `x86_64-w64-mingw32-*` 13.2，已成功产出 PE32+ 的 `mazc_gui.exe`。

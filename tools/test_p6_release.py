@@ -42,7 +42,7 @@ def main():
 
         # ---------- F05 文档同步 ----------
         check('F05a LANGUAGE 关键字一览把 set/let/run 标为已实现',
-              '| 外部运行时编排 | `set` `let` `run` |' in lang, '')
+              '外部运行时编排 / 变换' in lang and '`set` `let` `run`' in lang, '')
         check('F05b keyword 状态逐项复核 (generic/live/die/-set 前缀族)',
               '逐项复核结论' in lang and '`live` / `die` | **已实现**' in lang
               and '`generic` | 规划中' in lang
@@ -52,26 +52,28 @@ def main():
               and '方向严格' in lang and '链可以很长' in lang
               and '`next` 是唯一例外' in lang, '')
         check('F05d 外部运行时语法节 + 换行分隔协议 + 子进程契约',
-              '## 外部运行时编排' in lang and '一行一值' in lang
+              '## 12. 外部运行时编排' in lang and '一行一值' in lang
               and '行尾兼容 `\\r\\n`' in lang and '空行忽略但不占值' in lang
               and '先全写再全读' in lang and '子进程契约' in lang, '')
         check('F05e README 直译后端边界表三行齐备',
               '| `set` / `let ... run` 外部运行时编排 |' in readme
-              and '同名多类型变量 | **原生支持**（P5' in readme
-              and '代码超过代码段物理上限（ELF 0x3F00 / PE 0x2C00）' in readme, '')
+              and '同名多类型' in readme and '**原生支持**（局部变量表' in readme
+              and '代码超过代码段物理上限' in readme
+              and '0x3F00' in readme and '0x2C00' in readme, '')
         check('F05f README 写明 --allow-runtime 信任模型',
-              '--allow-runtime 显式放行' in readme or
-              ('--allow-runtime' in readme and '--trust-me` 不替代' in readme), '')
+              '--allow-runtime' in readme and '不能替代' in readme
+              and 'E1077' in readme, '')
         expected_tools = [
             'compare_win_io.py', 'test_bugfix_regression.py', 'test_no_suffix_magic.py',
             'test_trust_me.py', 'test_io_unified.py', 'test_runtime_frontend.py',
             'test_foreign_runtime.py', 'test_foreign_pe.py', 'test_foreign_elf.py',
             'test_same_name_multitype.py', 'test_p6_release.py',
+            'test_buf_type.py', 'test_let_transform.py',
             'test_kernel.py', 'run_kernel.py', 'run_wasm.js',
         ]
-        check('F05g README tools/ 列表覆盖全部 14 个脚本',
-              all(('tools/' + n) in readme for n in expected_tools),
-              '缺:' + ','.join(n for n in expected_tools if ('tools/' + n) not in readme))
+        check('F05g README tools/ 列表覆盖全部 16 个脚本',
+              all(n in readme for n in expected_tools),
+              '缺:' + ','.join(n for n in expected_tools if n not in readme))
         check('F05h 11 套既有回归脚本都在',
               all(os.path.exists(os.path.join(ROOT, 'tools', n + '.py'))
                   for n in REGRESSION_SCRIPTS), '')

@@ -1,0 +1,494 @@
+# maz — A Cross-Platform Compiled Language with a Graphical IDE
+
+[中文版](README.md) · [Language Reference (中文)](docs/LANGUAGE.md) · [Language Reference (English)](docs/LANGUAGE.en.md) · [Windows Build Notes (中文)](README_Windows.md) · [Windows Build Notes (English)](README_Windows.en.md)
+
+**maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
+
+> This document describes the current state of the repository source. The latest release is **v1.0.3** (`4a1d32f`); two later commits on local `master` (the `buf(N)` type and `let` variable transforms) are not yet released. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+
+---
+
+## Contents
+
+- [1. Overview](#1-overview)
+- [2. Compiler Pipeline and Architecture](#2-compiler-pipeline-and-architecture)
+- [3. Back-End Matrix](#3-back-end-matrix)
+- [4. Direct Back-End Capabilities](#4-direct-back-end-capabilities)
+- [5. Direct Back-End Boundaries](#5-direct-back-end-boundaries)
+- [6. Getting Started](#6-getting-started)
+- [7. Command-Line Options](#7-command-line-options)
+- [8. Language at a Glance](#8-language-at-a-glance)
+- [9. Diagnostics](#9-diagnostics)
+- [10. Repository Layout](#10-repository-layout)
+- [11. Regression and Verification](#11-regression-and-verification)
+- [12. Rebuilding Embedded Helper Machine Code](#12-rebuilding-embedded-helper-machine-code)
+- [13. Semantic Equivalence Rules](#13-semantic-equivalence-rules)
+- [14. Optimization Levels](#14-optimization-levels)
+- [15. Win64 Stack Alignment](#15-win64-stack-alignment)
+- [16. Graphical IDE](#16-graphical-ide)
+- [17. Source File Conventions](#17-source-file-conventions)
+- [18. Trust-the-Programmer Switch](#18-trust-the-programmer-switch)
+- [19. Mini Kernel (freestanding)](#19-mini-kernel-freestanding)
+- [20. Version History](#20-version-history)
+- [21. Known Limitations](#21-known-limitations)
+- [License](#license)
+
+---
+
+## 1. Overview
+
+| Item | Detail |
+|------|--------|
+| Language | Statically typed, compiled, Chinese-style syntax (statements end with a period `.`) |
+| Compiler | `mazc.c` — single-file C99 front end + multiple back ends; `maz_native.h` — zero-dependency direct back end |
+| Runtime | `maz_runtime.c` / `maz_runtime.h` — typed runtime library (strings, lists, files, networking, threads) |
+| GUI IDE | `mazc_gui.cpp` (GLFW 3.4 + Dear ImGui docking branch, sources vendored under `deps/`) |
+| Outputs | Linux ELF, Windows PE32+, WebAssembly module, LLVM IR (`.ll`), `.o`, transpiled C |
+| License | Apache License 2.0 |
+| Primary platform | Linux; Windows is a secondary compatibility target |
+
+Two design principles:
+
+1. **Zero dependencies first**: the common language subset is emitted directly as machine code; the resulting binary links neither libc / CRT / libgcc nor requires a toolchain on the target machine.
+2. **Compatibility fallback**: unsupported constructs automatically fall back to the C toolchain path (printing `[E2001][line:col]`), so the full language remains usable.
+
+---
+
+## 2. Compiler Pipeline and Architecture
+
+```
+Source (any extension, content sniffing)
+   │
+   ├─ Lexer → Parser → AST
+   ├─ Module prefix rewrite / alias rewrite (import/use)
+   ├─ Scope check + borrow check
+   ├─ Type inference (infer_stmt) → constant folding / DCE (by -O level)
+   │
+   ├─ Direct back end (primary)
+   │    ├─ nc_check_stmt capability check ── unsupported → E2001, fall back to C
+   │    ├─ Local variable table with (name, type) composite key + stack frame layout
+   │    ├─ ng_* emits x86-64 machine code / nw_* emits WASM bytecode
+   │    └─ Embedded helper blob (mh_* machine code, 26 entries)
+   │         ├─ ELF: raw Linux syscalls
+   │         ├─ PE : kernel32 IAT (15 entries), no CRT
+   │         └─ WASM: bytecode helpers + 11 host imports
+   │
+   ├─ C fallback (alternate)  → generate C → gcc/MinGW → link libmaz.a
+   ├─ LLVM IR (alternate)     → .ll → clang assembles to an object file
+   └─ Link / emit
+```
+
+Key implementation files:
+
+| File | Responsibility |
+|------|----------------|
+| `mazc.c` | Lexer, parser, AST, scope/borrow checking, type inference, IR generation, C code generation, driver and toolchain invocation |
+| `maz_native.h` | Direct back end: `nc_*` local table and capability checks, `ng_*` x86-64 codegen, `nw_*` WASM codegen, ELF/PE/WASM file construction |
+| `maz_native_helpers.c` | Embedded helper source (heap, strings, box, I/O, spawn, rounding), compiled to machine code and embedded into outputs |
+| `maz_native_helpers_win.c` | Same, Win32 API edition (reuses the pure-compute part, replaces I/O and spawn) |
+| `maz_native_helpers.h` / `_win.h` | Machine-code arrays and `MH_IDX_*` indices generated by `gen_helpers.py` / `gen_helpers_win.py` |
+| `maz_runtime.c` / `.h` | Runtime library for the C fallback path |
+| `maz_portable.h` | Cross-platform compatibility layer (temp dirs, `getpid`, pipes, tool names, null-device redirection) |
+
+---
+
+## 3. Back-End Matrix
+
+| Back end | Trigger | Dependencies | Output | Notes |
+|----------|---------|--------------|--------|-------|
+| ELF direct | default (Linux host) | none | Linux x86-64 ELF | Single `PT_LOAD`, no `PT_INTERP`, no dynamic segment; `ldd` reports `not a dynamic executable` |
+| PE direct | `--target windows-x86_64` or `-o *.exe` | none | Windows PE32+ | 15 kernel32 imports, code section from RVA `0x1400`, no CRT |
+| WASM direct | `--target wasm` or `-o *.wasm` | none (a WASM host to run it) | `.wasm` binary | 11 host imports (print / scan / readfile / writefile / itoa / ftoa / filesize) |
+| C fallback | automatic (`E2001`) or `--force-c` | gcc / MinGW + `libmaz.a` | executable | Full-language fallback; GUI compilation uses this path |
+| LLVM IR | `-S` | clang (to assemble `.ll`) | `.ll` / `.o` | Used by system-level / kernel features |
+| Object file | `-c` | host C compiler | `.o` | Multi-file compilation and linking |
+
+`--target` also accepts cross-compilation targets such as `linux-aarch64`. Whether an input is already an object file is decided by **content sniffing** (ELF/PE/COFF/Mach-O/ar/WASM), not by its extension.
+
+---
+
+## 4. Direct Back-End Capabilities
+
+The primary back end covers the following subset, **semantically identical across four paths (C fallback / ELF direct / PE direct / WASM direct)**:
+
+- **Types**: `int` (32-bit signed), `long` / `long long` (64-bit), `double` (IEEE754 binary64), `char`, `txt`, `buf(N)`, `box`, fixed-width `u8`–`u64` / `s8`–`s64`, `struct`, pointers
+- **Operators**: arithmetic and modulo, comparisons, bitwise (`&` `|` `^` `~` `<<` `>>`, including arithmetic right shift of negatives), logical (`&&` `||` with short-circuit), automatic promotion in mixed integer/float arithmetic
+- **Control flow**: `if` / `else`, `while`, `for`, `break` / `continue`, `-goto` / labels (ELF/PE)
+- **Functions**: user functions, `main`, typed ABI (`double` / `txt` / `box` / pointer parameters and returns; `txt` occupies a ptr+len slot pair)
+- **Variables**: multi-variable `create`, type-suffixed assignment, same-name different-type variables (`(name, type)` composite key, independent stack slots)
+- **Strings**: `txt` literal assignment, concatenation (`+`), six comparisons, `len`, `s[i]` indexed read/write
+- **Lists**: `box` `push` / `pop` / `clear` / `len` / indexed read/write with automatic growth
+- **Character buffers**: `buf(N)` inline byte array, byte-level indexed access, whole-buffer C-string output, `len` returns capacity
+- **Pointers**: `&x` address-of, `*p` dereference and dereference assignment (native on ELF/PE/WASM, usable as function arguments)
+- **I/O**: one unified "arrow + item chain" grammar shared by six statement kinds (`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`); variable items carry a type suffix, direction is strict, chains may be long, `next` is the newline exception
+- **External runtime orchestration**: `set` registers an interpreter, `let ... run` spawns a process and exchanges values over stdin/stdout (native ELF/PE, available via C fallback, **explicitly excluded on WASM**)
+- **`let` variable transforms**: value conversion/copy, default rounding, custom carry rules (equally implemented on all four paths)
+
+The embedded helper blob currently has **26 entries**: raw Linux syscalls on ELF, kernel32 IAT calls on PE, and bytecode helpers on WASM. Both x86-64 blobs share one set of `MH_IDX_*` indices.
+
+---
+
+## 5. Direct Back-End Boundaries
+
+Constructs outside the native subset print `[E2001][line:col]` and fall back to the C toolchain (`--force-c` forces that path):
+
+| Construct | Direct back end | After fallback |
+|-----------|-----------------|----------------|
+| `?` error propagation, `try` / `catch` | unsupported | C toolchain (`E2001`) |
+| `https_get` / `https_post`, regex, socket/TLS, threads | unsupported | C toolchain + runtime library |
+| `extern "C" function ...` FFI | unsupported | C toolchain (declared in function table, IR/C emits `declare`) |
+| `arena` / `arena_alloc` / `arena_free`, `borrow` / `drop` | unsupported | C toolchain (IR path also works); expression form `arena_alloc(A, size)` returns a pointer |
+| `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` and other kernel statements | unsupported | C toolchain; first argument must be `&var`, otherwise `E1050` at parse time |
+| Inline assembly, control-register access, `@entry` / freestanding kernel | unsupported | LLVM IR / C path (requires clang) |
+| Multi-file linking, string-returning functions, structs with `txt` / nested fields | unsupported | multi-file via IR→.o→link; others fall back to C |
+| `set` / `let ... run` external runtime orchestration | **native on Windows PE** (IAT extended to 15 kernel32 entries, no CRT, full spawn chain dynamically verified by a full IAT stub); **native on Linux ELF** (raw `pipe2`/`fork`/`execve`/`wait4`, no libc); C fallback retained (`--force-c`) | **explicitly excluded on WASM** (a sandbox cannot spawn processes) |
+| `create a(int),a(long),a(double).` same-name multi-type | **native** (local table `(name, type)` composite key; WASM `nw_*` uses the same composite key) | C fallback disambiguates by type through the symbol table |
+| `buf(N)` character buffer | **native** (identical on all four paths, inline N bytes) | unsupported in LLVM IR mode; use `txt` for whole-value assignment / concatenation / function args / struct fields |
+| `let` variable transform and rounding | **native** (identical on all four paths, `mh_round` / `WH_ROUND` helpers) | LLVM IR mode reports `E1079` |
+| Code exceeding the physical code-section limit (ELF `0x3F00` / PE `0x2C00`) | unsupported (e.g. very long chains) | C toolchain (`E2001`) |
+
+Runtime stubs for `https_get`: when curl is disabled at build time (`-DMAZ_ENABLE_CURL=0`, or Windows MinGW without libcurl/OpenSSL dev packages), `maz_https_get/post` and the TLS family are **stubs** returning empty values / error codes instead of performing requests. To make real requests, build the runtime on Linux with curl/OpenSSL development packages (`libcurl4-openssl-dev`).
+
+---
+
+## 6. Getting Started
+
+### 6.1 Using prebuilt artifacts
+
+The Releases page provides three archives (Linux is the primary platform):
+
+| Archive | Contents |
+|---------|----------|
+| `maz-linux.zip` | `build-linux/mazc_gui` plus `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` / `maz_cn.ttf` in the same directory, full source and build scripts |
+| `maz-windows.zip` | `build/mazc_gui.exe` (statically linked MinGW runtime, no extra DLLs) plus companion files and `build_msys2.sh` / `build_windows.bat` |
+| `maz-cli-linux.zip` | Single-file `mazc` CLI compiler plus runtime library/headers, for scripts and CI |
+
+> **Keep the companion files next to the executable**:
+> - `maz_cn.ttf` — Chinese UI font; missing it renders Chinese as `?`
+> - `libmaz.a`, `maz_runtime.h`, `maz_runtime.c` — runtime library/headers used when compiling maz programs inside the IDE; the IDE looks for them beside the exe first
+>
+> Do not copy the exe out on its own; keep the whole `build/` or `build-linux/` directory.
+
+### 6.2 Building from source
+
+**Linux (primary)**
+
+```bash
+sudo apt install libgl1-mesa-dev libxrandr-dev libxinerama-dev \
+                 libxcursor-dev libxi-dev libcurl4-openssl-dev
+bash build.sh          # or bash build_linux.sh
+```
+
+**Windows (secondary, MSYS2 UCRT64 / MinGW-w64)**
+
+```bash
+pacman -S mingw-w64-ucrt-x86_64-gcc   # first-time setup
+bash build_msys2.sh                    # output: build/mazc_gui.exe
+```
+
+You can also double-click `build_windows.bat`, or open the project in VS Code and press `Ctrl+Shift+B`. See [README_Windows.en.md](README_Windows.en.md).
+
+### 6.3 Building just the CLI compiler
+
+```bash
+gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
+```
+
+---
+
+## 7. Command-Line Options
+
+```bash
+./mazc input.txt -o output        # compile and link to an executable
+./mazc -c input.txt               # emit an object file .o only
+./mazc -S input.txt               # emit LLVM IR (.ll) only
+./mazc -C input.txt -o output     # transpile to C and compile
+./mazc -g input.txt -o output     # emit debug information
+./mazc -O2 input.txt -o output    # optimization level 0..3 (default -O1 conservative)
+./mazc -Ofast input.txt -o output # aggressive (= -O3, strictly equivalent, no FP relaxation)
+./mazc a.txt b.txt -o output      # multi-file compile and link
+./mazc --target linux-aarch64 input.txt -o output   # cross compile
+./mazc --target wasm input.txt -o output.bin        # explicit output target, not extension-based
+./mazc hello.anything -o output   # input extension and magic number are unrestricted
+./mazc --force-c input.txt -o output      # force the C toolchain fallback (for comparison)
+./mazc --trust-me input.txt -o output     # trust-the-programmer mode (disables all checks)
+./mazc --allow-runtime input.txt -o output  # explicitly allow external runtime orchestration
+./mazc --freestanding -e _start examples/kernel.txt -o kernel.elf
+./mazc --help                     # all options
+```
+
+`--allow-runtime` and `--trust-me` are two distinct gates: `set` + `let ... run` is equivalent to embedded command execution in the source and **requires** `--allow-runtime`; `--trust-me` cannot substitute for it (`E1077`).
+
+---
+
+## 8. Language at a Glance
+
+Full syntax: [docs/LANGUAGE.md](docs/LANGUAGE.md) ([English](docs/LANGUAGE.en.md)). The points most likely to be misread from older docs:
+
+**Six I/O statement kinds share one grammar**: `in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`. Variable items **always carry a type suffix**; the inbound side accepts only `<==`, the outbound side only `==>`; chains can be long; `next` is the sole newline-control exception.
+
+```text
+create a(int), b(int).
+a(int) <== 10.
+b(int) <== 20.
+out ==> a(int) ==> b(int) ==> next.        // 1020\n
+in <== a(int) <== b(int).                  // long chain, one read per item in order
+```
+
+**`buf(N)` is a fixed-length inline character buffer**, analogous to C++ `char a[N];`, distinct from `txt` (heap ptr+len dynamic string) and scalar `char` (8-bit integer). The old `docx` was merely an alias of `txt` and has been removed.
+
+**`let` variable transforms** are value conversions/copies; here `==>` means "becomes", not "output":
+
+```text
+let a(int) ==> a(double).          // change type only
+let a(int) ==> b(int).             // change name only
+let a(double) ==> a(int)(>0.2).    // custom carry: round up when tenths > 2
+```
+
+Only float→integer needs rounding; the default is half-away-from-zero; `(>0.2)` / `(>=0.2)` / `(<0.2)` / `(<=0.2)` trigger carry via **digit-by-digit comparison**, and whitespace inside the parentheses is optional. Negative values on the custom-carry path report `E1080` directly.
+
+**External runtime orchestration** mounts another language's interpreter and exchanges values over an stdin/stdout channel:
+
+```text
+set Python <== ("/usr/bin/python3").
+main {
+  create a(int), a(long), a(double), user_in(long long).
+  let Python run ("script.py") {
+    out ==> user_in(long long).
+    in <== a(int) <== a(long) <== a(double).
+  }
+}
+```
+
+The value protocol is **one value per line** (newline-separated; spaces are ordinary characters inside a value) and **write-all-then-read-all**. The braces delimit the child-process channel and naturally contain only `in` / `out` (unified syntax, division of place). Paths may be hardcoded or supplied as `set Python <== (address(txt)).` at runtime to address differing developer/user machines (paths are interpreted on the machine that runs the artifact; the compiler performs no cross-platform rewriting). The variable form carries an equivalent **runtime path audit** to prevent arbitrary file execution.
+
+---
+
+## 9. Diagnostics
+
+Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bare `exit(1)`. Main ranges:
+
+| Range | Coverage |
+|-------|----------|
+| `E1011`–`E1016` | Borrow-check conflicts / unfreed borrows, generics planned (`E1016`) |
+| `E1042`–`E1046` | Scope checks (undeclared/duplicate), function table / calls |
+| `E1050`–`E1061` | Atomic first argument must be `&var`, missing/cyclic modules, alias overflow, missing headers, non-C ABI, missing-registration guards in traversal/codegen (`E1059` / `E1061`), codegen failure collection (`E1045`) |
+| `E1070`–`E1079` | External runtime orchestration: alias, value parse / embedded newline, too few lines, extra-line warning, non-zero child exit, path, illegal statement in channel block, trust switch, I/O item declaration/arrow, explicit IR-path rejection |
+| `E1080`–`E1086` | `let` transforms: negative value, digit overflow, undeclared slot; `buf(N)` capacity invalid / out of range; threshold format / comparator; illegal rule direction |
+| `E2001` | Direct back end does not support this construct → automatic C toolchain fallback |
+| `E3001`–`E3010` | Path / toolchain / kernel and WASM privileged-instruction boundaries (`E3010`: freestanding cannot emit a disguised WASM) |
+| `E4001`–`E4003` | Toolchain invocation failures, missing clang, etc. |
+
+For example, a negative value under custom carry, a target slot not `create`d, and a `readfile` inside the channel block yield `E1080` / `E1082` / `E1076` respectively, each with `[line:col]`.
+
+---
+
+## 10. Repository Layout
+
+```
+maz/
+├── mazc.c                      Compiler front end + multiple back ends (IR / C / linking / driver)
+├── maz_native.h                Zero-dependency direct back end (ELF/PE/WASM codegen)
+├── maz_native_helpers.c        Embedded helper source (syscall edition)
+├── maz_native_helpers_win.c    Embedded helper source (Win32 API edition)
+├── maz_native_helpers.h / _win.h   Precompiled helper machine-code arrays + MH_IDX_* indices
+├── gen_helpers.py / gen_helpers_win.py  Generate machine-code arrays from helper .o files
+├── maz_runtime.c / .h          Typed runtime library (C fallback path)
+├── maz_portable.h              Cross-platform compatibility layer
+├── mazc_gui.cpp / mazc_gui_api.h   Graphical IDE (GLFW + Dear ImGui)
+├── build.sh / build_linux.sh  Linux one-shot builds
+├── build_msys2.sh / build_windows.bat  Windows one-shot builds
+├── setup_headers.sh            Runtime header installation script
+├── deps/glfw/ deps/imgui/      Vendored dependency sources
+├── docs/LANGUAGE.md            Language reference (Chinese)
+├── docs/LANGUAGE.en.md         Language reference (English)
+├── examples/kernel.txt         Mini kernel (freestanding capability check)
+├── examples/kernel_logic.txt   Pure-compute kernel subset (WASM-runnable)
+├── tools/                      Regression and verification scripts (see §11)
+├── README.md / README.en.md    Project docs (Chinese / English)
+├── README_Windows.md / .en.md  Windows build notes (Chinese / English)
+└── LICENSE                    Apache License 2.0
+```
+
+---
+
+## 11. Regression and Verification
+
+The repository ships **14 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+
+| Script | Coverage |
+|--------|----------|
+| `test_io_unified.py` | P0.5 six-kind unified I/O (type suffix / long chain / strict direction / diagnostics) |
+| `test_runtime_frontend.py` | P1 external-runtime front end (syntax / AST / diagnostics / traversal registration) |
+| `test_foreign_runtime.py` | P2 runtime core (protocol / value round-trip / long chain / large-input temp file / E1071–E1078) |
+| `test_foreign_pe.py` | P3 PE direct (IAT relayout, real helper machine-code execution, full IAT stub dynamic spawn) |
+| `test_foreign_elf.py` | P4 ELF direct (raw syscalls / no libc / protocol diagnostics / helper ORDER consistency) |
+| `test_same_name_multitype.py` | P5 composite key, use-site type separation, box growth, WASM composite key, PE IAT stub |
+| `test_buf_type.py` | `buf(N)` four-path semantics / E1083–E1084 diagnostics / `docx` retirement |
+| `test_let_transform.py` | §8 `let` transforms, default rounding, four cmp custom-carry rules, E1080–E1086 |
+| `test_p6_release.py` | Doc sync, codegen error collection, verification of the three release zips |
+| `test_bugfix_regression.py` | Historical A/B class bugfix regression |
+| `test_trust_me.py` | Two-state behavior of the trust switch |
+| `test_no_suffix_magic.py` | Extension/magic-free input, object-file sniffing |
+| `test_kernel.py` | Self-contained kernel capability regression (compile + Unicorn emulation + WASM) |
+| `compare_win_io.py` | Wine-free equivalence check between direct PE and C fallback (three evidence chains) |
+
+Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port).
+
+### Windows I/O equivalence verification (no Wine)
+
+`in` input and file I/O are natively compiled on all three targets — Linux ELF (syscalls), Windows PE (Win32 API), WebAssembly (host imports) — with no external toolchain. Wine exists to run `.exe` files on Linux; Windows users do not need it, and Linux users comparing a direct `.exe` against a C-fallback `.exe` do not need it either:
+
+1. Run direct ELF and C-fallback ELF for the same source on Linux, compare exit code / stdout / written files;
+2. Byte-compare the data sections of direct ELF and direct PE (shared `nc_layout_data`);
+3. Verify the direct PE's Win32 I/O imports and the 15-entry IAT relayout.
+
+```bash
+python3 tools/compare_win_io.py              # Wine-free equivalence check (default)
+python3 tools/compare_win_io.py --with-wine  # optional: also run both .exe under Wine
+```
+
+Cross-verification on Linux needs `x86_64-w64-mingw32-gcc`; on Windows the native gcc is used. Neither depends on Wine.
+
+---
+
+## 12. Rebuilding Embedded Helper Machine Code
+
+After modifying helper source, regenerate the embedded machine code (the two ORDER lists must match; they share `MH_IDX_*` indices):
+
+```bash
+gcc -c -O2 -fno-builtin -fno-stack-protector -fno-pic -mno-red-zone \
+    -ffunction-sections -fdata-sections maz_native_helpers.c -o /tmp/h.o
+python3 gen_helpers.py /tmp/h.o maz_native_helpers.h
+x86_64-w64-mingw32-gcc -c -O2 -fno-builtin -fno-stack-protector \
+    -ffunction-sections -fdata-sections maz_native_helpers_win.c -o /tmp/hw.o
+python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
+```
+
+Constraints: helpers must not call any external function (including `memcpy` / `printf` / libgcc), must not reference globals/symbols, and the compiled object must have no unresolved relocations. `test_same_name_multitype.py` includes a "both blob headers byte-identical to a fresh regeneration from current helper source" assertion to catch a forgotten regeneration.
+
+---
+
+## 13. Semantic Equivalence Rules
+
+Three cracks once appeared between the direct back end and the C fallback; all are now unified:
+
+| Item | Unified behavior |
+|------|------------------|
+| `int` width | **32-bit signed** (same as `s32`); direct ELF/PE/WASM apply 32-bit signed truncation to variables, arithmetic results, literal output, function arguments and returns, matching C fallback `int` and LLVM IR `i32`. `long` / `u64` / `s64` remain 64-bit |
+| `double` output | Fixed point with at most 6 decimals, trailing zeros trimmed (`\|v\|>1e18` prints `inf`, NaN prints `nan`); C fallback emits literals with `%.17g` to preserve IEEE754 round-trip |
+| Heap bounds | 32MB BSS heap after the ELF/PE data section (does not enlarge the output file), 8MB linear-memory heap on WASM; `mh_alloc` returns 0 on overflow and helpers degrade safely instead of writing to a null pointer |
+
+Five workloads — `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` — produce byte-identical output on direct ELF, C fallback and WASM. String concatenation still uses bump allocation with O(n²) cumulative copying; use `box` or the C fallback for very long concatenations.
+
+One implementation discipline: the "target type hint" at a use site is stored in `Expr.coerce_type` and **never overwrites** `value_type` (the real inferred type, also the fallback basis of the `(name, type)` composite key). Mixing the two makes `nl_find_ident()` look up a declared-type slot with a target type and fail with "variable not registered".
+
+---
+
+## 14. Optimization Levels
+
+| Level | Front end | Direct back end (ELF/PE) | C fallback |
+|-------|-----------|--------------------------|------------|
+| `-O0` | off | straight stack-machine emission | `-O0` |
+| `-O1` (default, conservative) | constant folding + DCE | straight stack-machine emission | `-O1` |
+| `-O2` / `-O3` / `-Ofast` (aggressive) | same | leaf right operands passed directly in registers, removing `push/pop` round-trips | `-O2` / `-O3` |
+
+All levels are **strictly equivalent, with no floating-point relaxation**; five workloads × four levels × three paths are byte-identical. Measured `-O3` speedup over `-O1` on hot loops is about 1.2–1.3× (`int_loop`, `ptr_scan`).
+
+---
+
+## 15. Win64 Stack Alignment
+
+PE-generated code must 16-byte-align `rsp` before calling Win32 APIs / helpers (at `callee` entry `rsp ≡ 8 mod 16`). At function-body start `rsp ≡ 8`, so `ng_call_pad` adds 8 bytes when **`push_depth` is even** and `ng_call_unpad` restores by the same criterion. An earlier implementation padded on odd depth — the baseline was inverted, so a `movaps` in a stub (common inside real Windows APIs such as `WriteFile`) crashed. Full IAT stub dynamic regression (`tools/test_foreign_pe.py`) covers this path; normal value round-trips and `E1071`/`E1072`/`E1073`/`E1074` diagnostics are all really executed.
+
+---
+
+## 16. Graphical IDE
+
+After launching `mazc_gui`, pick a source file in the left file browser (it lists all files in the directory), choose a compile mode (EXE / IR / OBJ), debug and optimization options on the right, and click compile to see results in the output panel.
+
+Compiling maz programs inside the GUI uses the **C fallback** and offers no `--allow-runtime` switch: run external-runtime examples with the CLI compiler and an explicit `--allow-runtime`. The GUI's "native machine code / WebAssembly" modes are unaffected.
+
+---
+
+## 17. Source File Conventions
+
+maz **imposes no file extension and requires no magic number** — "content over extension and magic": any content that conforms to maz syntax compiles. The recommended extension is `.txt`, since it opens anywhere and has the best cross-device compatibility.
+
+This holds in the implementation too:
+
+- **Input classification reads bytes only**: `input_is_object()` sniffs ELF/PE/COFF/Mach-O/ar/WASM object files; a `.o`/`.obj` whose content is maz source is compiled as source.
+- **No header magic required, text magic tolerated**: source may begin with `main { ... }`; a UTF-8 BOM is skipped; `lex_getc()` reads unsigned bytes so `0xFF` is no longer mistaken for EOF.
+- **Output target decoupled from input extension**: artifact format is decided by the `-o` extension or an explicit `--target`.
+
+```bash
+python3 tools/test_no_suffix_magic.py   # any extension / no extension / BOM / object sniffing / --target wasm
+```
+
+---
+
+## 18. Trust-the-Programmer Switch
+
+C-style philosophy: all checks are on by default; `--trust-me` (alias `--unchecked`) disables them in one shot, returning responsibility for out-of-bounds and undefined behavior to the programmer:
+
+| Check | Default | `--trust-me` |
+|-------|---------|--------------|
+| Scope check (undeclared/duplicate `E1042`/`E1043`) | enforced at compile time | allowed |
+| Borrow checker (`E1011`–`E1015`) | enforced at compile time | allowed |
+| Path safety (shell metacharacters `E3008`) | dangerous paths rejected | allowed |
+| Heap bounds protection (`mh_alloc` returns 0) | on | off |
+
+`--trust-me` **cannot replace** `--allow-runtime`: the latter is the dedicated trust gate for external runtime orchestration.
+
+```bash
+python3 tools/test_trust_me.py   # two-state regression
+```
+
+---
+
+## 19. Mini Kernel (freestanding)
+
+`examples/kernel.txt` is a mini kernel with no libc / runtime dependency, covering `@entry`, `asm volatile`, `struct`, `read_cr0`/`write_cr0`, `mb`/`rmb`/`wmb`, `atomic_add`/`atomic_xchg`, `spin_lock`/`spin_unlock`, `maz_putchar` (COM1 serial port), string constants and explicit byte dereference `*(u8)(p)`.
+
+```bash
+./mazc --freestanding -e _start examples/kernel.txt -o kernel.elf
+python3 tools/run_kernel.py kernel.elf 'MAZ-KERNEL-OK\n'  # requires pip install unicorn
+python3 tools/test_kernel.py                              # one-shot self-contained regression
+```
+
+`run_kernel.py` emulates the kernel ELF with Unicorn, intercepting `in 0x3FD` (COM1 status) and `out 0x3F8` (COM1 data), verifying the serial output `MAZ-KERNEL-OK\n` byte-for-byte (halt after 191 instructions).
+
+**WASM boundary**: a WASM sandbox has no port I/O, control registers, or privileged instructions like `cli`/`hlt`, so the full kernel cannot compile to WASM; `--freestanding` with `--target wasm` or a `.wasm` output reports `E3010` rather than emitting a disguised ELF. The pure-compute kernel subset (`examples/kernel_logic.txt`) still compiles to **real WASM** through the direct back end with output identical to native ELF.
+
+---
+
+## 20. Version History
+
+| Version | Commit | Highlights |
+|---------|--------|------------|
+| v1.0.0 | `8cc203c` | First cross-platform Windows/Linux GUI release |
+| v1.0.1 | `ab4eede` | A/B class checklist fixes, build artifacts |
+| v1.0.2 | `42a4e47` | P0.5 unified I/O, P1 front end, P2 runtime core, P3 PE IAT extension, P4 ELF syscalls, P5 same-name multi-type, P6 docs/regression/release |
+| v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
+| unreleased | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
+| unreleased | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
+
+---
+
+## 21. Known Limitations
+
+- **IR / OBJ modes** depend on `clang`; use the default "native machine code" or "WebAssembly" modes for everyday compilation. Direct ELF outputs are given executable permission automatically.
+- **HTTPS / TLS on Windows**: MinGW-w64 usually lacks libcurl / OpenSSL dev packages, so the Windows runtime stubs these features; strings, lists, I/O, sockets and threads remain fully functional. Linux keeps complete HTTPS / TLS support.
+- GUI compilation depends on `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` beside the exe; do not move the exe alone. GUI compilation uses the C fallback and has no `--allow-runtime`.
+- Kernel development, SMP, Arena/borrow-check features use the freestanding + LLVM IR path (requires clang) and are experimental; the WASM sandbox cannot support kernel privileged instructions.
+- `import` cycle / missing module errors use `E1051` / `E1052` with `[line:col]`; `generic` reports `E1016` once and skips the statement.
+- Multi-file linking downgrades to "generate C → host C compiler → `.o` → link" when clang is missing; a freestanding kernel without clang reports `E4002` instead of failing silently.
+- When the C toolchain invocation fails, `mazc` returns non-zero (the `system()` wait status is normalized), so CI/scripts can rely on the exit code.
+- When iterating a string character by character in the kernel, use `*(u8)(p)`; on the IR path a `char` value is 32-bit, so plain `*p` reads 4 bytes.
+- `tools/test_foreign_runtime.py` still has one SKIP: that is the **P2 C-fallback PE** (a MinGW-built `.exe` with CRT) which cannot run on Linux without wine. The direct PE spawn chain is fully covered dynamically by the full IAT stub.
+
+---
+
+## License
+
+[Apache License 2.0](LICENSE)

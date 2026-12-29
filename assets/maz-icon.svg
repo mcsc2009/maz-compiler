@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="maz">
+  <!-- maz 编译器 / 仓库主视觉 (单源)
+       规格: 正六边形 (尖顶朝上) + 同心圆环 (环心空心) + 三条径向辐条
+             交替三顶点 0/2/4, 互成 120°, 一条垂直向上、两条斜向下
+             辐条严格止于圆环外缘, 其延长线交于环心
+             六边形线宽 = 环带宽 = 辐条宽 = 6 (同一 stroke-width)
+             顶点无圆角 (miter), 无任何文字与字形, fill:none
+       几何: viewBox 0 0 100 100, 中心 (50,50)
+             R_hex = 44, w = 6, r_outer = 28, r_circle = 25, r_inner = 22
+             r_outer / R_hex = 0.636, 辐条长 = 16
+       颜色: currentColor, 随系统深浅主题自适应; 反色版见 maz-icon-light.svg -->
+  <style>
+    svg { color: #1b1d22; }
+    @media (prefers-color-scheme: dark) { svg { color: #edeff3; } }
+  </style>
+  <g fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter">
+    <polygon points="50.0000,6.0000 88.1051,28.0000 88.1051,72.0000 50.0000,94.0000 11.8949,72.0000 11.8949,28.0000"/>
+    <circle cx="50" cy="50" r="25"/>
+    <line x1="50.0000" y1="6.0000" x2="50.0000" y2="22.0000"/>
+    <line x1="88.1051" y1="72.0000" x2="74.2487" y2="64.0000"/>
+    <line x1="11.8949" y1="72.0000" x2="25.7513" y2="64.0000"/>
+  </g>
+</svg>
