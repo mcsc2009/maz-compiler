@@ -4,7 +4,7 @@
 
 本项目已改造为**跨平台**，可在 Windows 上仅用 **g++（MinGW-w64）** 编译出图形界面 `mazc_gui.exe`，无需 clang / CMake / vcpkg；GLFW 与 Dear ImGui 源码内置于 `deps/`，无需联网。项目以 **Linux 为主要平台**，Windows 为次要兼容平台。
 
-> 本文按当前仓库源码状态编写。最新 Release 为 v1.0.3；其后 `buf(N)` 与 `let` 变换两个提交已在本地 `master`，尚未发布。
+> 本文按当前主线源码编写。v1.0.3 是最新 GitHub Release；其后 `buf(N)` 与 `let` 变换、中英双文文档与 SVG 主视觉均已合入 `master`，按项目口径随源码发布（远端推送与下一个 Release 资产另行进行）。
 
 ## 目录
 

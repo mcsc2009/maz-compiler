@@ -4,7 +4,7 @@
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current state of the repository source. The latest release is **v1.0.3** (`4a1d32f`); two later commits on local `master` (the `buf(N)` type and `let` variable transforms) are not yet released. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **v1.0.3** (`4a1d32f`) is the latest GitHub Release; the `buf(N)` type, `let` variable transforms and the bilingual docs / SVG master visual after it are all merged into `master` and, by the project's convention, shipped with the source (remote push and the next Release assets happen separately). The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -470,8 +470,9 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.1 | `ab4eede` | A/B class checklist fixes, build artifacts |
 | v1.0.2 | `42a4e47` | P0.5 unified I/O, P1 front end, P2 runtime core, P3 PE IAT extension, P4 ELF syscalls, P5 same-name multi-type, P6 docs/regression/release |
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
-| unreleased | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
-| unreleased | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
+| **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
+| **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
+| **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
 
 ---
 

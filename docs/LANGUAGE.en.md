@@ -4,7 +4,7 @@
 
 maz is a statically typed compiled language with a distinctive syntax: **every statement ends with a period `.`**, and arrows denote the direction of data flow (`<==` in / `==>` out). This document is written against the compiler sources (`mazc.c`, `maz_native.h`) and the runtime library (`maz_runtime.c` / `.h`). Examples have been verified against the compiler and cover four paths: C fallback, ELF direct, PE direct and WASM direct.
 
-> This document describes the current repository source. The `docx` type shown in older page snapshots has been removed, and I/O forms without type suffixes (e.g. `out ==> a ==> b.`) are obsolete.
+> This document describes the current mainline source: the `buf(N)` type and `let` variable transforms are merged into `master` and shipped with the source; see the [README version history](../README.en.md#20-version-history) for release status. The `docx` type shown in older page snapshots has been removed, and I/O forms without type suffixes (e.g. `out ==> a ==> b.`) are obsolete.
 
 ## Contents
 
