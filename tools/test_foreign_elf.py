@@ -203,8 +203,9 @@ main {
 
         # ---------- 边界 ----------
         r = comp(src, 'z.wasm', ('--target', 'wasm'))
-        check('E08 WASM 仍专属拒绝 spawn',
-              r.returncode != 0 and 'WASM 沙箱装不下' in r.stderr
+        check('E08 WASM 仍专属拒绝 spawn (M2S9 统一到 E1096 + 替代方案)',
+              r.returncode != 0 and 'E1096' in r.stderr
+              and '沙箱无法 spawn 进程' in r.stderr
               and not os.path.exists(os.path.join(tmp, 'z.wasm')),
               r.stderr.strip()[:160])
         # PE 代码段上限只有 0x2C00, 这里用小样例验证不回归 (128 项链属 ELF 用例)

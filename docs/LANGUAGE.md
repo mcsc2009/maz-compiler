@@ -534,6 +534,7 @@ let a(double) ==> a(int)(>=0.2).       // 等于该数值的也入
 | `E1080`–`E1086` | `let` 变换（负数/位数超限/槽未声明/阈值格式/方向非法）与 `buf(N)` 容量非法/超限 |
 | `E1087`–`E1089` | `https_*` 禁止长链、编译命令模板非法、编译步骤失败 |
 | `E1090`–`E1095` | 语义分析：类型不匹配、实参个数、字段不存在、IR 不支持的类型操作；目标架构不支持（`E1094`）、产物头不符（`E1095`） |
+| `E1096` | 标准库/运行时能力目标不支持（编译期专属码，带 `[行:列]` 与替代方案；三态清单见 `docs/STDLIB.md`） |
 | `E1099` | 内部编译器错误（带断言位置与最小复现提示） |
 | `E2001` | 直译后端不支持该构造 → 自动回退 C 工具链 |
 | `E3001`–`E3010` | 路径/工具链/内核与 WASM 特权指令边界（`E3010`：freestanding 不能产出伪装的 WASM） |
@@ -567,7 +568,7 @@ let a(double) ==> a(int)(>=0.2).       // 等于该数值的也入
 
 ## 16. 运行时库
 
-类型化运行时库 `maz_runtime.h` 提供以下 C 接口（编译器在需要时自动调用）：
+三态标注（原生支持 / 回退 C / 不支持 + 替代方案）与逐 API 载体见 [STDLIB.md](STDLIB.md)（英文 [STDLIB.en.md](STDLIB.en.md)），`mazc --list-stdlib` 输出同一份机器可读清单；`unsupported` 项在直译路径报 `E1096` 且非 0 退出、不产产物。类型化运行时库 `maz_runtime.h` 提供以下 C 接口（编译器在需要时自动调用）：
 
 - **输出**：`maz_print_int/long/double/char/str`、`maz_println`
 - **输入**：`maz_scan_int`、`maz_scan_str`
@@ -690,7 +691,9 @@ maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数
 | `let` 变换与自定义进位 | ✅ | ✅（`mh_round`） | ✅（`mh_round`） | ✅（`WH_ROUND`） |
 | 外部运行时编排 spawn | ✅ | ✅（裸 syscall） | ✅（17 项 IAT） | ❌ 明确排除 |
 | `try` / `?` / `extern` / `arena` / 内核语句 | ✅ | E2001 回退 | E2001 回退 | E2001 回退 |
+| 标准库 core 层（字符串/容器/IO/数学） | ✅ | ✅（helper） | ✅（helper） | ✅（宿主 import） |
+| 标准库 std 层（正则/线程/socket·TLS 等 C 接口） | ✅ | ❌ E1096 + 替代方案 | ❌ E1096 + 替代方案 | ❌ E1096 + 替代方案 |
 
 代码超出紧凑档间距（ELF `0x3F00` / PE `0x2C00`）时自动切到扩展档，由 ELF 第 2 个 `PT_LOAD` / PE 第 3 个 `.text2` 节承载，数据段与堆地址不变，5k 行级程序零依赖直译通过（口径见 README「代码规模分档」与 `test_code_size_limit.py`）。LLVM IR 模式不支持 `buf(N)` 与 `let` 变换。
 
-上表按**原生支持 / 回退 C / 不支持**三态读：✅ 为原生支持，`E2001 回退` 为回退 C（只对合法但未实现的构造），❌ 为不支持且给专属 E 码。三态绑定回归脚本——语义与诊断见 `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`，四路径能力见 `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`，文档三态断言见 `test_doc_matrix.py`。
+上表按**原生支持 / 回退 C / 不支持**三态读：✅ 为原生支持，`E2001 回退` 为回退 C（只对合法但未实现的构造），❌ 为不支持且给专属 E 码。三态绑定回归脚本——语义与诊断见 `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`，四路径能力见 `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`，文档三态断言见 `test_doc_matrix.py`，标准库逐 API 三态与跨后端一致性见 [STDLIB.md](STDLIB.md) / `test_stdlib_matrix.py`。

@@ -89,6 +89,7 @@
 | [E1093](#e1093) | IR 生成层不支持的类型操作 | error |
 | [E1094](#e1094) | 目标架构不支持或与输出格式冲突 | error |
 | [E1095](#e1095) | 产物文件头与目标格式不符 | error |
+| [E1096](#e1096) | 标准库/运行时能力目标不支持 | error |
 | [E1099](#e1099) | 内部编译器错误 | error |
 | [E2001](#e2001) | 直译后端不支持该合法构造 (回退 C) | note |
 | [E3001](#e3001) | 源文件打不开 | error |
@@ -424,6 +425,14 @@
   不符则报 `E1095`、删除产物、不回退 C
 - JSON: `{"code":"E1095","title":"产物文件头与目标格式不符","doc":"docs/DIAGNOSTICS.md#e1095"}`
 - 查表: `mazc --list-error-codes | grep E1095`
+
+### <a id="e1096"></a>E1096 · 标准库/运行时能力目标不支持
+
+- 严重级: `error` (编译期专属码, 非 0 退出、不产产物、不回退 C)
+- 触发: 源码调用了 `docs/STDLIB.md` 能力矩阵中标为 `unsupported` 的 API, 或在 WASM 目标使用外部运行时编排 / 进程能力
+- 文案含 `[行:列]` 与具体替代方案; 三态 (native / fallback-c / unsupported) 见 `mazc --list-stdlib`
+- JSON: `{"code":"E1096","title":"标准库/运行时能力目标不支持","doc":"docs/DIAGNOSTICS.md#e1096"}`
+- 查表: `mazc --list-error-codes | grep E1096`
 
 ### <a id="e1099"></a>E1099 · 内部编译器错误
 

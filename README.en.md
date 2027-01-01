@@ -126,11 +126,12 @@ Key implementation files:
 | Icon single source / derivatives / `.rsrc` wiring | native | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / kernel statements | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
 | Code-size tiers (compact / extended, 5k-line programs via the direct back end) | native | `test_code_size_limit.py` / `test_foreign_pe.py` (extended-tier spawn, full IAT stub dynamic run) |
+| Standard-library three-state annotation (core native / std unsupported + alternative / fallback-c with reason), `--list-stdlib` capability list | native (compile-time capability matrix, three direct targets) | `test_stdlib_matrix.py` |
 | Heap reuse + growth (freelist / splitting / mmap·VirtualAlloc mappings), amortized string builder | native (ELF/PE helpers, 32MB BSS as initial reserve); WASM still bump | `test_heap_builder.py` / `test_foreign_pe.py` |
 | `generic` generics, WASM kernel privileged instructions | **unsupported** (`E1016` / `E3010`) | `test_trust_me.py` / `test_kernel.py` |
 | CI suite list, explicit SKIP reporting, prebuilt smoke | native | `test_p6_release.py` / `test_doc_matrix.py` |
 
-The states are not rhetoric: `native` vs `C fallback` is delimited by `E2001` and `E1099`, and `unsupported` must carry a dedicated E-code with non-zero exit and no artifact.
+The states are not rhetoric: `native` vs `C fallback` is delimited by `E2001` and `E1099`, and `unsupported` must carry a dedicated E-code with non-zero exit and no artifact. The authoritative per-API matrix is [docs/STDLIB.en.md](docs/STDLIB.en.md) (Chinese [STDLIB.md](docs/STDLIB.md)); `mazc --list-stdlib` emits the same machine-readable table. An `unsupported` entry reports `E1096` + alternative at compile time; C / IR paths are unaffected.
 
 **Heap growth and string builder (S8 / S8+)**: the 32MB BSS of ELF/PE is no longer a monotonic-bump hard ceiling but an **initial reserve**. Each block carries an 8-byte `[size|USED]` header (plus a `BLK_MAPPED` bit since S8+); `mh_free` validates it and pushes it onto a singly-linked freelist, and `mh_alloc` first tries first-fit with splitting before advancing the bump pointer. `mh_heap_stat` exposes used/reused/peak/free_blocks/mapped_bytes/mapped_blocks for benchmarks. Heap metadata occupies `0x414000..0x414100` (BSS zero-fill), with the actual block start at `0x414100`. **When the reserve is exhausted `mh_heap_map` asks the host for a separate mapping**: the ELF side uses raw `SYS_mmap`/`SYS_MUNMAP` syscalls (no libc, no new dependency), the PE side uses two new kernel32 imports `VirtualAlloc`/`VirtualFree`. Mapped blocks carry `BLK_MAPPED` and `mh_free` returns them wholesale via `mh_heap_unmap` instead of the freelist. Consequently the PE IAT grew from 15 to **17 entries** and moved from RVA `0x1280` to `0x1300` (ILT stays at `0x1200`, giving a `0x100` gap = 32 slots, still clear of code at `0x1400`); the helper blob grew 32 → **34** entries (two platform hooks appended) and PE IAT REL32 patches 29 → **31**. The `mh_sb_new/append/finish` string builder grows geometrically and recycles old buffers via `mh_free`; the `acc = concat(acc, item)` accumulation in external-runtime `out` chains (the most concentrated O(n²) case) now uses it and is amortized linear. **Generic `txt` `+` expression chains still copy repeatedly**; WASM keeps an 8MB bump heap with no mapping growth.
 
@@ -356,7 +357,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **22 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **23 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -381,6 +382,7 @@ The repository ships **22 self-contained regression suites** (they build `mazc` 
 | `test_target_dispatch.py` | M1S3 exact target dispatch, artifact-header assertions, false-success guard |
 | `test_doc_matrix.py` | M1S5 bilingual doc assertions (three states, diagnostics table, version state, stale numbers) |
 | `test_code_size_limit.py` | M2S7 code-size tiers (5k-line ELF real run, PE 3 sections + IAT REL32 patch, compact tier non-regression) |
+| `test_stdlib_matrix.py` | M2S9 three-state per-API assertions, E1096 compile-time rejection, core four-path equivalence |
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
@@ -440,6 +442,7 @@ Three cracks once appeared between the direct back end and the C fallback; all a
 |------|------------------|
 | `int` width | **32-bit signed** (same as `s32`); direct ELF/PE/WASM apply 32-bit signed truncation to variables, arithmetic results, literal output, function arguments and returns, matching C fallback `int` and LLVM IR `i32`. `long` / `u64` / `s64` remain 64-bit |
 | `double` output | Fixed point with at most 6 decimals, trailing zeros trimmed (`\|v\|>1e18` prints `inf`, NaN prints `nan`); C fallback emits literals with `%.17g` to preserve IEEE754 round-trip |
+| Standard-library capabilities | core native on three targets (helpers / six I/O statements); std rejected at compile time with `E1096` + alternative; `fallback-c` uses `E2001` with the construct stated; authoritative list `docs/STDLIB.en.md` |
 | Heap bounds | 32MB BSS **initial reserve** after the ELF/PE data section (does not enlarge the output file), with freelist reuse/splitting/basic free since S8 and on-demand separate mappings since S8+ (ELF `mmap` / PE `VirtualAlloc`); WASM keeps an 8MB bump heap; `mh_alloc` returns 0 on overflow or mapping failure and helpers degrade safely instead of writing to a null pointer |
 
 Five workloads — `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` — produce byte-identical output on direct ELF, C fallback and WASM. External-runtime `out` chain construction now uses the `mh_sb_*` builder (geometric growth + recycling old buffers) and is amortized linear; generic `txt` `+` expression chains still copy O(n²) bytes cumulatively, so use `box` or the C fallback for very long concatenations (see "Heap reuse and string builder").

@@ -230,6 +230,9 @@ static const char *diag_sev_name(DiagSeverity s) {
     return s == DIAG_WARNING ? "warning" : s == DIAG_NOTE ? "note" : "error";
 }
 
+typedef struct StdlibCap StdlibCap;   /* M2S9: 能力表在 maz_native.h include 之后定义 */
+static const StdlibCap *stdlib_cap_lookup(const char *name);
+
 typedef struct { int code; const char *title; } ECodeEntry;
 static const ECodeEntry g_ecodes[] = {
     {1, "错误条数超阈值"}, {1001, "词法/语法错误"}, {1002, "解析阶段错误汇总"},
@@ -256,6 +259,7 @@ static const ECodeEntry g_ecodes[] = {
     {1092, "结构体字段不存在"}, {1093, "IR 生成层不支持的类型操作"},
     {1094, "目标架构不支持或与输出格式冲突"},
     {1095, "产物文件头与目标格式不符"},
+    {1096, "标准库/运行时能力目标不支持"},
     {1099, "内部编译器错误"},
     {2001, "直译后端不支持该合法构造 (回退 C)"},
     {3001, "源文件打不开"}, {3002, "临时文件创建失败"}, {3003, "输出文件创建失败"},
@@ -4374,7 +4378,8 @@ static void scope_check_expr(Expr *e, char **vars, int *nvars) {
         scope_check_expr(e->u.len.expr, vars, nvars);
         return;
     case EXPR_CALL:
-        if (!scope_is_cpu_builtin(e->u.call.name)) {
+        if (!scope_is_cpu_builtin(e->u.call.name) &&
+            !stdlib_cap_lookup(e->u.call.name)) {
             int found = 0;
             for (int i = 0; i < *nvars; i++)
                 if (strcmp(vars[i], e->u.call.name) == 0) { found = 1; break; }
@@ -9612,6 +9617,214 @@ static void c_gen_program(FILE *out, Stmt *prog, const char *filename, int opt_l
 /* 编译源码到 C 代码并编译为可执行文件 */
 #include "maz_native.h"   /* 主力后端: 直接代码生成 (ELF/PE/WASM), 零外部依赖 */
 
+/* ========== M2S9: 标准库能力矩阵 (单一数据源) ==========
+ * 三态: CAP_NATIVE (直译后端原生, via 给出 helper/语句载体),
+ *       CAP_FALLBACK (合法但未在直译实现, E2001 回退 C, 必须写明构造与原因),
+ *       CAP_UNSUPPORTED (目标不支持, E1096 + 替代方案, 非 0 退出、不产产物)。
+ * --list-stdlib / docs/STDLIB.md(.en.md) / test_stdlib_matrix.py 均对照本表。
+ * 注意: 表里的 maz_* 是 §16 的 C 接口名; 语言层的 六类 I/O 语句是另一层入口,
+ * 例如 https_get/https_post 语句三目标原生, 而同名 C 接口调用属于 std 层。 */
+typedef enum { CAP_NATIVE = 0, CAP_FALLBACK = 1, CAP_UNSUPPORTED = 2 } CapState;
+static const char *cap_state_name(CapState s) {
+    return s == CAP_NATIVE ? "native" : s == CAP_FALLBACK ? "fallback-c" : "unsupported";
+}
+struct StdlibCap {
+    const char *api, *layer;     /* layer: "core" / "std" */
+    CapState elf, pe, wasm;
+    const char *via;             /* 直译侧载体 */
+    const char *alt;             /* 不支持/回退时的替代方案 */
+    int ecode;                   /* 专属 E 码 */
+    const char *test;            /* 绑定回归脚本 */
+};
+
+#define ALT_C "用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理"
+static const StdlibCap g_stdlib_caps[] = {
+    /* ---- core: 字符串 / 容器 / I/O / 数学 (直译三目标原生) ---- */
+    {"maz_print_int", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "out 语句 + mh_itoa/WH_ITOA (含 long/double/char/str/println 同族)", "", 0, "test_io_unified.py"},
+    {"maz_scan_int", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "in 语句 + mh_scan_int/WH_SCAN_STR (含 maz_scan_str)", "", 0, "test_io_unified.py"},
+    {"maz_str_concat", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_str_concat / WH_STR_CONCAT", "", 0, "test_heap_builder.py"},
+    {"maz_str_cmp", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_str_cmp / WH_STR_CMP", "", 0, "test_io_unified.py"},
+    {"maz_str_len", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "txt 的 (ptr,len) 双槽 / WASM 线性内存帧", "", 0, "test_buf_type.py"},
+    {"maz_itos", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_itoa / WH_ITOA (含 maz_ltos)", "", 0, "test_io_unified.py"},
+    {"maz_dtos", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_ftoa / WH_FTOA", "", 0, "test_io_unified.py"},
+    {"maz_atoi", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_foreign_atoi / WH_FOREIGN_ATOI", "", 0, "test_foreign_elf.py"},
+    {"maz_atod", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_foreign_atod / WH_FOREIGN_ATOD", "", 0, "test_foreign_elf.py"},
+    {"maz_box_create", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_box_* helper / WH_BOX_* + __maz_method_push/pop/clear (含 at/len/set/pop/clear/free)", "", 0, "test_same_name_multitype.py"},
+    {"maz_readfile", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "readfile 语句 + mh_readfile / WH_READFILE", "", 0, "test_io_unified.py"},
+    {"maz_writefile", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "writefile 语句 + mh_writefile / WH_WRITEFILE", "", 0, "test_io_unified.py"},
+    {"maz_https_get", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "https_get/https_post 语句三目标原生 (ELF 裸 syscall / PE curl.exe / WASM 宿主 import); C 接口直接调用仍属 std", "", 0, "test_compile_cmd_https.py"},
+    {"maz_free", "core", CAP_NATIVE, CAP_NATIVE, CAP_UNSUPPORTED,
+     "mh_free / mh_heap_map / mh_heap_unmap (S8+ 堆复用与增长); WASM 仍 8MB bump",
+     "WASM 侧改用短生命周期 box, 或走 --force-c", 1096, "test_heap_builder.py"},
+    {"maz_str_assign", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "txt 双槽赋值 + mh_str_dup_n / WH_STR_DUP_N", "", 0, "test_io_unified.py"},
+    {"maz_foreign_exec", "core", CAP_NATIVE, CAP_NATIVE, CAP_UNSUPPORTED,
+     "let ... run 编排 (ELF 裸 syscall / PE 17 项 IAT); WASM 沙箱明确排除",
+     "WASM 请把逻辑写成 maz 语句, 或让宿主侧用 https_get/post 转发", 1096, "test_foreign_pe.py"},
+    {"maz_kill_process", "core", CAP_NATIVE, CAP_NATIVE, CAP_UNSUPPORTED,
+     "ELF syscall / PE TerminateProcess IAT; WASM 无进程",
+     "WASM 目标不支持进程操作", 1096, "test_foreign_pe.py"},
+    /* ---- std: 需 C 运行时或宿主能力, 编译期明确标注 + 替代方案 ---- */
+    {"maz_sprintf", "std", CAP_FALLBACK, CAP_FALLBACK, CAP_FALLBACK,
+     "合法构造但直译后端未实现格式化串 (IR/C 路径有 declare)",
+     "E2001 回退 C (明确写出构造); 或改用 out 语句逐项输出", 2001, "test_stdlib_matrix.py"},
+    {"maz_substr", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 C 运行时堆与字符串族", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_str_find", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 C 运行时字符串族 (含 replace/split/trim/starts_with/ends_with)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_regex_match", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需正则引擎 (含 maz_regex_replace)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_thread_create", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 pthread/Win32 线程 (含 join/detach)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_mutex_create", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需线程同步原语 (含 lock/unlock/destroy)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_htons", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 socket/TLS 系列 (含 htonl/ntohs/ntohl)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_http_parse_request", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 HTTP 解析与 socket/TLS 系列; https_get/post 语句已三目标原生",
+     "改用 https_get/https_post 语句; 解析需求" ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_url_encode", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
+     "需 URL 编解码 (含 maz_url_decode)", ALT_C, 1096, "test_stdlib_matrix.py"},
+};
+#undef ALT_C
+#define N_STDLIB_CAPS ((int)(sizeof(g_stdlib_caps)/sizeof(g_stdlib_caps[0])))
+
+static const StdlibCap *stdlib_cap_lookup(const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; i < N_STDLIB_CAPS; i++)
+        if (strcmp(g_stdlib_caps[i].api, name) == 0) return &g_stdlib_caps[i];
+    return NULL;
+}
+
+static void diag_list_stdlib(void) {
+    printf("# api\tlayer\telf\tpe\twasm\tecode\ttest\tvia\talt\n");
+    for (int i = 0; i < N_STDLIB_CAPS; i++) {
+        const StdlibCap *c = &g_stdlib_caps[i];
+        printf("%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+               c->api, c->layer, cap_state_name(c->elf), cap_state_name(c->pe),
+               cap_state_name(c->wasm), c->ecode, c->test, c->via, c->alt);
+    }
+}
+
+static CapState stdlib_cap_of(const StdlibCap *c, MazNativeKind kind) {
+    return kind == MAZ_NATIVE_WASM ? c->wasm : kind == MAZ_NATIVE_PE ? c->pe : c->elf;
+}
+
+/* 编译期能力检查: 递归遍历 AST 的调用与外部运行时编排块。
+ * 只对直译路径执行 (compile_native_mode 知道目标 kind); C/IR 路径不受影响。 */
+static void stdlib_cap_walk_expr(Expr *e, MazNativeKind kind, int *bad);
+static void stdlib_cap_walk_stmt(Stmt *s, MazNativeKind kind, int *bad) {
+    for (; s; s = s->next) {
+        switch (s->type) {
+        case STMT_ASSIGN: stdlib_cap_walk_expr(s->u.assign.value, kind, bad); break;
+        case STMT_INDEX_ASSIGN:
+            stdlib_cap_walk_expr(s->u.index_assign.index, kind, bad);
+            stdlib_cap_walk_expr(s->u.index_assign.value, kind, bad); break;
+        case STMT_DEREF_ASSIGN:
+            stdlib_cap_walk_expr(s->u.deref_assign.ptr, kind, bad);
+            stdlib_cap_walk_expr(s->u.deref_assign.value, kind, bad); break;
+        case STMT_FIELD_ASSIGN: stdlib_cap_walk_expr(s->u.field_assign.value, kind, bad); break;
+        case STMT_RETURN: stdlib_cap_walk_expr(s->u.ret.value, kind, bad); break;
+        case STMT_EXPR: stdlib_cap_walk_expr(s->u.expr.expr, kind, bad); break;
+        case STMT_OUT: case STMT_IN: case STMT_READFILE: case STMT_WRITEFILE:
+        case STMT_HTTPS_GET: case STMT_HTTPS_POST:
+            for (int i = 0; i < s->u.io.count; i++)
+                if (io_has_expr(&s->u.io.items[i]))
+                    stdlib_cap_walk_expr(s->u.io.items[i].expr, kind, bad);
+            break;
+        case STMT_IF:
+            stdlib_cap_walk_expr(s->u.iff.cond, kind, bad);
+            stdlib_cap_walk_stmt(s->u.iff.body, kind, bad);
+            stdlib_cap_walk_stmt(s->u.iff.else_body, kind, bad); break;
+        case STMT_WHILE:
+            stdlib_cap_walk_expr(s->u.whil.cond, kind, bad);
+            stdlib_cap_walk_stmt(s->u.whil.body, kind, bad); break;
+        case STMT_FOR:
+            stdlib_cap_walk_stmt(s->u.forr.init, kind, bad);
+            stdlib_cap_walk_expr(s->u.forr.cond, kind, bad);
+            stdlib_cap_walk_stmt(s->u.forr.step, kind, bad);
+            stdlib_cap_walk_stmt(s->u.forr.body, kind, bad); break;
+        case STMT_BLOCK: stdlib_cap_walk_stmt(s->u.block.body, kind, bad); break;
+        case STMT_FUNCTION: stdlib_cap_walk_stmt(s->u.func.body, kind, bad); break;
+        case STMT_MAIN: stdlib_cap_walk_stmt(s->u.mainn.body, kind, bad); break;
+        case STMT_TRY:
+            stdlib_cap_walk_stmt(s->u.try_stmt.body, kind, bad);
+            stdlib_cap_walk_stmt(s->u.try_stmt.catch_body, kind, bad); break;
+        case STMT_RUN_BLOCK:
+            /* WASM 沙箱不提供进程; 统一到能力表的专属 E 码与替代方案 */
+            if (kind == MAZ_NATIVE_WASM) {
+                const StdlibCap *c = stdlib_cap_lookup("maz_foreign_exec");
+                err_at(s->line, s->col, 1096,
+                    "标准库能力 '%s' 在 WebAssembly 上不支持 (沙箱无法 spawn 进程); 替代方案: %s",
+                    c->api, c->alt);
+                *bad = 1;
+            }
+            stdlib_cap_walk_stmt(s->u.run_block.body, kind, bad); break;
+        default: break;
+        }
+    }
+}
+static void stdlib_cap_walk_expr(Expr *e, MazNativeKind kind, int *bad) {
+    if (!e) return;
+    switch (e->type) {
+    case EXPR_CALL: {
+        const StdlibCap *c = stdlib_cap_lookup(e->u.call.name);
+        if (c) {
+            CapState st = stdlib_cap_of(c, kind);
+            const char *tgt = kind == MAZ_NATIVE_WASM ? "WebAssembly" :
+                              kind == MAZ_NATIVE_PE ? "Windows PE" : "Linux ELF";
+            if (st == CAP_UNSUPPORTED) {
+                err_at(e->line, e->col, 1096,
+                    "标准库 API '%s' 在 %s 目标上不支持 (%s 层); 替代方案: %s",
+                    c->api, tgt, c->layer, c->alt);
+                *bad = 1;
+            } else if (st == CAP_NATIVE) {
+                /* core 能力的原生实现走语言层入口 (语句/helper), C 接口名不是
+                 * maz 语言层 API; 明确拒绝, 不让 nc_check 静默 E2001 回退 C。 */
+                err_at(e->line, e->col, 1096,
+                    "标准库能力 '%s' 在 %s 上经语言层入口原生支持, 但 C 接口名不是 maz 语言层 API; 替代方案: %s",
+                    c->api, tgt, c->via);
+                *bad = 1;
+            }
+            /* CAP_FALLBACK: 交给 E2001 明确写出构造与原因后再回退 C */
+        }
+        for (int i = 0; i < e->u.call.argc; i++)
+            stdlib_cap_walk_expr(e->u.call.args[i], kind, bad);
+        break;
+    }
+    case EXPR_BINARY:
+        stdlib_cap_walk_expr(e->u.binary.left, kind, bad);
+        stdlib_cap_walk_expr(e->u.binary.right, kind, bad); break;
+    case EXPR_UNARY: stdlib_cap_walk_expr(e->u.unary.operand, kind, bad); break;
+    case EXPR_INDEX:
+        stdlib_cap_walk_expr(e->u.index.base, kind, bad);
+        stdlib_cap_walk_expr(e->u.index.index, kind, bad); break;
+    case EXPR_LEN: stdlib_cap_walk_expr(e->u.len.expr, kind, bad); break;
+    case EXPR_DEREF: stdlib_cap_walk_expr(e->u.deref.ptr, kind, bad); break;
+    case EXPR_FIELD: stdlib_cap_walk_expr(e->u.field.base, kind, bad); break;
+    default: break;
+    }
+}
+static int stdlib_cap_check_program(Stmt *prog, MazNativeKind kind) {
+    int bad = 0;
+    stdlib_cap_walk_stmt(prog, kind, &bad);
+    return bad;
+}
+
+
 /* 直译后端编译入口: 解析源码 → 直接生成目标 */
 static int compile_native_mode(const char *input, const char *output, MazNativeKind kind, int opt_level) {
     long size;
@@ -9638,6 +9851,13 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     /* M1S1: 语义分析 pass (后端无关, 生成前统一执行) */
     if (semantic_check_program(prog) != 0) {
         diag_summary(1045, "语义检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
+        free(src);
+        return 1;
+    }
+    /* M2S9: 标准库能力矩阵检查 (只对直译路径按目标 kind 执行)。
+     * 不支持项报 E1096 + 替代方案, error 级 → compile_c_mode 不回退, 不产产物。 */
+    if (stdlib_cap_check_program(prog, kind) != 0) {
+        diag_summary(1045, "标准库能力检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
         return 1;
     }
@@ -10138,7 +10358,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --uefi          生成 UEFI 注释标记\n");
     fprintf(stderr, "  --with-kmalloc  内置 kmalloc/kfree 内存分配器\n");
     fprintf(stderr, "  --error-format <text|json> 诊断输出格式 (默认 text, CI/编辑器用 json)\n");
-    fprintf(stderr, "  --list-error-codes  列出稳定 E 码表与文档条目\n");
+    fprintf(stderr, "  --list-error-codes  列出稳定 E 码表与文档条目\n");    fprintf(stderr, "  --list-stdlib       列出标准库能力矩阵 (core/std 三态与替代方案)\n");
     fprintf(stderr, "  --version      显示编译器版本\n");
     fprintf(stderr, "  -h, --help     显示本帮助\n");
     fprintf(stderr, "\n诊断格式 (默认 text, 保留 maz 特色文案):\n");
@@ -10225,6 +10445,9 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (strcmp(argv[i], "--list-error-codes") == 0) {
                 diag_list_ecodes();
+                return 0;
+            } else if (strcmp(argv[i], "--list-stdlib") == 0) {
+                diag_list_stdlib();
                 return 0;
             } else if (strncmp(argv[i], "--error-format=", 15) == 0) {
                 const char *v = argv[i] + 15;

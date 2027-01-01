@@ -16,7 +16,7 @@ REGRESSION_SCRIPTS = [
     'test_kernel', 'compare_win_io', 'test_icon_assets',
     'test_let_transform', 'test_buf_type', 'test_compile_cmd_https',
     'test_semantic_check', 'test_diagnostics', 'test_target_dispatch',
-    'test_doc_matrix', 'test_code_size_limit', 'test_heap_builder',
+    'test_doc_matrix', 'test_code_size_limit', 'test_heap_builder', 'test_stdlib_matrix',
 ]
 
 
@@ -78,11 +78,12 @@ def main():
             'test_compile_cmd_https.py',
             'test_code_size_limit.py',
             'test_heap_builder.py',
+            'test_stdlib_matrix.py',
         ]
-        check('F05g README tools/ 列表覆盖全部 21 个脚本',
+        check('F05g README tools/ 列表覆盖全部 22 个脚本',
               all(n in readme for n in expected_tools),
               '缺:' + ','.join(n for n in expected_tools if n not in readme))
-        check('F05h 21 套驱动回归脚本都在',
+        check('F05h 22 套驱动回归脚本都在',
               all(os.path.exists(os.path.join(ROOT, 'tools', n + '.py'))
                   for n in REGRESSION_SCRIPTS), '')
 

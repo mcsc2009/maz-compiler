@@ -563,7 +563,7 @@ Common mappings:
 
 ## 16. Runtime Library
 
-The typed runtime library `maz_runtime.h` provides these C interfaces (invoked automatically by the compiler when needed):
+The three-state annotation (native / C fallback / unsupported + alternative) and per-API carriers are in [STDLIB.en.md](STDLIB.en.md) (Chinese [STDLIB.md](STDLIB.md)); `mazc --list-stdlib` emits the same machine-readable list. An `unsupported` entry reports `E1096` on the direct path with a non-zero exit and no artifact. The typed runtime library `maz_runtime.h` provides these C interfaces (invoked automatically by the compiler when needed):
 
 - **Output**: `maz_print_int/long/double/char/str`, `maz_println`
 - **Input**: `maz_scan_int`, `maz_scan_str`
@@ -686,7 +686,9 @@ Notes:
 | `let` transforms and custom carry | ✅ | ✅ (`mh_round`) | ✅ (`mh_round`) | ✅ (`WH_ROUND`) |
 | External runtime spawn | ✅ | ✅ (raw syscalls) | ✅ (15-entry IAT) | ❌ explicitly excluded |
 | `try` / `?` / `extern` / `arena` / kernel statements | ✅ | `E2001` fallback | `E2001` fallback | `E2001` fallback |
+| Standard library core (strings/containers/IO/math) | ✅ | ✅ (helpers) | ✅ (helpers) | ✅ (host imports) |
+| Standard library std (regex/threads/socket·TLS C interfaces) | ✅ | ❌ E1096 + alternative | ❌ E1096 + alternative | ❌ E1096 + alternative |
 
 Beyond the compact-tier gap (ELF `0x3F00` / PE `0x2C00`) the extended tier takes over via a 2nd ELF `PT_LOAD` / 3rd PE `.text2` section, with data/heap addresses unchanged; 5k-line programs compile on the zero-dependency path (see the README "Code-size tiers" section and `test_code_size_limit.py`). LLVM IR mode does not support `buf(N)` or `let` transforms.
 
-Read the table as three states — **native / C fallback / unsupported**: ✅ is native, `E2001 fallback` is C fallback (only for legal but unimplemented constructs), ❌ is unsupported with a dedicated E-code. States are bound to regressions: semantics and diagnostics via `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`, four-path capabilities via `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`, and the doc three-state assertions via `test_doc_matrix.py`.
+Read the table as three states — **native / C fallback / unsupported**: ✅ is native, `E2001 fallback` is C fallback (only for legal but unimplemented constructs), ❌ is unsupported with a dedicated E-code. States are bound to regressions: semantics and diagnostics via `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`, four-path capabilities via `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`, and the doc three-state assertions via `test_doc_matrix.py`; stdlib per-API states and cross-backend equivalence are in [STDLIB.en.md](STDLIB.en.md) / `test_stdlib_matrix.py`.

@@ -198,9 +198,10 @@ main {
         # ---- E08: WASM 排除 spawn 功能 (负向断言) ----
         r = run([mazc, '--allow-runtime', '--target', 'wasm', 't.txt', '-o', 'z.wasm'])
         wasm_exists = os.path.exists(os.path.join(tmp, 'z.wasm'))
-        check('E08 WASM 明确拒绝 spawn, 不产 .wasm',
+        check('E08 WASM 明确拒绝 spawn (M2S9 统一到 E1096 + 替代方案), 不产 .wasm',
               r.returncode != 0 and not wasm_exists
-              and 'WASM 沙箱装不下' in r.stderr, r.stderr.strip()[:160])
+              and 'E1096' in r.stderr and '标准库能力' in r.stderr
+              and '替代方案' in r.stderr, r.stderr.strip()[:160])
         nw_m = re.search(r'static int nw_stmt\([^)]*\)\s*\{(.*?)\n\}',
                          natsrc, re.S)
         nw_body = nw_m.group(1) if nw_m else ''

@@ -494,8 +494,9 @@ int main(int argc, char **argv) {
 
         # ---- 其他目标仍按边界拒绝 ----
         r2 = run([mazc, '--allow-runtime', '--target', 'wasm', 't.txt', '-o', 'z.wasm'])
-        check('WASM 仍专属拒绝 spawn',
-              r2.returncode != 0 and 'WASM 沙箱装不下' in r2.stderr,
+        check('WASM 仍专属拒绝 spawn (M2S9 统一到 E1096 + 替代方案)',
+              r2.returncode != 0 and 'E1096' in r2.stderr
+              and '沙箱无法 spawn 进程' in r2.stderr,
               r2.stderr.strip()[:160])
         r3 = run([mazc, '--allow-runtime', 't.txt', '-o', 'z.elf'])
         check('P4 ELF 直译 syscall 路径已接入 (不再回退 C)',
