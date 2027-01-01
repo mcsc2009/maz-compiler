@@ -316,7 +316,7 @@ print(1)
         bad = []
         for d in diag_samples:
             for ln in d.splitlines():
-                if re.match(r'^(?:error|warning|note|编译器小姐)\[E', ln) and 'E1002' not in ln \
+                if re.match(r'^编译器小姐\[(?:error|warning|note)\]\[E', ln) and 'E1002' not in ln \
                         and 'E1045' not in ln and not re.search(r'\[E\d+\]\[\d+:\d+\]', ln):
                     bad.append(ln)
         check('C13 具体诊断 E码 + [行:列]', not bad, 'bad=%d' % len(bad))

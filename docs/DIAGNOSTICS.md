@@ -5,19 +5,20 @@
 
 ## 输出格式
 
-默认文本格式 (**maz 特色文案, 始终保留, 无开关**, 仍可正则解析):
+默认文本格式 (**maz 特色文案 + severity 分级, 始终保留, 无开关**, 仍可正则解析):
 
 ```
-编译器小姐[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
+编译器小姐[error][E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
 ```
 
 - `编译器小姐`: 固定前缀; 沙雕正文是本项目特色, 不做规范化、不降级为附注
+- `[severity]`: `error` / `warning` / `note`, **恒定输出**, 是诊断严谨性底线
 - `[E码]`: 稳定编号, 见下表
 - `[行:列]`: 源码位置 (汇总行无位置)
 - 消息: 具体原因, 类型错误含期望/实际类型
 
-**severity 分级不在文本里重复**, 以免冲淡文案风格; 由 `--error-format=json`
-的 `severity` 字段 (`error` / `warning` / `note`) 与内部 `DiagSeverity` 枚举承担。
+文本里的 `[severity]` 与 `--error-format=json` 的 `severity` 字段同源,
+都由内部 `DiagSeverity` 枚举 (`error` / `warning` / `note`) 产生, 两处不会漂移。
 
 `--error-format=json` 是显式结构化输出, 每行一个 JSON 对象, 字段固定:
 `severity`, `code`, `line`, `col`, `message`, `title`, `doc`。

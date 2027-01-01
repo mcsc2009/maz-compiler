@@ -52,24 +52,29 @@ def main():
         # ---------- A. 默认文本格式 (工具链稳定契约) ----------
         r = run([mazc, 'bad.maz', '-o', 'a.out'])
         lines = [l for l in r.stderr.strip().splitlines() if l.strip()]
-        pat = re.compile(r'^编译器小姐\[(E\d+)\](?:\[(\d+):(\d+)\])?: (.*)$')
+        pat = re.compile(r'^编译器小姐\[(error|warning|note)\]\[(E\d+)\](?:\[(\d+):(\d+)\])?: (.*)$')
         parsed = [pat.match(l) for l in lines]
-        check('A01 每条诊断都是 编译器小姐[E码][行:列]: 消息 (默认特色文案)',
+        check('A01 每条诊断都是 编译器小姐[severity][E码][行:列]: 消息',
               r.returncode != 0 and all(parsed) and len(parsed) >= 2,
               r.stderr.strip().replace('\n', ' | ')[:150])
         check('A02 具体诊断 E1090 带行列, 汇总行 E1045 无行列',
-              any(m and m.group(1) == 'E1090' and m.group(2) == '3' and m.group(3) == '20'
-                  for m in parsed)
-              and any(m and m.group(1) == 'E1045' and m.group(2) is None for m in parsed), '')
-        check('A03 沙雕前缀保留、消息含期望/实际类型、无 severity 文本前缀',
-              any('期望 int, 实际 txt' in (m.group(4) if m else '') for m in parsed)
+              any(m and m.group(1) == 'error' and m.group(2) == 'E1090'
+                  and m.group(3) == '3' and m.group(4) == '20' for m in parsed)
+              and any(m and m.group(1) == 'error' and m.group(2) == 'E1045'
+                      and m.group(3) is None for m in parsed), '')
+        check('A03 沙雕前缀+severity 保留、消息含期望/实际类型',
+              any('期望 int, 实际 txt' in (m.group(5) if m else '') for m in parsed)
               and '内部错误' not in r.stderr
-              and '编译器小姐[E1090]' in r.stderr
-              and not re.search(r'^(error|warning|note)\[E', r.stderr, re.M), '')
+              and '编译器小姐[error][E1090]' in r.stderr
+              and all(m and m.group(1) == 'error' for m in parsed), '')
         check('A04 诊断确定性 (同输入两次输出逐字一致)',
               run([mazc, 'bad.maz', '-o', 'a2.out']).stderr == r.stderr, '')
         check('A05 语义错误不产产物',
               not os.path.exists(os.path.join(tmp, 'a.out')), '')
+        check('A06 文本 [severity] 与 JSON severity 字段同源',
+              any(o['code'] == 'E1090' and o['severity'] == 'error'
+                  for o in _objs(run([mazc, '--error-format=json', 'bad.maz', '-o', 'a6.out']).stderr))
+              and '编译器小姐[error][E1090]' in r.stderr, '')
 
         # ---------- B. --error-format=json ----------
         rj = run([mazc, '--error-format=json', 'bad.maz', '-o', 'b.out'])
@@ -123,7 +128,7 @@ def main():
               'E3007' in rfun.stderr and rfun.returncode != 0,
               rfun.stderr.strip().splitlines()[0][:100] if rfun.stderr.strip() else '')
         check('C06 默认文本恒定人格化, 源码/帮助中无 --fun 残留',
-              '编译器小姐[E1090][3:20]' in r.stderr
+              '编译器小姐[error][E1090][3:20]' in r.stderr
               and '--fun' not in csrc and 'g_diag_fun' not in csrc
               and '--fun' not in run([mazc, '--help']).stderr, '')
         check('C06b json 是唯一例外 (显式结构化输出), 不混入文本前缀',
@@ -154,15 +159,16 @@ def main():
         usage = csrc[csrc.index('static void print_usage'):csrc.index('#ifndef MAZC_AS_LIBRARY')]
         outside = [l for l in csrc.replace(dp, '').replace(usage, '').splitlines()
                    if '编译器小姐[E' in l and 'fprintf(stderr' in l]
-        check('D06 人格化前缀是 diag_print 默认分支的唯一文本格式',
-              not outside and dp.count('编译器小姐[E%d]') == 2
+        check('D06 人格化前缀+severity 是 diag_print 默认分支的唯一文本格式',
+              not outside and dp.count('编译器小姐[%s][E%d]') == 2
               and 'g_diag_fun' not in dp and 'diag_native(nerr)' in csrc, '')
 
         doc = (os.path.exists(os.path.join(ROOT, 'docs', 'DIAGNOSTICS.md'))
                and open(os.path.join(ROOT, 'docs', 'DIAGNOSTICS.md'), encoding='utf-8').read())
         check('D07 docs/DIAGNOSTICS.md 与 E 码表逐项对应 (doc 锚点不悬空)',
               bool(doc) and all(('id="e%04d"' % int(c)) in doc for c in listed)
-              and '编译器小姐[E1090][3:20]' in doc and '--fun' not in doc, '')
+              and '编译器小姐[error][E1090][3:20]' in doc and '--fun' not in doc
+              and '[severity]' in doc, '')
         print('-' * 100)
         print('结果: %s —— M1S2 诊断契约有格式/JSON/分级/E 码表回归覆盖'
               % ('全部通过' if ok else '有失败项'))

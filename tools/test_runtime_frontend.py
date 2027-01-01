@@ -137,11 +137,11 @@ main {
         ]:
             allerr.append(compile_(src, extra).stderr)
         joined = '\n'.join(allerr)
-        codes = re.findall(r'(?:error|warning|note|编译器小姐)\[(E\d+)\]', joined)
+        codes = re.findall(r'\[(E\d+)\]', joined)
         # E1002/E1045 是阶段汇总行, 按既有诊断体系惯例不带 [行:列]
         summary = ('E1002', 'E1045', 'E4001')  # 阶段/工具链汇总行按惯例不带 [行:列]
         bad = [ln for ln in joined.splitlines()
-               if re.match(r'^(?:error|warning|note|编译器小姐)\[E', ln)
+               if re.match(r'^编译器小姐\[(?:error|warning|note)\]\[E', ln)
                and not any(('[' + c + ']') in ln for c in summary)
                and not re.search(r'\[E\d+\]\[\d+:\d+\]', ln)]
         check('C13 具体诊断都是 E码 + [行:列]', len(codes) > 0 and not bad,

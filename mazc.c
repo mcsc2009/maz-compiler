@@ -213,11 +213,11 @@ static int g_last_tok_col = 1; /* 最近消费 token 的 1-based 起始列 */
 
 /* ================= M1S2: 稳定诊断契约 =================
  * 三类 severity: error / warning / note。
- * 默认文本格式 (maz 特色文案, 始终保留, 无开关):
- *     编译器小姐[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
- *   汇总行无位置: 编译器小姐[E1002]: 解析阶段发现 1 个错误
- *   格式仍可正则解析 (固定前缀 + E 码 + [行:列]); severity 不在文本里重复,
- *   以免冲淡沙雕文案 —— 分级由 JSON 的 severity 字段与内部枚举承担。
+ * 默认文本格式 (maz 特色文案, 始终保留, 无开关; severity 是严谨性底线):
+ *     编译器小姐[error][E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
+ *   汇总行无位置: 编译器小姐[error][E1002]: 解析阶段发现 1 个错误
+ *   固定前缀 + [severity] + [E码] + [行:列] + 沙雕正文, 可正则解析;
+ *   severity 三值 error / warning / note, 与 JSON 的 severity 字段同源。
  * --error-format=json: 显式结构化输出, 每行一个 JSON 对象, 字段固定
  *     {"severity":"error","code":"E1090","line":3,"col":20,
  *      "message":"...","title":"...","doc":"..."}
@@ -304,11 +304,11 @@ static void diag_print(DiagSeverity sev, int line, int col, int ecode, const cha
         fprintf(stderr, "\",\"title\":\"%s\",\"doc\":\"docs/DIAGNOSTICS.md#e%04d\"}\n",
                 diag_ecode_title(ecode), ecode);
     } else {
-        /* 默认文本: 人格化前缀 + E 码 + [行:列] + 沙雕文案, 恒定不变。 */
+        /* 默认文本: 人格化前缀 + severity + E 码 + [行:列] + 沙雕文案, 恒定不变。 */
         if (line >= 0)
-            fprintf(stderr, "编译器小姐[E%d][%d:%d]: %s\n", ecode, line, col, msg);
+            fprintf(stderr, "编译器小姐[%s][E%d][%d:%d]: %s\n", sn, ecode, line, col, msg);
         else
-            fprintf(stderr, "编译器小姐[E%d]: %s\n", ecode, msg);
+            fprintf(stderr, "编译器小姐[%s][E%d]: %s\n", sn, ecode, msg);
     }
 }
 static void diag_emit_va(DiagSeverity sev, int line, int col, int ecode,
@@ -10022,8 +10022,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --version      显示编译器版本\n");
     fprintf(stderr, "  -h, --help     显示本帮助\n");
     fprintf(stderr, "\n诊断格式 (默认 text, 保留 maz 特色文案):\n");
-    fprintf(stderr, "  编译器小姐[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
-    fprintf(stderr, "  severity (error/warning/note) 分级见 --error-format=json\n");
+    fprintf(stderr, "  编译器小姐[error][E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
+    fprintf(stderr, "  [severity] 三值: error / warning / note (严谨性底线, 恒定输出)\n");
     fprintf(stderr, "  --error-format=json 时每行一个 JSON 对象, 字段:\n");
     fprintf(stderr, "  severity, code, line, col, message, title, doc\n");
     fprintf(stderr, "  E 码表见 docs/DIAGNOSTICS.md (或 --list-error-codes)\n");
