@@ -511,4 +511,11 @@ static const unsigned char maz_helper_win_code[] = {
 static const uint32_t maz_helper_win_offs[MAZ_HELPER_WIN_COUNT] = {
     0,80,224,320,352,512,608,656,672,704,1024,1184,1216,1232,1936,2064,2352,2528,2944,3264,3520,6160,6480,6752,7376,7520,7840,
 };
+#define MAZ_HELPER_WIN_IAT_PATCH_COUNT 29
+static const uint32_t maz_helper_win_iat_patch_offs[MAZ_HELPER_WIN_IAT_PATCH_COUNT] = {
+    2097,2109,2650,2674,2808,2825,2887,3073,3166,3179,3249,3473,3492,3941,4158,4392,4410,4542,4592,4621,4628,4657,4704,5101,5538,5734,5754,5794,6020,
+};
+static const uint8_t maz_helper_win_iat_patch_idx[MAZ_HELPER_WIN_IAT_PATCH_COUNT] = {
+    0,3,4,5,3,6,6,4,1,6,4,4,6,7,8,9,6,1,14,0,10,11,3,3,6,1,6,13,12,
+};
 #endif

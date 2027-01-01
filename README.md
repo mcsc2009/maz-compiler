@@ -124,11 +124,15 @@
 | `https_*` 禁长链、`compile_cmd` 编译期挂点 | 原生支持 | `test_compile_cmd_https.py` |
 | 外部运行时 spawn（ELF 裸 syscall / PE 15 项 IAT） | 原生支持；**WASM 不支持**（沙箱排除） | `test_foreign_elf.py` / `test_foreign_pe.py` |
 | 图标单源与派生一致性、`.rsrc` 接入 | 原生支持 | `test_icon_assets.py` |
-| `try` / `?` / `extern` / `arena` / 内核语句、代码段超物理上限 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
+| `try` / `?` / `extern` / `arena` / 内核语句 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
+| 代码规模分档（紧凑档 / 扩展档，5k 行级程序零依赖直译） | 原生支持 | `test_code_size_limit.py` |
 | `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
 | CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
 
 三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。
+
+**代码规模分档（S7）**：紧凑档代码紧接文件头，数据段固定在 RVA `0x4000`（ELF `0x3F00` / PE `0x2C00` 的间距）；超过该间距就切到**扩展档**——代码整体搬到堆之后 RVA `0x2014000`，数据段与堆的绝对地址保持不变，ELF 加第 2 个 `PT_LOAD`、PE 加第 3 个 `.text2` 节，文件里不写 32MB BSS 空洞。PE helper blob 内指向 IAT 槽位的 REL32 由生成层按新代码基址 patch（偏移表由 `gen_helpers_win.py` 导出），两份 blob 的机器码字节不变。因此 5k–10k 行程序不再回退 C；仅当代码超过 8MB 绝对保护上限才回退。
+
 
 ---
 
@@ -171,7 +175,7 @@
 | `create a(int),a(long),a(double).` 同名多类型 | **原生支持**（局部变量表 `(name, type)` 复合键；WASM `nw_*` 同等复合键） | C 回退按符号表类型过滤消歧 |
 | `buf(N)` 字符缓冲区 | **原生支持**（四路径一致，内联 N 字节） | LLVM IR 模式不支持；整体赋值/拼接/函数参数/struct 字段请用 `txt` |
 | `let` 变量变换与舍入策略 | **原生支持**（四路径一致，`mh_round` / `WH_ROUND` helper） | LLVM IR 模式报 `E1079` |
-| 代码超过代码段物理上限（ELF `0x3F00` / PE `0x2C00`） | 不支持（长链等大代码量场景） | C 工具链（`E2001`） |
+| 代码超过紧凑档间距（ELF `0x3F00` / PE `0x2C00`） | **自动切扩展档**（代码搬到堆之后，ELF 第 2 个 `PT_LOAD` / PE `.text2` 节；数据段与堆地址不变） | 无需回退；仅超过 8MB 绝对保护上限才回 C |
 
 **`https_*` 的两条路径要分清**：直译后端原生完成（禁长链后无需 C 回退），ELF 侧用裸 `socket`/`connect`/`read`/`write` 实现明文 `http://` + 点分 IPv4，PE 侧复用已有 15 项 kernel32 IAT 调系统 `curl.exe`（因此也支持 `https://`），WASM 侧由宿主 `https_get`/`https_post` import 发真实请求并写回线性内存。只有 **C 回退路径**仍走 `maz_https_get/post`：编译时若关闭 curl（`-DMAZ_ENABLE_CURL=0`，或 Windows MinGW 无 libcurl/OpenSSL 开发库），它们是桩实现，只返回空值/错误码；需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库（`libcurl4-openssl-dev`）。
 
@@ -363,7 +367,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **20 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **21 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -387,6 +391,7 @@ maz/
 | `test_diagnostics.py` | M1S2 稳定诊断契约（文本/JSON/分级/E 码表/CLI） |
 | `test_target_dispatch.py` | M1S3 目标精确分派、产物头字段断言、假成功防线 |
 | `test_doc_matrix.py` | M1S5 中英双文文档断言（三态、诊断表、版本口径、旧数字） |
+| `test_code_size_limit.py` | M2S7 代码规模分档（5k 行 ELF 真跑、PE 三节与 IAT REL32 patch、紧凑档不回归） |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 

@@ -434,7 +434,7 @@ let Python run (code(txt)) { ... }
 | 原生 Windows PE 直译 | 扩 IAT 到 15 项 kernel32 导入、内嵌 spawn helper blob、代码段重排到 `0x1400`，零 CRT；spawn 全链路由全 IAT 桩在 Linux 上动态验证 |
 | 原生 Linux ELF 直译 | 裸 syscall `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4`，零 libc；默认目标即产出原生 ELF，`ldd` 不出现 libc |
 
-两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。诊断与退出码归一化、值格式化与解析回填、换行协议、30 秒超时、stderr 回显、大输入临时文件中转都已覆盖。直译后端的代码段上限按目标区分（ELF `0x3F00`、PE `0x2C00`），过长链会回退 C。
+两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。诊断与退出码归一化、值格式化与解析回填、换行协议、30 秒超时、stderr 回显、大输入临时文件中转都已覆盖。直译后端按代码规模分档：紧凑档间距按目标区分（ELF `0x3F00`、PE `0x2C00`），超过就自动切扩展档（代码搬到堆之后），不再因长链回退 C；见 README「代码规模分档」。
 
 ---
 
@@ -691,6 +691,6 @@ maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数
 | 外部运行时编排 spawn | ✅ | ✅（裸 syscall） | ✅（15 项 IAT） | ❌ 明确排除 |
 | `try` / `?` / `extern` / `arena` / 内核语句 | ✅ | E2001 回退 | E2001 回退 | E2001 回退 |
 
-超出代码段物理上限（ELF `0x3F00` / PE `0x2C00`）时按设计回退 C 工具链。LLVM IR 模式不支持 `buf(N)` 与 `let` 变换。
+代码超出紧凑档间距（ELF `0x3F00` / PE `0x2C00`）时自动切到扩展档，由 ELF 第 2 个 `PT_LOAD` / PE 第 3 个 `.text2` 节承载，数据段与堆地址不变，5k 行级程序零依赖直译通过（口径见 README「代码规模分档」与 `test_code_size_limit.py`）。LLVM IR 模式不支持 `buf(N)` 与 `let` 变换。
 
 上表按**原生支持 / 回退 C / 不支持**三态读：✅ 为原生支持，`E2001 回退` 为回退 C（只对合法但未实现的构造），❌ 为不支持且给专属 E 码。三态绑定回归脚本——语义与诊断见 `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`，四路径能力见 `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`，文档三态断言见 `test_doc_matrix.py`。

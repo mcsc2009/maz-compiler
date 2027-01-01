@@ -52,7 +52,8 @@ def main():
           and len(re.findall(r'^\| .*\|.*`test_.*\.py`', re_, re.M)) >= 10)
     for name in ('test_semantic_check.py', 'test_diagnostics.py',
                  'test_target_dispatch.py', 'test_doc_matrix.py',
-                 'test_compile_cmd_https.py', 'test_icon_assets.py'):
+                 'test_compile_cmd_https.py', 'test_icon_assets.py',
+                 'test_code_size_limit.py'):
         check('B03 三态绑定脚本 %s 在双文与 CI 清单中' % name,
               name in rz and name in re_ and name in suite)
     check('B04 三态边界由 E2001 / E1099 划定 (中英口径一致)',

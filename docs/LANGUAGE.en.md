@@ -430,7 +430,7 @@ Front-end syntax, AST, diagnostics, runtime core, runtime path variables, native
 | Native Windows PE direct | IAT extended to 15 kernel32 imports, embedded spawn helper blob, code section relocated to `0x1400`, no CRT; full spawn chain dynamically verified by a full IAT stub on Linux |
 | Native Linux ELF direct | Raw syscalls `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4`, no libc; the default target emits native ELF and `ldd` shows no libc |
 
-Both helper blobs share one set of `MH_IDX_FOREIGN_*` indices. Diagnostic and exit-code normalization, value formatting and parse-back, the newline protocol, a 30-second timeout, stderr echo and large-input temp-file relay are all covered. Direct-back-end code-section limits differ by target (ELF `0x3F00`, PE `0x2C00`); overly long chains fall back to C.
+Both helper blobs share one set of `MH_IDX_FOREIGN_*` indices. Diagnostic and exit-code normalization, value formatting and parse-back, the newline protocol, a 30-second timeout, stderr echo and large-input temp-file relay are all covered. Direct back ends use code-size tiers: the compact-tier gap differs by target (ELF `0x3F00`, PE `0x2C00`); beyond it the extended tier moves code past the heap, so long chains no longer fall back to C (see the README "Code-size tiers" section).
 
 ---
 
@@ -687,6 +687,6 @@ Notes:
 | External runtime spawn | ✅ | ✅ (raw syscalls) | ✅ (15-entry IAT) | ❌ explicitly excluded |
 | `try` / `?` / `extern` / `arena` / kernel statements | ✅ | `E2001` fallback | `E2001` fallback | `E2001` fallback |
 
-Exceeding the physical code-section limit (ELF `0x3F00` / PE `0x2C00`) falls back to the C toolchain by design. LLVM IR mode does not support `buf(N)` or `let` transforms.
+Beyond the compact-tier gap (ELF `0x3F00` / PE `0x2C00`) the extended tier takes over via a 2nd ELF `PT_LOAD` / 3rd PE `.text2` section, with data/heap addresses unchanged; 5k-line programs compile on the zero-dependency path (see the README "Code-size tiers" section and `test_code_size_limit.py`). LLVM IR mode does not support `buf(N)` or `let` transforms.
 
 Read the table as three states — **native / C fallback / unsupported**: ✅ is native, `E2001 fallback` is C fallback (only for legal but unimplemented constructs), ❌ is unsupported with a dedicated E-code. States are bound to regressions: semantics and diagnostics via `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`, four-path capabilities via `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`, and the doc three-state assertions via `test_doc_matrix.py`.

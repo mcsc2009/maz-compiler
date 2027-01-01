@@ -90,6 +90,9 @@ IAT_RVA = 0x1280    # 与 maz_native.h 的 NC_PE_IAT_RVA 一致 (P3 重布局)
 CODE_RVA = 0x1400   # 与 NC_PE_CODE_RVA 一致; helper blob 从此处发射
 
 reloc_count = 0
+# S7: 记录 blob 内所有 "到 PE IAT 固定槽位" 的 REL32 位置, 供扩展代码档
+# (代码段搬到堆之后) 时按新代码基址重算; blob 字节本身仍按 CODE_RVA 生成。
+iat_patches = []   # (blob 内偏移, IMPORTS 索引)
 for fn in ORDER:
     s = text_secs[fn]
     base = func_off[fn]
@@ -106,9 +109,12 @@ for fn in ORDER:
             assert api in IMPORTS, f'unknown Win32 import {api}'
             # 目标绝对地址 = NC_IMAGE_BASE + IAT_RVA + idx*8; blob 起始 = NC_IMAGE_BASE + CODE_RVA
             S = IAT_RVA + IMPORTS.index(api) * 8 - CODE_RVA
+            iat_patches.append((None, IMPORTS.index(api)))  # 偏移在下面按 P 填
         else:
             raise RuntimeError(f'unresolved sym {nm} in {fn}')
         P = base + r_off
+        if iat_patches and iat_patches[-1][0] is None:
+            iat_patches[-1] = (P, iat_patches[-1][1])
         # COFF REL32 的 addend 编码在指令原有 disp32 中 (如 comisd 0x10(%rip))
         in_place, = struct.unpack_from('<i', blob, P)
         disp = (S + in_place - (P + 4)) & 0xFFFFFFFF  # IMAGE_REL_AMD64_REL32
@@ -124,6 +130,14 @@ for i in range(0, len(blob), 16):
 lines += ['};', f'#define MAZ_HELPER_WIN_COUNT {len(ORDER)}',
           'static const uint32_t maz_helper_win_offs[MAZ_HELPER_WIN_COUNT] = {']
 lines.append('    ' + ','.join(str(func_off[fn]) for fn in ORDER) + ',')
+lines += ['};',
+          f'#define MAZ_HELPER_WIN_IAT_PATCH_COUNT {len(iat_patches)}',
+          'static const uint32_t maz_helper_win_iat_patch_offs[MAZ_HELPER_WIN_IAT_PATCH_COUNT] = {']
+lines.append('    ' + ','.join(str(p) for p, _ in iat_patches) + ',')
+lines += ['};',
+          'static const uint8_t maz_helper_win_iat_patch_idx[MAZ_HELPER_WIN_IAT_PATCH_COUNT] = {']
+lines.append('    ' + ','.join(str(i) for _, i in iat_patches) + ',')
 lines += ['};', '#endif', '']
 open(out, 'w').write('\n'.join(lines))
-print(f'generated {out}: {len(blob)} bytes, {len(ORDER)} funcs, {reloc_count} relocs patched')
+print(f'generated {out}: {len(blob)} bytes, {len(ORDER)} funcs, '
+      f'{reloc_count} relocs patched, {len(iat_patches)} IAT patches exported')

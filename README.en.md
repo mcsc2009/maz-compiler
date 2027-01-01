@@ -124,11 +124,15 @@ Key implementation files:
 | `https_*` no-chain, `compile_cmd` compile-time hook | native | `test_compile_cmd_https.py` |
 | External runtime spawn (ELF raw syscalls / PE 15-entry IAT) | native; **unsupported on WASM** (sandbox exclusion) | `test_foreign_elf.py` / `test_foreign_pe.py` |
 | Icon single source / derivatives / `.rsrc` wiring | native | `test_icon_assets.py` |
-| `try` / `?` / `extern` / `arena` / kernel statements, code-section size limit | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
+| `try` / `?` / `extern` / `arena` / kernel statements | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
+| Code-size tiers (compact / extended, 5k-line programs via the direct back end) | native | `test_code_size_limit.py` |
 | `generic` generics, WASM kernel privileged instructions | **unsupported** (`E1016` / `E3010`) | `test_trust_me.py` / `test_kernel.py` |
 | CI suite list, explicit SKIP reporting, prebuilt smoke | native | `test_p6_release.py` / `test_doc_matrix.py` |
 
 The states are not rhetoric: `native` vs `C fallback` is delimited by `E2001` and `E1099`, and `unsupported` must carry a dedicated E-code with non-zero exit and no artifact.
+
+**Code-size tiers (S7)**: in the compact tier code follows the file header and data stays at RVA `0x4000` (a gap of ELF `0x3F00` / PE `0x2C00`); beyond that gap the **extended tier** moves the whole code block past the heap to RVA `0x2014000`. Data/heap absolute addresses are unchanged, ELF gains a second `PT_LOAD` and PE a third `.text2` section, and no 32MB BSS hole is written to the file. REL32 entries in the PE helper blob that point at IAT slots are patched by the codegen layer against the new code base (offset table exported by `gen_helpers_win.py`); neither blob's machine-code bytes change. So 5k–10k-line programs no longer fall back to C; only the 8MB absolute guard limit does.
+
 
 ---
 
@@ -172,7 +176,7 @@ Constructs outside the native subset print `[E2001][line:col]` and fall back to 
 | `create a(int),a(long),a(double).` same-name multi-type | **native** (local table `(name, type)` composite key; WASM `nw_*` uses the same composite key) | C fallback disambiguates by type through the symbol table |
 | `buf(N)` character buffer | **native** (identical on all four paths, inline N bytes) | unsupported in LLVM IR mode; use `txt` for whole-value assignment / concatenation / function args / struct fields |
 | `let` variable transform and rounding | **native** (identical on all four paths, `mh_round` / `WH_ROUND` helpers) | LLVM IR mode reports `E1079` |
-| Code exceeding the physical code-section limit (ELF `0x3F00` / PE `0x2C00`) | unsupported (e.g. very long chains) | C toolchain (`E2001`) |
+| Code exceeding the compact-tier gap (ELF `0x3F00` / PE `0x2C00`) | **auto-switches to the extended tier** (code moves past the heap; 2nd ELF `PT_LOAD` / PE `.text2`; data/heap addresses unchanged) | no fallback; only the 8MB absolute guard falls back to C |
 
 Runtime stubs for `https_get`: when curl is disabled at build time (`-DMAZ_ENABLE_CURL=0`, or Windows MinGW without libcurl/OpenSSL dev packages), `maz_https_get/post` and the TLS family are **stubs** returning empty values / error codes instead of performing requests. To make real requests, build the runtime on Linux with curl/OpenSSL development packages (`libcurl4-openssl-dev`).
 
@@ -349,7 +353,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **20 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **21 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -373,6 +377,7 @@ The repository ships **20 self-contained regression suites** (they build `mazc` 
 | `test_diagnostics.py` | M1S2 stable diagnostics contract (text / JSON / levels / E-code table / CLI) |
 | `test_target_dispatch.py` | M1S3 exact target dispatch, artifact-header assertions, false-success guard |
 | `test_doc_matrix.py` | M1S5 bilingual doc assertions (three states, diagnostics table, version state, stale numbers) |
+| `test_code_size_limit.py` | M2S7 code-size tiers (5k-line ELF real run, PE 3 sections + IAT REL32 patch, compact tier non-regression) |
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 

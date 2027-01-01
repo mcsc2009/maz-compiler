@@ -15,6 +15,8 @@ REGRESSION_SCRIPTS = [
     'test_bugfix_regression', 'test_trust_me', 'test_no_suffix_magic',
     'test_kernel', 'compare_win_io', 'test_icon_assets',
     'test_let_transform', 'test_buf_type', 'test_compile_cmd_https',
+    'test_semantic_check', 'test_diagnostics', 'test_target_dispatch',
+    'test_doc_matrix', 'test_code_size_limit',
 ]
 
 
@@ -59,8 +61,9 @@ def main():
         check('F05e README 直译后端边界表三行齐备',
               '| `set` / `let ... run` 外部运行时编排 |' in readme
               and '同名多类型' in readme and '**原生支持**（局部变量表' in readme
-              and '代码超过代码段物理上限' in readme
-              and '0x3F00' in readme and '0x2C00' in readme, '')
+              and '代码超过紧凑档间距' in readme
+              and '0x3F00' in readme and '0x2C00' in readme
+              and 'test_code_size_limit.py' in readme, '')
         check('F05f README 写明 --allow-runtime 信任模型',
               '--allow-runtime' in readme and '不能替代' in readme
               and 'E1077' in readme, '')
@@ -73,11 +76,12 @@ def main():
             'test_kernel.py', 'run_kernel.py', 'run_wasm.js',
             'gen_icon_assets.py', 'test_icon_assets.py',
             'test_compile_cmd_https.py',
+            'test_code_size_limit.py',
         ]
-        check('F05g README tools/ 列表覆盖全部 19 个脚本',
+        check('F05g README tools/ 列表覆盖全部 20 个脚本',
               all(n in readme for n in expected_tools),
               '缺:' + ','.join(n for n in expected_tools if n not in readme))
-        check('F05h 15 套驱动回归脚本都在',
+        check('F05h 20 套驱动回归脚本都在',
               all(os.path.exists(os.path.join(ROOT, 'tools', n + '.py'))
                   for n in REGRESSION_SCRIPTS), '')
 

@@ -72,10 +72,19 @@ enum {
 /* P3/P4: ELF 与 Win32 两份 helper blob 的 ORDER 完全一致 (25 项),
  * 因此共用 maz_native_helpers.h 的 MH_IDX_FOREIGN_* 索引即可:
  * ng_call_h 会按 c->is_pe 选对应的 maz_helper_offs[] / maz_helper_win_offs[]。 */
-/* 代码段到数据段的物理间距 (R3 连带核对): PE 从 0x1400 起, ELF 从 0x100 起,
- * 数据段都在 RVA 0x4000; 按目标分别取上限, 不因 PE 重布局误伤 ELF 长链。 */
+/* 档 0 (紧凑档): 代码紧接文件头, 数据段固定在 RVA 0x4000, 二者间距即上限
+ * (R3 连带核对: PE 从 0x1400 起, ELF 从 0x100 起, 按目标分别取上限)。 */
 #define NC_MAX_CODE_SIZE_PE  (0x4000u - NC_PE_CODE_RVA)   /* 0x2C00 = 11264B */
 #define NC_MAX_CODE_SIZE_ELF (0x4000u - 0x100u)            /* 0x3F00 = 16128B */
+/* S7 档 1 (扩展档): 代码整体搬到堆之后 (RVA 0x2014000), 数据段与堆的绝对
+ * 地址保持不变, helper blob 的 0x404000 / 0x414000 / 0x2414000 硬编码仍有效。
+ * ELF 加第 2 个 PT_LOAD, PE 加第 3 个 .text2 节; PE helper blob 内指向 IAT
+ * 槽位的 REL32 由 nc_emit_helpers 按新代码基址 patch (导出表见
+ * maz_native_helpers_win.h 的 maz_helper_win_iat_patch_*)。 */
+#define NC_EXT_CODE_RVA      0x2014000u
+#define NC_ELF_CODE_ADDR_EXT (NC_IMAGE_BASE + NC_EXT_CODE_RVA)
+#define NC_PE_CODE_ADDR_EXT  (NC_IMAGE_BASE + NC_EXT_CODE_RVA)
+#define NC_MAX_CODE_SIZE      (8u * 1024u * 1024u)  /* 绝对保护上限 8MB */
 #define NC_MAX_DATA_SIZE (64 * 1024)   /* 文件内实际数据段大小 (字符串常量 + 缓冲) */
 /* 数据段布局 (与 maz_native_helpers.c 一致):
  *   0x404000        : heap_ptr
@@ -2291,6 +2300,17 @@ static void nc_emit_helpers(NC *c) {
     const uint32_t *hoffs = c->is_pe ? maz_helper_win_offs : maz_helper_offs;
     size_t hsize = c->is_pe ? MAZ_HELPER_WIN_CODE_SIZE : MAZ_HELPER_CODE_SIZE;
     ncb_write(&c->code, hcode, hsize);
+    /* S7: 扩展档把 blob 搬到 RVA NC_EXT_CODE_RVA, 而 blob 内对 PE IAT 槽位的
+     * REL32 是按 NC_PE_CODE_ADDR 静态算好的, 这里按实际代码基址重算一遍。 */
+    if (c->is_pe && c->code_addr != NC_PE_CODE_ADDR) {
+        for (int i = 0; i < MAZ_HELPER_WIN_IAT_PATCH_COUNT; i++) {
+            size_t p = hbase_pos + maz_helper_win_iat_patch_offs[i];
+            uint64_t tgt = NC_IMAGE_BASE + NC_PE_IAT_RVA
+                           + (uint64_t)maz_helper_win_iat_patch_idx[i] * 8;
+            int64_t rel = (int64_t)tgt - (int64_t)(c->code_addr + p + 4);
+            ncb_fix32(&c->code, p, (uint32_t)rel);
+        }
+    }
     int nh = c->is_pe ? MAZ_HELPER_WIN_COUNT : MH_COUNT;
     for (int i = 0; i < nh; i++) {
         c->h_fn[i] = nc_new_label(c);
@@ -2444,10 +2464,11 @@ static int nc_prepare(NC *c, Stmt *prog, char *err, int errsz) {
 
 /* ========== ELF / PE 生成 ========== */
 static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *data,
-                         size_t *entry_pos, int opt_level, char *err, int errsz) {
+                         size_t *entry_pos, int opt_level, uint64_t code_addr,
+                         char *err, int errsz) {
     NC c;
     int is_pe = (kind == MAZ_NATIVE_PE);
-    nc_init(&c, is_pe, is_pe ? NC_PE_CODE_ADDR : NC_ELF_CODE_ADDR);
+    nc_init(&c, is_pe, code_addr);
     c.opt_level = opt_level;
     if (nc_prepare(&c, prog, err, errsz)) { nc_free(&c, 0); return 1; }
     for (Stmt *s = prog; s; s = s->next) {
@@ -2525,10 +2546,11 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
         x_call_iat(&c, NC_PE_IAT(PE_ExitProcess)); /* ExitProcess */
     }
 
-    size_t code_limit = c.is_pe ? NC_MAX_CODE_SIZE_PE : NC_MAX_CODE_SIZE_ELF;
-    if (c.code.len > code_limit) {
-        snprintf(err, errsz, "代码超过 %zuKB, 直译后端的胃装不下了 → 走 C 模式 (备选)",
-                 code_limit / 1024);
+    /* S7: 档 0 的间距不再是硬上限 (超限由调用方切到扩展档重新生成);
+     * 这里只保留一个绝对保护上限, 防止失控的输入把内存吃光。 */
+    if (c.code.len > NC_MAX_CODE_SIZE) {
+        snprintf(err, errsz, "代码超过 %zuMB, 直译后端的胃装不下了 → 走 C 模式 (备选)",
+                 (size_t)NC_MAX_CODE_SIZE / (1024 * 1024));
         nc_free(&c, 0); return 1;
     }
     *code = c.code; *data = c.data;
@@ -2536,58 +2558,87 @@ static int nc_gen_native(Stmt *prog, MazNativeKind kind, NCBuf *code, NCBuf *dat
     return 0;
 }
 
-static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos, const char *out_path, char *err, int errsz) {
+static int nc_write_elf(const NCBuf *code, const NCBuf *data, size_t entry_pos,
+                        int ext, const char *out_path, char *err, int errsz) {
     FILE *out = fopen(out_path, "wb");
     if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
+    uint64_t data_off = 0x4000;
+    uint64_t code_vaddr = ext ? NC_ELF_CODE_ADDR_EXT : NC_ELF_CODE_ADDR;
+    /* 扩展档: 代码写在数据段之后, 文件偏移按 0x1000 对齐 (p_vaddr ≡ p_offset mod align) */
+    uint64_t code_off2 = (data_off + data->len + 0xFFF) & ~(uint64_t)0xFFF;
+    uint64_t entry = code_vaddr + entry_pos;
     unsigned char eh[64]; memset(eh, 0, 64);
     memcpy(eh, "\x7f""ELF", 4);
     eh[4] = 2; eh[5] = 1; eh[6] = 1;
-    uint16_t e_type = 2;      /* ET_EXEC */
-    uint16_t e_machine = 0x3E; /* x86-64 */
+    uint16_t e_type = 2, e_machine = 0x3E;
     uint32_t e_version = 1;
-    memcpy(eh + 16, &e_type, 2);
-    memcpy(eh + 18, &e_machine, 2);
+    memcpy(eh + 16, &e_type, 2); memcpy(eh + 18, &e_machine, 2);
     memcpy(eh + 20, &e_version, 4);
-    uint64_t entry = NC_ELF_CODE_ADDR + entry_pos;
-    uint64_t code_off = 0x100, data_off = 0x4000;
-    uint64_t filesz = data_off + data->len;
-    /* p_memsz 覆盖 32MB 堆 (BSS), p_filesz 只含实际数据段, 不撑大 ELF 文件 */
-    uint64_t memsz = NC_HEAP_LIMIT - NC_IMAGE_BASE;
     memcpy(eh + 24, &entry, 8);
     uint64_t phoff = 64; memcpy(eh + 32, &phoff, 8);
     uint32_t ehsize = 64; memcpy(eh + 52, &ehsize, 4);
-    uint32_t phentsize = 56; uint16_t phnum = 1;
+    uint32_t phentsize = 56; uint16_t phnum = ext ? 2 : 1;
     memcpy(eh + 54, &phentsize, 2); memcpy(eh + 56, &phnum, 2);
     fwrite(eh, 1, 64, out);
+    /* 第 1 段: 0x400000 起, 文件内到数据段结束, 内存里覆盖 32MB 堆 (BSS) */
     unsigned char ph[56]; memset(ph, 0, 56);
     uint32_t ptype = 1, pflags = 7;
     memcpy(ph + 0, &ptype, 4); memcpy(ph + 4, &pflags, 4);
     uint64_t vaddr = NC_IMAGE_BASE;
+    uint64_t filesz = data_off + data->len;
+    uint64_t memsz = NC_HEAP_LIMIT - NC_IMAGE_BASE;
     memcpy(ph + 16, &vaddr, 8); memcpy(ph + 24, &vaddr, 8);
-    memcpy(ph + 32, &filesz, 8);
-    memcpy(ph + 40, &memsz, 8);
+    memcpy(ph + 32, &filesz, 8); memcpy(ph + 40, &memsz, 8);
     uint64_t align = 0x1000; memcpy(ph + 48, &align, 8);
     fwrite(ph, 1, 56, out);
-    for (uint64_t i = 120; i < code_off; i++) fputc(0, out);
-    fwrite(code->buf, 1, code->len, out);
-    for (uint64_t i = code_off + code->len; i < data_off; i++) fputc(0, out);
+    if (ext) {
+        /* 第 2 段: 代码段在堆之后, R-X; 文件偏移紧凑 (不写 32MB 空洞) */
+        memset(ph, 0, 56);
+        uint32_t pt1 = 1, fl = 5; memcpy(ph + 0, &pt1, 4); memcpy(ph + 4, &fl, 4);
+        memcpy(ph + 8, &code_off2, 8);              /* p_offset */
+        memcpy(ph + 16, &code_vaddr, 8);            /* p_vaddr */
+        memcpy(ph + 24, &code_vaddr, 8);            /* p_paddr */
+        uint64_t csz = code->len;
+        memcpy(ph + 32, &csz, 8); memcpy(ph + 40, &csz, 8);
+        memcpy(ph + 48, &align, 8);
+        fwrite(ph, 1, 56, out);
+    }
+    uint64_t hdr_end = 64 + 56 * (uint64_t)phnum;
+    uint64_t code_off = 0x100;
+    for (uint64_t i = hdr_end; i < code_off; i++) fputc(0, out);
+    if (!ext) {
+        fwrite(code->buf, 1, code->len, out);
+        for (uint64_t i = code_off + code->len; i < data_off; i++) fputc(0, out);
+    } else {
+        for (uint64_t i = code_off; i < data_off; i++) fputc(0, out);
+    }
     fwrite(data->buf, 1, data->len, out);
+    if (ext) {
+        for (uint64_t i = data_off + data->len; i < code_off2; i++) fputc(0, out);
+        fwrite(code->buf, 1, code->len, out);
+    }
     fclose(out);
 #if !defined(_WIN32)
-    chmod(out_path, 0755); /* 直译 ELF 直接可执行, 不必再手动 chmod +x */
+    chmod(out_path, 0755);
 #endif
     return 0;
 }
 
-static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, const char *out_path, char *err, int errsz) {
+
+static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos,
+                       int ext, const char *out_path, char *err, int errsz) {
     FILE *out = fopen(out_path, "wb");
     if (!out) { snprintf(err, errsz, "写 %s 时翻了车 (磁盘: 你礼貌吗)", out_path); return 1; }
-    size_t text_len = code->len + NC_PE_IMP_SIZE;   /* P3: 导入区扩到 0x400 */
-    size_t text_raw = (text_len + 0x1FF) & ~(size_t)0x1FF;
+    size_t code_raw = (code->len + 0x1FF) & ~(size_t)0x1FF;
+    size_t text_raw = (ext ? NC_PE_IMP_SIZE : code->len + NC_PE_IMP_SIZE);
+    text_raw = (text_raw + 0x1FF) & ~(size_t)0x1FF;
     size_t data_raw = (data->len + 0x1FF) & ~(size_t)0x1FF;
     /* .data VirtualSize 覆盖 32MB 堆 (BSS), SizeOfRawData 只含实际数据段 */
     uint32_t data_vsize = (uint32_t)(NC_HEAP_LIMIT - NC_DATA_ADDR);
-    uint32_t size_of_image = (uint32_t)(((0x4000 + data_vsize) + 0xFFF) & ~(uint32_t)0xFFF);
+    uint32_t ext_vsize = ext ? (uint32_t)((code->len + 0xFFF) & ~(size_t)0xFFF) : 0;
+    uint32_t size_of_image = (uint32_t)(((ext ? NC_EXT_CODE_RVA + ext_vsize
+                                             : 0x4000 + data_vsize) + 0xFFF) & ~0xFFF);
+    uint32_t ep_rva = (uint32_t)((ext ? NC_EXT_CODE_RVA : NC_PE_CODE_RVA) + entry_pos);
 
     unsigned char dos[64]; memset(dos, 0, 64);
     dos[0] = 'M'; dos[1] = 'Z';
@@ -2596,21 +2647,21 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     fwrite("PE\0\0", 1, 4, out);
     unsigned char coff[20]; memset(coff, 0, 20);
     uint16_t machine = 0x8664; memcpy(coff + 0, &machine, 2);
-    uint16_t nsec = 2; memcpy(coff + 2, &nsec, 2);
+    uint16_t nsec = ext ? 3 : 2; memcpy(coff + 2, &nsec, 2);
     uint16_t opt_size = 240; memcpy(coff + 16, &opt_size, 2);
     uint16_t chars = 0x0022; memcpy(coff + 18, &chars, 2);
     fwrite(coff, 1, 20, out);
     unsigned char opt[240]; memset(opt, 0, 240);
     uint16_t magic = 0x20B; memcpy(opt + 0, &magic, 2);
-    uint32_t size_code = (uint32_t)text_raw; memcpy(opt + 12, &size_code, 4);
-    uint32_t ep_rva = NC_PE_CODE_RVA + (uint32_t)entry_pos;
+    uint32_t size_code = (uint32_t)(text_raw + (ext ? code_raw : 0));
+    memcpy(opt + 12, &size_code, 4);
     memcpy(opt + 16, &ep_rva, 4);
-    uint32_t base_code_rva = NC_PE_CODE_RVA; memcpy(opt + 20, &base_code_rva, 4);
+    uint32_t base_code_rva = ext ? NC_EXT_CODE_RVA : NC_PE_CODE_RVA;
+    memcpy(opt + 20, &base_code_rva, 4);
     uint64_t image_base = NC_IMAGE_BASE; memcpy(opt + 24, &image_base, 8);
     uint32_t sec_align = 0x1000; memcpy(opt + 32, &sec_align, 4);
     uint32_t file_align = 0x200; memcpy(opt + 36, &file_align, 4);
-    opt[40] = 6; opt[42] = 0;
-    opt[44] = 6; opt[46] = 0;
+    opt[40] = 6; opt[42] = 0; opt[44] = 6; opt[46] = 0;
     memcpy(opt + 56, &size_of_image, 4);
     uint32_t size_hdr = 0x200; memcpy(opt + 60, &size_hdr, 4);
     uint16_t subsys = 3; memcpy(opt + 68, &subsys, 2);
@@ -2618,9 +2669,9 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     memcpy(opt + 72, &stack_res, 8); memcpy(opt + 80, &stack_com, 8);
     uint32_t nrva = 16; memcpy(opt + 108, &nrva, 4);
     uint32_t imp_rva = 0x1000, imp_sz = 40;
-    memcpy(opt + 120, &imp_rva, 4); memcpy(opt + 124, &imp_sz, 4); /* dir[1] */
+    memcpy(opt + 120, &imp_rva, 4); memcpy(opt + 124, &imp_sz, 4);
     uint32_t iat_rva = NC_PE_IAT_RVA, iat_sz = (PE_IMPORT_COUNT + 1) * 8;
-    memcpy(opt + 112 + 12 * 8, &iat_rva, 4); memcpy(opt + 112 + 12 * 8 + 4, &iat_sz, 4); /* dir[12] */
+    memcpy(opt + 112 + 12 * 8, &iat_rva, 4); memcpy(opt + 112 + 12 * 8 + 4, &iat_sz, 4);
     fwrite(opt, 1, 240, out);
     unsigned char sh[40]; memset(sh, 0, 40);
     memcpy(sh + 0, ".text\0\0\0", 8);
@@ -2638,15 +2689,22 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     memcpy(sh + 16, &rsize, 4); memcpy(sh + 20, &roff, 4);
     schars = 0xC0000040; memcpy(sh + 36, &schars, 4);
     fwrite(sh, 1, 40, out);
-    for (size_t i = 64 + 4 + 20 + 240 + 80; i < 0x200; i++) fputc(0, out);
-    /* IMAGE_IMPORT_DESCRIPTOR: ILT 与 IAT 分离, 避免 loader 写 IAT 时破坏 ILT */
+    if (ext) {
+        memset(sh, 0, 40);
+        memcpy(sh + 0, ".text2\0\0", 8);
+        vsize = ext_vsize; vaddr = NC_EXT_CODE_RVA;
+        rsize = (uint32_t)code_raw;
+        roff = 0x200 + (uint32_t)text_raw + (uint32_t)data_raw;
+        memcpy(sh + 8, &vsize, 4); memcpy(sh + 12, &vaddr, 4);
+        memcpy(sh + 16, &rsize, 4); memcpy(sh + 20, &roff, 4);
+        schars = 0x60000020; memcpy(sh + 36, &schars, 4);
+        fwrite(sh, 1, 40, out);
+    }
+    for (size_t i = 64 + 4 + 20 + 240 + 40 * nsec; i < 0x200; i++) fputc(0, out);
     unsigned char imp[NC_PE_IMP_SIZE]; memset(imp, 0, NC_PE_IMP_SIZE);
     uint32_t oft = NC_PE_ILT_RVA, name_rva = 0x1030, ft = NC_PE_IAT_RVA;
-    memcpy(imp + 0, &oft, 4);
-    memcpy(imp + 12, &name_rva, 4);
-    memcpy(imp + 16, &ft, 4);
+    memcpy(imp + 0, &oft, 4); memcpy(imp + 12, &name_rva, 4); memcpy(imp + 16, &ft, 4);
     memcpy(imp + 0x30, "kernel32.dll", 13);
-    /* 顺序必须与 maz_native.h 的 PE_* 枚举、gen_helpers_win.py 的 IMPORTS 一致 */
     static const char *imp_names[PE_IMPORT_COUNT] = {
         "GetStdHandle", "WriteFile", "ExitProcess",
         "ReadFile", "CreateFileA", "GetFileSize", "CloseHandle",
@@ -2656,15 +2714,14 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
     };
     int hoff = 0x40;
     for (int i = 0; i < PE_IMPORT_COUNT; i++) {
-        uint32_t hnrva = 0x1000 + (uint32_t)hoff; /* hint(2B) + name + NUL */
+        uint32_t hnrva = 0x1000 + (uint32_t)hoff;
         memcpy(imp + NC_PE_ILT_RVA - 0x1000 + i * 8, &hnrva, 4);
         memcpy(imp + NC_PE_IAT_RVA - 0x1000 + i * 8, &hnrva, 4);
         int nlen = (int)strlen(imp_names[i]) + 1;
         imp[hoff] = 0; imp[hoff + 1] = 0;
         memcpy(imp + hoff + 2, imp_names[i], (size_t)nlen);
-        hoff += (2 + nlen + 1) & ~1; /* 2 字节对齐 */
+        hoff += (2 + nlen + 1) & ~1;
     }
-    /* 防重叠: hint/name 表不得侵入 ILT, ILT/IAT 不得越过导入区 */
     if ((size_t)hoff > NC_PE_ILT_RVA - 0x1000 ||
         (NC_PE_IAT_RVA - 0x1000) + PE_IMPORT_COUNT * 8 > NC_PE_IMP_SIZE) {
         fclose(out);
@@ -2672,13 +2729,22 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos, c
         return 1;
     }
     fwrite(imp, 1, NC_PE_IMP_SIZE, out);
-    fwrite(code->buf, 1, code->len, out);
-    for (size_t i = NC_PE_IMP_SIZE + code->len; i < text_raw; i++) fputc(0, out);
-    fwrite(data->buf, 1, data->len, out);
-    for (size_t i = data->len; i < data_raw; i++) fputc(0, out);
+    if (!ext) {
+        fwrite(code->buf, 1, code->len, out);
+        for (size_t i = NC_PE_IMP_SIZE + code->len; i < text_raw; i++) fputc(0, out);
+        fwrite(data->buf, 1, data->len, out);
+        for (size_t i = data->len; i < data_raw; i++) fputc(0, out);
+    } else {
+        for (size_t i = NC_PE_IMP_SIZE; i < text_raw; i++) fputc(0, out);
+        fwrite(data->buf, 1, data->len, out);
+        for (size_t i = data->len; i < data_raw; i++) fputc(0, out);
+        fwrite(code->buf, 1, code->len, out);
+        for (size_t i = code->len; i < code_raw; i++) fputc(0, out);
+    }
     fclose(out);
     return 0;
 }
+
 
 /* ========== WASM 发射器 ========== */
 /* WASM 运行时 helper 索引 (内部函数, 位于 import 之后) */
@@ -4523,13 +4589,33 @@ static int maz_native_compile_program(Stmt *prog, const char *out_path, MazNativ
     err[0] = '\0';
     NCBuf code, data; ncb_init(&code); ncb_init(&data);
     size_t entry_pos = 0;
-    if (nc_gen_native(prog, kind, &code, &data, &entry_pos, opt_level, err, errsz)) {
+    int is_pe = (kind == MAZ_NATIVE_PE);
+    uint64_t base_addr = is_pe ? NC_PE_CODE_ADDR : NC_ELF_CODE_ADDR;
+    uint64_t ext_addr  = is_pe ? NC_PE_CODE_ADDR_EXT : NC_ELF_CODE_ADDR_EXT;
+    size_t base_limit  = is_pe ? NC_MAX_CODE_SIZE_PE : NC_MAX_CODE_SIZE_ELF;
+    /* S7: 先按紧凑档生成; 超过代码→数据段固定间距就换扩展档重生成一遍。
+     * 数据段/堆绝对地址不变, 只有代码基址与段布局切换。 */
+    if (nc_gen_native(prog, kind, &code, &data, &entry_pos, opt_level,
+                      base_addr, err, errsz)) {
         free(code.buf); free(data.buf);
         return 1;
     }
+    int ext = 0;
+    if (code.len > base_limit) {
+        free(code.buf); free(data.buf);
+        err[0] = '\0';
+        if (nc_gen_native(prog, kind, &code, &data, &entry_pos, opt_level,
+                          ext_addr, err, errsz)) {
+            free(code.buf); free(data.buf);
+            return 1;
+        }
+        ext = 1;
+    }
     int rc;
-    if (kind == MAZ_NATIVE_ELF) rc = nc_write_elf(&code, &data, entry_pos, out_path, err, errsz);
-    else rc = nc_write_pe(&code, &data, entry_pos, out_path, err, errsz);
+    if (kind == MAZ_NATIVE_ELF)
+        rc = nc_write_elf(&code, &data, entry_pos, ext, out_path, err, errsz);
+    else
+        rc = nc_write_pe(&code, &data, entry_pos, ext, out_path, err, errsz);
     free(code.buf); free(data.buf);
     return rc;
 }
