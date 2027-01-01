@@ -350,6 +350,19 @@ The repository ships **16 self-contained regression suites** (they build `mazc` 
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 
+### CI and trustworthy regression baseline
+
+`.github/workflows/ci.yml` runs on every push / PR with four jobs:
+
+| Job | Coverage |
+|-----|------|
+| `regression` | Mandatory Linux full suite via `tools/ci_run.py --full` |
+| `prebuilt-smoke` | Downloads the latest Release `maz-cli-linux.zip` and smokes the **prebuilt `mazc`** with zero gcc/clang (`tools/ci_smoke.py`) |
+| `wasm` | WASM-related regression subset on a Node host |
+| `windows` | CI config self-check (pure Python, no compiler needed) |
+
+`ci_run.py` collects every script's `SKIP` detail into an **explicit SKIP list** written to `$GITHUB_STEP_SUMMARY`: when skips exist the result says "passed with N explicit SKIPs", never "all passed". `test_semantic_check.py`, `test_diagnostics.py` and `test_target_dispatch.py` are marked **critical** (M1's S1 semantics, S2 diagnostics contract, S3 target dispatch); a skipped or failing critical item fails the whole job. `ci_smoke.py` never builds the compiler itself: it uses the prebuilt binary to cover the three baselines — `E1090` type errors that `--force-c` cannot bypass, JSON diagnostics and `[error][E####][line:col]` text, and `--target linux-aarch64` reporting `E1094` plus real WASM/PE header fields.
+
 ### Windows I/O equivalence verification (no Wine)
 
 `in` input and file I/O are natively compiled on all three targets — Linux ELF (syscalls), Windows PE (Win32 API), WebAssembly (host imports) — with no external toolchain. Wine exists to run `.exe` files on Linux; Windows users do not need it, and Linux users comparing a direct `.exe` against a C-fallback `.exe` do not need it either:

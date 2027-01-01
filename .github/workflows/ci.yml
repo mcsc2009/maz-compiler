@@ -1,0 +1,106 @@
+name: maz CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maz-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---- Linux 必跑: 全套回归 + SKIP 显式汇总 (S1/S2/S3 三项不许 SKIP) ----
+  regression:
+    name: Linux full regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc python3 nodejs npm \
+            binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64 \
+            libcurl4-openssl-dev zlib1g-dev
+          python3 -m pip install --quiet unicorn || echo "SKIP: unicorn (pip 安装失败, test_kernel 相关项将显式 SKIP)"
+      - name: Run full regression (explicit SKIP reporting)
+        run: |
+          python3 tools/ci_run.py --full \
+            --report ci_report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload CI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maz-ci-report
+          path: ci_report.json
+          if-no-files-found: ignore
+
+  # ---- 预编译冒烟: 不编译编译器本体, 用 Release 的现成 mazc 零 gcc 跑通 ----
+  prebuilt-smoke:
+    name: Prebuilt CLI smoke (no local compiler build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download latest prebuilt mazc
+        id: dl
+        run: |
+          set +e
+          gh release download --repo "${{ github.repository }}" \
+            --pattern 'maz-cli-linux.zip' --clobber --dir prebuilt 2>dl.err
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "SKIP: 预编译冒烟 (仓库无 Release 资产或下载失败): $(cat dl.err)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Smoke the prebuilt binary
+        if: steps.dl.outputs.available == 'true'
+        run: |
+          cd prebuilt && unzip -o maz-cli-linux.zip mazc && chmod +x mazc && cd ..
+          python3 tools/ci_smoke.py --mazc prebuilt/mazc --summary "$GITHUB_STEP_SUMMARY"
+
+  # ---- WASM 矩阵: 宿主动态运行 (node) ----
+  wasm:
+    name: WASM host matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: WASM-related regression subset
+        run: |
+          python3 tools/ci_run.py --only test_io_unified.py,test_foreign_elf.py,test_same_name_multitype.py,test_buf_type.py,test_let_transform.py,test_compile_cmd_https.py \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+  # ---- Windows 矩阵: CI 自身的元断言 (纯 Python, 不依赖 gcc) ----
+  windows:
+    name: Windows CI self-check
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: CI config self-check
+        shell: bash
+        run: python3 tools/ci_run.py --self-check

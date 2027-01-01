@@ -364,6 +364,19 @@ maz/
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
+### CI 与可信回归基线
+
+`.github/workflows/ci.yml` 在每次 push / PR 自动跑，四个 job：
+
+| Job | 内容 |
+|-----|------|
+| `regression` | Linux 必跑全套，经 `tools/ci_run.py --full` 统一汇总 |
+| `prebuilt-smoke` | 下载最新 Release 的 `maz-cli-linux.zip`，用**预编译 `mazc`** 零 gcc/clang 跑冒烟（`tools/ci_smoke.py`） |
+| `wasm` | Node 宿主侧的 WASM 相关回归子集 |
+| `windows` | CI 配置元断言（纯 Python，不依赖编译器） |
+
+`ci_run.py` 把每个脚本的 `SKIP` 明细单独收进**显式 SKIP 清单**并写入 `$GITHUB_STEP_SUMMARY`：有 SKIP 时结果写「通过, 但有 N 项显式 SKIP」，绝不混进「全部通过」。`test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py` 被标为 **critical**（对应 M1 的 S1 语义、S2 诊断契约、S3 目标分派三项），critical 项被 SKIP 或直接失败即整个 job 失败。`ci_smoke.py` 不编译编译器本体，用现成二进制覆盖三条底线：类型错误 `E1090` 且 `--force-c` 绕不过、JSON 诊断与 `[error][E码][行:列]` 文本、`--target linux-aarch64` 报 `E1094`/真 WASM 与 PE 头字段。
+
 ### Windows I/O 等价性验证（零 Wine）
 
 `in` 输入与文件读写在 Linux ELF（syscall）、Windows PE（Win32 API）、WebAssembly（宿主 import）三目标均原生直译完成，零外部工具链。Wine 是给 Linux 跑 `.exe` 用的，Windows 用户本就不需要它；Linux 用户想确认「直译产物 `.exe`」与「C 回退产物 `.exe`」等价也不必装 Wine：
