@@ -130,7 +130,7 @@ main {
               and so == '7,8,3.5\n', 'rc=%d out=%r err=%r' % (rc, so, se.strip()[:120]))
         # C13 诊断格式统一 (具体 E 码都带 [行:列])
         bad = [ln for ln in se.splitlines()
-               if ln.startswith('编译器小姐[E') and 'E1002' not in ln
+               if re.match(r'^(?:error|warning|note|编译器小姐)\[E', ln) and 'E1002' not in ln
                and 'E1045' not in ln and not re.search(r'\[E\d+\]\[\d+:\d+\]', ln)]
         check('C13 具体诊断均为 E码 + [行:列]', not bad, 'bad=%d' % len(bad))
 

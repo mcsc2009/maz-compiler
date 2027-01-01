@@ -97,7 +97,7 @@ def main():
 
         # ---------- F04 生成阶段错误收口 (动态夹具) ----------
         check('F04a 驱动有「代码生成阶段翻车」的 E1045 汇总行',
-              '编译器小姐[E1045]: 代码生成阶段翻车' in csrc, '')
+              'diag_summary(1045, "代码生成阶段翻车' in csrc, '')
         marker = ('    case STMT_SET_RUNTIME:\n'
                   '        /* §9: 字面量形式仍是编译期登记 (no-op);')
         broken = csrc.replace(marker, '    /* P6 fixture: 登记已删 */\n'

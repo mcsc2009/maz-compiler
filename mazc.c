@@ -211,35 +211,197 @@ static int g_error_count = 0;
 static int g_last_tok_col = 1; /* 最近消费 token 的 1-based 起始列 */
 #define MAX_ERRORS 10
 
-static void lex_error(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    fprintf(stderr, "编译器小姐[E1001][%d:%d]: ", g_lex.line, g_lex.col > 0 ? g_lex.col : 1);
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
-    va_end(ap);
-    g_error_count++;
+/* ================= M1S2: 稳定诊断契约 =================
+ * 三类 severity: error / warning / note。
+ * 默认文本格式 (工具链稳定契约, 可正则解析):
+ *     error[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
+ *   汇总行无位置: error[E1002]: 解析阶段发现 1 个错误
+ * --error-format=json: 每行一个 JSON 对象, 字段固定
+ *     {"severity":"error","code":"E1090","line":3,"col":20,
+ *      "message":"...","title":"...","doc":"..."}
+ * --fun: 主行前缀回退为「编译器小姐[E...]」, 人格化文案仅在该开关下显示。
+ * E 码表 g_ecodes[] 是稳定契约的一部分: --list-error-codes / JSON 的
+ * title / doc 字段都取自它, 便于凭 E 码定位文档条目。
+ * ==================================================== */
+#define MAZC_VERSION "1.1.0-dev"
+typedef enum { DIAG_ERROR = 0, DIAG_WARNING = 1, DIAG_NOTE = 2 } DiagSeverity;
+static const char *diag_sev_name(DiagSeverity s) {
+    return s == DIAG_WARNING ? "warning" : s == DIAG_NOTE ? "note" : "error";
+}
+
+typedef struct { int code; const char *title; } ECodeEntry;
+static const ECodeEntry g_ecodes[] = {
+    {1, "错误条数超阈值"}, {1001, "词法/语法错误"}, {1002, "解析阶段错误汇总"},
+    {1011, "借用数量超限"}, {1012, "借用检查错误"}, {1013, "借用/解析警告"},
+    {1014, "借用检查错误"}, {1015, "借用检查错误"}, {1016, "泛型未实现"},
+    {1042, "变量未声明"}, {1043, "重复声明"}, {1044, "函数未定义"},
+    {1045, "检查阶段错误汇总"}, {1046, "作用域检查错误"},
+    {1050, "原子操作地址语义错误"}, {1051, "模块导入错误"}, {1052, "模块解析错误"},
+    {1053, "语义检查错误"}, {1054, "语义检查错误"}, {1055, "语义检查错误"},
+    {1056, "语义检查错误"}, {1057, "语义检查错误"}, {1058, "语义检查错误"},
+    {1059, "字符串登记遗漏 (内部登记断言)"}, {1060, "生成层登记遗漏"},
+    {1061, "生成层登记遗漏 (内部登记断言)"},
+    {1070, "运行时别名未注册/重复"}, {1071, "通道协议值错误"},
+    {1072, "通道行数不足"}, {1073, "通道多余行 (警告)"},
+    {1074, "外部进程非零退出"}, {1075, "解释器/脚本/模板路径不安全"},
+    {1076, "通道块内禁止文件与网络 I/O"}, {1077, "外部运行时编排未放行"},
+    {1078, "变量项类型后缀不匹配/未 create"}, {1079, "运行期核心尚未接入"},
+    {1080, "let 变换负数禁止"}, {1081, "let 变换阈值位数超限"},
+    {1082, "let 变换目标槽未声明"}, {1083, "buf 下标越界"},
+    {1084, "buf 容量非法"}, {1085, "let 变换阈值格式错误"},
+    {1086, "let 变换舍入规则错误"}, {1087, "https_* 禁止长链"},
+    {1088, "编译命令模板非法"}, {1089, "编译步骤失败"},
+    {1090, "赋值类型不匹配"}, {1091, "函数实参个数不匹配"},
+    {1092, "结构体字段不存在"}, {1093, "IR 生成层不支持的类型操作"},
+    {1099, "内部编译器错误"},
+    {2001, "直译后端不支持该合法构造 (回退 C)"},
+    {3001, "源文件打不开"}, {3002, "临时文件创建失败"}, {3003, "输出文件创建失败"},
+    {3004, "自动构建运行时库失败"}, {3005, "未知输入文件类型"},
+    {3006, "该模式只支持单个输入"}, {3007, "未知命令行选项"},
+    {3008, "路径不安全"}, {3010, "WASM 沙箱不支持 freestanding 内核"},
+    {4001, "C 工具链编译失败"}, {4002, "LLVM/OBJ 后端工具缺失"},
+    {4003, "链接失败"}, {5001, "内存分配失败"}
+};
+static const int g_necodes = (int)(sizeof(g_ecodes) / sizeof(g_ecodes[0]));
+static const char *diag_ecode_title(int code) {
+    for (int i = 0; i < g_necodes; i++)
+        if (g_ecodes[i].code == code) return g_ecodes[i].title;
+    return "未登记的诊断码";
+}
+static void diag_list_ecodes(void) {
+    for (int i = 0; i < g_necodes; i++)
+        printf("E%04d  %s  docs/DIAGNOSTICS.md#e%04d\n",
+               g_ecodes[i].code, g_ecodes[i].title, g_ecodes[i].code);
+}
+
+static int g_diag_json = 0;        /* --error-format=json */
+static int g_diag_fun = 0;         /* --fun: 人格化前缀 */
+static int g_diag_warnings = 0;
+
+static void diag_json_escape(FILE *f, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+        case '"':  fputs("\\\"", f); break;
+        case '\\': fputs("\\\\", f); break;
+        case '\n': fputs("\\n", f); break;
+        case '\r': fputs("\\r", f); break;
+        case '\t': fputs("\\t", f); break;
+        default:
+            if (*p < 0x20) fprintf(f, "\\u%04x", *p);
+            else fputc(*p, f);
+        }
+    }
+}
+/* line < 0 表示汇总行 (无位置) */
+static void diag_print(DiagSeverity sev, int line, int col, int ecode, const char *msg) {
+    const char *sn = diag_sev_name(sev);
+    if (g_diag_json) {
+        fprintf(stderr, "{\"severity\":\"%s\",\"code\":\"E%d\",\"line\":", sn, ecode);
+        if (line >= 0) fprintf(stderr, "%d,\"col\":%d", line, col);
+        else fprintf(stderr, "null,\"col\":null");
+        fprintf(stderr, ",\"message\":\"");
+        diag_json_escape(stderr, msg);
+        fprintf(stderr, "\",\"title\":\"%s\",\"doc\":\"docs/DIAGNOSTICS.md#e%04d\"}\n",
+                diag_ecode_title(ecode), ecode);
+    } else if (g_diag_fun) {
+        if (line >= 0)
+            fprintf(stderr, "编译器小姐[E%d][%d:%d]: %s\n", ecode, line, col, msg);
+        else
+            fprintf(stderr, "编译器小姐[E%d]: %s\n", ecode, msg);
+    } else {
+        if (line >= 0)
+            fprintf(stderr, "%s[E%d][%d:%d]: %s\n", sn, ecode, line, col, msg);
+        else
+            fprintf(stderr, "%s[E%d]: %s\n", sn, ecode, msg);
+    }
+}
+static void diag_emit_va(DiagSeverity sev, int line, int col, int ecode,
+                         const char *fmt, va_list ap) {
+    char msg[2048];
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    diag_print(sev, line, col, ecode, msg);
+    if (sev == DIAG_ERROR) g_error_count++;
+    if (sev == DIAG_WARNING) g_diag_warnings++;
     if (g_error_count >= MAX_ERRORS) {
-        fprintf(stderr, "编译器小姐: 错误太多 (%d个), 建议直接开始重写 (E0001)\n", g_error_count);
+        diag_print(DIAG_ERROR, -1, -1, 1, "错误太多, 建议直接开始重写");
         exit(1);
     }
 }
+static void diag_emit(DiagSeverity sev, int line, int col, int ecode,
+                      const char *fmt, ...) __attribute__((format(printf, 5, 6)));
+static void diag_emit(DiagSeverity sev, int line, int col, int ecode,
+                      const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    diag_emit_va(sev, line, col, ecode, fmt, ap);
+    va_end(ap);
+}
+/* 汇总行 (无行列), 不重复计错 */
+static void diag_summary(int ecode, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void diag_summary(int ecode, const char *fmt, ...) {
+    char msg[2048];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    diag_print(DIAG_ERROR, -1, -1, ecode, msg);
+}
+/* 直译后端返回的诊断串: 形如 "[E2001][5:3]: msg", 也兼容无码旧串。
+ * 只输出、不计 g_error_count —— 否则 compile_c_mode 会把"后端不支持"
+ * 误判成"真报错", 破坏合法构造的自动回退。 */
+static void diag_native(const char *raw) {
+    int ecode = 0, line = -1, col = -1;
+    const char *msg = raw;
+    if (raw && raw[0] == '[' && raw[1] == 'E') {
+        char *end;
+        long ec = strtol(raw + 2, &end, 10);
+        if (end && end[0] == ']' && end[1] == '[') {
+            long ln = strtol(end + 2, &end, 10);
+            if (end && end[0] == ':') {
+                long cl = strtol(end + 1, &end, 10);
+                if (end && end[0] == ']' && end[1] == ':') {
+                    ecode = (int)ec; line = (int)ln; col = (int)cl;
+                    msg = end + 2;
+                    while (*msg == ' ') msg++;
+                }
+            }
+        }
+    }
+    DiagSeverity sev = (ecode == 1073) ? DIAG_WARNING : DIAG_NOTE;
+    if (ecode == 1099) sev = DIAG_ERROR;
+    diag_print(ecode ? sev : DIAG_ERROR, line, col, ecode ? ecode : 1002, msg);
+}
 
-/* 统一报错出口: E代码 + [行:列] + 梗文案 + help 提示。
- * 一切编译期错误都从这里走, 保证格式统一、信息够用、梗味纯正。 */
+static void lex_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    diag_emit_va(DIAG_ERROR, g_lex.line, g_lex.col > 0 ? g_lex.col : 1, 1001, fmt, ap);
+    va_end(ap);
+}
+
+/* 统一报错出口: severity + E代码 + [行:列] + 消息。
+ * 一切编译期错误都从这里走, 保证格式统一、可解析、分级清晰。 */
 static void err_at(int line, int col, int ecode, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static void err_at(int line, int col, int ecode, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "编译器小姐[E%d][%d:%d]: ", ecode, line > 0 ? line : 1, col > 0 ? col : 1);
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    diag_emit_va(DIAG_ERROR, line > 0 ? line : 1, col > 0 ? col : 1, ecode, fmt, ap);
     va_end(ap);
-    g_error_count++;
-    if (g_error_count >= MAX_ERRORS) {
-        fprintf(stderr, "编译器小姐: 错误太多 (%d个), 建议直接开始重写 (E0001)\n", g_error_count);
-        exit(1);
-    }
+}
+static void diag_warn(int line, int col, int ecode, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static void diag_warn(int line, int col, int ecode, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    diag_emit_va(DIAG_WARNING, line > 0 ? line : 1, col > 0 ? col : 1, ecode, fmt, ap);
+    va_end(ap);
+}
+static void diag_note(int line, int col, int ecode, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static void diag_note(int line, int col, int ecode, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    diag_emit_va(DIAG_NOTE, line > 0 ? line : 1, col > 0 ? col : 1, ecode, fmt, ap);
+    va_end(ap);
 }
 
 /* system() 返回的是 wait status (典型 256), 不是进程退出码;
@@ -1017,7 +1179,7 @@ static ArenaChunk *arena_new_chunk(Arena *a, size_t min_size) {
     size_t sz = a->chunk_size;
     while (sz < min_size + sizeof(ArenaChunk)) sz *= 2;
     ArenaChunk *ch = (ArenaChunk*)malloc(sz);
-    if (!ch) { fprintf(stderr, "编译器小姐[E5001]: 内存告急, 编译器小姐的脑容量已耗尽, 再也装不下一行了\n"); exit(1); }
+    if (!ch) { diag_summary(5001, "内存告急, 编译器小姐的脑容量已耗尽, 再也装不下一行了"); exit(1); }
     ch->base = (char*)(ch + 1);
     ch->cap = sz - sizeof(ArenaChunk);
     ch->used = 0;
@@ -1356,7 +1518,7 @@ static long long parse_number_val(const char *s) {
     else
         val = strtoll(s, &endptr, 10);
     if (errno == ERANGE || (endptr && *endptr != '\0')) {
-        fprintf(stderr, "编译器小姐: 数字 '%s' 解析警告 (溢出或非法字符)\n", s);
+        diag_warn(1, 1, 1013, "数字 '%s' 解析警告 (溢出或非法字符)", s);
     }
     return val;
 }
@@ -1914,7 +2076,7 @@ static void borrow_check_remove(const char *var_name, int line, int col) {
         }
     }
     if (!found) {
-        fprintf(stderr, "编译器小姐[E1013][%d:%d]: 警告 — 变量 '%s' 没有被借用, drop 多余了\n", line, col > 0 ? col : 1, var_name);
+        diag_warn(line, col > 0 ? col : 1, 1013, "变量 '%s' 没有被借用, drop 多余了", var_name);
     }
 }
 
@@ -5953,7 +6115,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
             snprintf(r.str, sizeof(r.str), "%%r%d", reg);
             return r;
         }
-        fprintf(stderr, "编译器小姐[%d:1]: 索引操作不支持类型 %d, 对非 box/txt 类型使用 [] 索引\n", line, base.type);
+        diag_emit(DIAG_ERROR, line, 1, 1093, "索引操作不支持类型 %d, 对非 box/txt 类型使用 [] 索引", base.type);
         IRVal r = {"0", TYPE_INT};
         return r;
     }
@@ -6060,13 +6222,13 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
             if (v && v->struct_name) struct_name = v->struct_name;
         }
         if (!struct_name) {
-            fprintf(stderr, "编译器小姐[%d:1]: 字段访问 .%s 失败, 变量不是 struct 类型\n", line, e->u.field.name);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "字段访问 .%s 失败, 变量不是 struct 类型", e->u.field.name);
             IRVal r = {"0", TYPE_INT};
             return r;
         }
         StructDef *sd = struct_lookup(struct_name);
         if (!sd) {
-            fprintf(stderr, "编译器小姐[%d:1]: 字段访问 .%s 失败, struct '%s' 未定义\n", line, e->u.field.name, struct_name);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "字段访问 .%s 失败, struct '%s' 未定义", e->u.field.name, struct_name);
             IRVal r = {"0", TYPE_INT};
             return r;
         }
@@ -6081,7 +6243,7 @@ static IRVal ir_gen_expr(IRGen *g, Expr *e) {
             }
         }
         if (field_idx < 0) {
-            fprintf(stderr, "编译器小姐[%d:1]: struct '%s' 中不存在字段 '%s'\n", line, struct_name, e->u.field.name);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "struct '%s' 中不存在字段 '%s'", struct_name, e->u.field.name);
             IRVal r = {"0", TYPE_INT};
             return r;
         }
@@ -6251,7 +6413,7 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
             ir_emit_nd(g, "br label %%bb%d", end_bb);
             ir_emit_nd(g, "bb%d:", end_bb);
         } else {
-            fprintf(stderr, "编译器小姐[%d:1]: 索引赋值不支持类型, 仅 box/txt 支持 [] = 赋值\n", line);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "索引赋值不支持类型, 仅 box/txt 支持 [] = 赋值");
         }
         break;
     }
@@ -6274,13 +6436,13 @@ static void ir_gen_stmt(IRGen *g, Stmt *s) {
         SymEntry *v = scope_lookup(g->scope, s->u.field_assign.base, TYPE_UNKNOWN);
         char *sname = (v && v->struct_name) ? v->struct_name : NULL;
         if (!sname || !v || v->alloca_reg < 0) {
-            fprintf(stderr, "编译器小姐[%d:1]: 字段赋值 .%s 失败, 变量不是 struct 类型\n", line, s->u.field_assign.field);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "字段赋值 .%s 失败, 变量不是 struct 类型", s->u.field_assign.field);
             break;
         }
         VarType fty = TYPE_INT;
         int idx = struct_field_lookup(sname, s->u.field_assign.field, &fty);
         if (idx < 0) {
-            fprintf(stderr, "编译器小姐[%d:1]: struct '%s' 中不存在字段 '%s'\n", line, sname, s->u.field_assign.field);
+            diag_emit(DIAG_ERROR, line, 1, 1093, "struct '%s' 中不存在字段 '%s'", sname, s->u.field_assign.field);
             break;
         }
         int obj_reg = ir_newreg(g);
@@ -7800,7 +7962,7 @@ static void auto_build_libmaz(void) {
     (void)path_is_safe;
 #else
     if (!path_is_safe(src)) {
-        fprintf(stderr, "编译器小姐[E3008]: 源码路径不安全, 跳过自动构建\n");
+        diag_summary(3008, "源码路径不安全, 跳过自动构建");
         return;
     }
 #endif
@@ -7824,8 +7986,8 @@ static void auto_build_libmaz(void) {
         static int warned = 0;
         if (!warned) {
             warned = 1;
-            fprintf(stderr, "编译器小姐[E3004]: 自动构建 libmaz.a 失败 (C 工具链返回 %d), "
-                            "后续链接可能因缺运行时库报错\n", tool_fail_status(rc));
+            diag_summary(3004, "自动构建 libmaz.a 失败 (C 工具链返回 %d), "
+                            "后续链接可能因缺运行时库报错", tool_fail_status(rc));
         }
     }
 }
@@ -9383,7 +9545,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
+        diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input);
         return 1;
     }
     arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
@@ -9397,13 +9559,13 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
     Stmt *prog = parse_program();
     struct_collect(prog);
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
+        diag_summary(1002, "解析阶段发现 %d 个错误, 先把语法扶正再谈别的", g_error_count);
         free(src);
         return 1;
     }
     /* M1S1: 语义分析 pass (后端无关, 生成前统一执行) */
     if (semantic_check_program(prog) != 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 语义检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "语义检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
         return 1;
     }
@@ -9414,7 +9576,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
                             (kind == MAZ_NATIVE_PE) ? "Windows PE" : "Linux ELF";
         printf("编译成功 [%s 直译后端]: %s -> %s\n", kname, input, output);
     } else if (nerr[0]) {
-        fprintf(stderr, "编译器小姐%s\n", nerr);
+        diag_native(nerr);
     }
     free(src);
     return rc;
@@ -9449,7 +9611,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
+        diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input);
         return 1;
     }
 
@@ -9467,7 +9629,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
 
     /* 生成 C 代码 */
     if (semantic_check_program(prog) != 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "作用域检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
         return 1;
     }
@@ -9475,7 +9637,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     maz_temp_path(c_path, sizeof(c_path), "mazc", (int)maz_getpid(), ".c");
     FILE *c_file = fopen(c_path, "w");
     if (!c_file) {
-        fprintf(stderr, "编译器小姐[E3002]: 临时 C 文件 %s 创建失败 (磁盘: 你礼貌吗)\n", c_path);
+        diag_summary(3002, "临时 C 文件 %s 创建失败 (磁盘: 你礼貌吗)", c_path);
         free(src);
         return 1;
     }
@@ -9484,7 +9646,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     fclose(c_file);
     free(src);
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 代码生成阶段翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "代码生成阶段翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         remove(c_path);
         return 1;
     }
@@ -9508,7 +9670,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
                  debug ? "-g" : "", out_name);
         int rc = system(cmd);
         if (rc != 0) {
-            fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车 (freestanding), 零件没拼上\n");
+            diag_summary(4001, "C 工具链翻车 (freestanding), 零件没拼上");
             remove(c_path);
             return tool_fail_status(rc);
         }
@@ -9557,7 +9719,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
 
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐[E4001]: C 工具链翻车, 零件没拼上\n");
+        diag_summary(4001, "C 工具链翻车, 零件没拼上");
         remove(c_path);
         return tool_fail_status(rc);
     }
@@ -9572,14 +9734,14 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
 static int compile_c_to_object(const char *input, const char *obj_path,
                                int debug, int opt_level) {
     if (g_freestanding) {
-        fprintf(stderr, "编译器小姐[E4002]: freestanding 内核按设计走 LLVM IR 路径, "
-                        "需要 clang 汇编 .ll (C 后端不生成内核入口/特权指令)\n");
+        diag_summary(4002, "freestanding 内核按设计走 LLVM IR 路径, "
+                        "需要 clang 汇编 .ll (C 后端不生成内核入口/特权指令)");
         return 1;
     }
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
+        diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input);
         return 1;
     }
     arena_init(&g_arena); runtime_alias_reset();  /* P1: 每次编译重置外部运行时注册表 */
@@ -9601,7 +9763,7 @@ static int compile_c_to_object(const char *input, const char *obj_path,
     maz_temp_path(c_path, sizeof(c_path), "mazc", (int)maz_getpid(), "_obj.c");
     FILE *f = fopen(c_path, "w");
     if (!f) {
-        fprintf(stderr, "编译器小姐[E3002]: 临时 C 文件 %s 创建失败\n", c_path);
+        diag_summary(3002, "临时 C 文件 %s 创建失败", c_path);
         free(src);
         return 1;
     }
@@ -9619,7 +9781,7 @@ static int compile_c_to_object(const char *input, const char *obj_path,
     int rc = system(cmd);
     remove(c_path);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐[E4002]: C 工具链编译 .o 失败 (clang 也不在, 两条路都没走通)\n");
+        diag_summary(4002, "C 工具链编译 .o 失败 (clang 也不在, 两条路都没走通)");
         return tool_fail_status(rc);
     }
     return 0;
@@ -9629,13 +9791,13 @@ static int compile_c_to_object(const char *input, const char *obj_path,
 static int compile_file(const char *input, const char *output, int emit_ir, int debug, int opt_level, Platform target) {
     /* 安全检查 */
     if (!path_is_safe(input)) {
-        fprintf(stderr, "编译器小姐[E3008]: 输入路径不安全, 拒绝编译 '%s' (安全红线, 没得商量)\n", input);
+        diag_summary(3008, "输入路径不安全, 拒绝编译 '%s' (安全红线, 没得商量)", input);
         return 1;
     }
     long size;
     char *src = read_file(input, &size);
     if (!src) {
-        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input);
+        diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input);
         return 1;
     }
 
@@ -9652,12 +9814,12 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     struct_collect(prog);
 
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐[E1002]: 解析阶段发现 %d 个错误, 先把语法扶正再谈别的\n", g_error_count);
+        diag_summary(1002, "解析阶段发现 %d 个错误, 先把语法扶正再谈别的", g_error_count);
         free(src);
         return 1;
     }
     if (semantic_check_program(prog) != 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "作用域检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
         return 1;
     }
@@ -9681,7 +9843,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
 
     FILE *ll_file = fopen(ll_path, "w");
     if (!ll_file) {
-        fprintf(stderr, "编译器小姐[E3003]: 输出文件 %s 创建失败 (磁盘: 你礼貌吗)\n", ll_path);
+        diag_summary(3003, "输出文件 %s 创建失败 (磁盘: 你礼貌吗)", ll_path);
         free(src);
         return 1;
     }
@@ -9691,7 +9853,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
     fclose(ll_file);
     free(src);
     if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐[E1045]: IR 生成阶段翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "IR 生成阶段翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         if (!emit_ir) remove(ll_path);
         free(gen.dbg.buf);
         return 1;
@@ -9743,7 +9905,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
              debug ? "-g" : "", opt_flag, target_flag);
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐[E4002]: clang 罢工了 (装个 clang, 或者体谅她用 C 模式)\n");
+        diag_summary(4002, "clang 罢工了 (装个 clang, 或者体谅她用 C 模式)");
         remove(ll_path);
         free(gen.dbg.buf);
         return tool_fail_status(rc);
@@ -9764,12 +9926,12 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     /* 安全检查: 拒绝包含 shell 危险字符的路径 */
     for (int i = 0; i < nfiles; i++) {
         if (!path_is_safe(files[i])) {
-            fprintf(stderr, "编译器小姐[E3008]: 文件路径不安全, 拒绝链接 '%s'\n", files[i]);
+            diag_summary(3008, "文件路径不安全, 拒绝链接 '%s'", files[i]);
             return 1;
         }
     }
     if (output && !path_is_safe(output)) {
-        fprintf(stderr, "编译器小姐[E3008]: 输出路径不安全, 拒绝链接\n");
+        diag_summary(3008, "输出路径不安全, 拒绝链接");
         return 1;
     }
     if (g_freestanding) {
@@ -9794,7 +9956,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
         pos += snprintf(cmd + pos, sizeof(cmd) - pos, " -o %s -nostdlib -nostartfiles 2>&1", output);
         int rc = system(cmd);
         if (rc != 0) {
-            fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
+            diag_summary(4003, "链接翻车, 几个零件拼不上 (八成是少了函数定义)");
             return tool_fail_status(rc);
         }
         printf("链接成功: %s (freestanding)\n", output);
@@ -9803,7 +9965,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
 
     const char *runtime = find_runtime_lib();
     if (!runtime) {
-        fprintf(stderr, "编译器小姐[E3004]: 运行时库走丢了 (libmaz.a / maz_runtime.c 二选一, 总得给一个)\n");
+        diag_summary(3004, "运行时库走丢了 (libmaz.a / maz_runtime.c 二选一, 总得给一个)");
         return 1;
     }
 
@@ -9831,7 +9993,7 @@ static int link_files(char **files, int nfiles, const char *output, int debug, P
     }
     int rc = system(cmd);
     if (rc != 0) {
-        fprintf(stderr, "编译器小姐[E4003]: 链接翻车, 几个零件拼不上 (八成是少了函数定义)\n");
+        diag_summary(4003, "链接翻车, 几个零件拼不上 (八成是少了函数定义)");
         return tool_fail_status(rc);
     }
     printf("链接成功: %s\n", output);
@@ -9859,7 +10021,16 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --multiboot     生成 Multiboot 头部 (GRUB 引导)\n");
     fprintf(stderr, "  --uefi          生成 UEFI 注释标记\n");
     fprintf(stderr, "  --with-kmalloc  内置 kmalloc/kfree 内存分配器\n");
-    fprintf(stderr, "  -h             显示帮助\n");
+    fprintf(stderr, "  --error-format <text|json> 诊断输出格式 (默认 text, CI/编辑器用 json)\n");
+    fprintf(stderr, "  --fun          趣味模式: 诊断前缀回退为「编译器小姐[E...]」\n");
+    fprintf(stderr, "  --list-error-codes  列出稳定 E 码表与文档条目\n");
+    fprintf(stderr, "  --version      显示编译器版本\n");
+    fprintf(stderr, "  -h, --help     显示本帮助\n");
+    fprintf(stderr, "\n诊断格式 (默认 text, severity = error/warning/note):\n");
+    fprintf(stderr, "  error[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
+    fprintf(stderr, "  --error-format=json 时每行一个 JSON 对象, 字段:\n");
+    fprintf(stderr, "  severity, code, line, col, message, title, doc\n");
+    fprintf(stderr, "  E 码表见 docs/DIAGNOSTICS.md (或 --list-error-codes)\n");
     fprintf(stderr, "\n示例:\n");
     fprintf(stderr, "  %s -c hello.txt -o hello.o      # 编译为目标文件\n", prog);
     fprintf(stderr, "  %s -S hello.txt -o hello.ll     # 生成 LLVM IR\n", prog);
@@ -9931,8 +10102,32 @@ int main(int argc, char **argv) {
             } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
                 print_usage(argv[0]);
                 return 0;
+            } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+                printf("mazc %s\n", MAZC_VERSION);
+                return 0;
+            } else if (strcmp(argv[i], "--list-error-codes") == 0) {
+                diag_list_ecodes();
+                return 0;
+            } else if (strcmp(argv[i], "--fun") == 0) {
+                g_diag_fun = 1;
+            } else if (strncmp(argv[i], "--error-format=", 15) == 0) {
+                const char *v = argv[i] + 15;
+                if (strcmp(v, "text") == 0) g_diag_json = 0;
+                else if (strcmp(v, "json") == 0) g_diag_json = 1;
+                else {
+                    diag_summary(3007, "未知 --error-format 取值 '%s' (可选 text/json)", v);
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--error-format") == 0 && i + 1 < argc) {
+                const char *v = argv[++i];
+                if (strcmp(v, "text") == 0) g_diag_json = 0;
+                else if (strcmp(v, "json") == 0) g_diag_json = 1;
+                else {
+                    diag_summary(3007, "未知 --error-format 取值 '%s' (可选 text/json)", v);
+                    return 1;
+                }
             } else {
-                fprintf(stderr, "编译器小姐[E3007]: 没见过这个选项: %s (手滑打错了? 用 -h 查户口)\n", argv[i]);
+                diag_summary(3007, "没见过这个选项: %s (手滑打错了? 用 -h 查户口)", argv[i]);
                 print_usage(argv[0]);
                 return 1;
             }
@@ -9949,8 +10144,8 @@ int main(int argc, char **argv) {
      * freestanding 内核走宿主 x86-64 ELF 路径, 不能把 ELF 改名成 .wasm 糊弄人 */
     const char *odot = output ? strrchr(output, '.') : NULL;
     if (g_freestanding && (g_target_wasm || (odot && strcmp(odot, ".wasm") == 0))) {
-        fprintf(stderr, "编译器小姐[E3010]: WASM 沙箱装不下 freestanding 内核 (端口 I/O / CR0 / cli·hlt 无对应指令), "
-                        "不会把 x86-64 ELF 伪装成 .wasm\n");
+        diag_summary(3010, "WASM 沙箱装不下 freestanding 内核 (端口 I/O / CR0 / cli·hlt 无对应指令), "
+                        "不会把 x86-64 ELF 伪装成 .wasm");
         return 1;
     }
 
@@ -9970,7 +10165,7 @@ int main(int argc, char **argv) {
     if (emit_ir) {
         /* -S: 生成 LLVM IR */
         if (n_inputs != 1) {
-            fprintf(stderr, "编译器小姐[E3006]: -S 模式一次只能吃一个文件\n");
+            diag_summary(3006, "-S 模式一次只能吃一个文件");
             return 1;
         }
         char *out = (char*)output;
@@ -9991,7 +10186,7 @@ int main(int argc, char **argv) {
     if (emit_c) {
         /* -C: 生成 C 代码并编译 */
         if (n_inputs != 1) {
-            fprintf(stderr, "编译器小姐[E3006]: -C 模式一次只能吃一个文件\n");
+            diag_summary(3006, "-C 模式一次只能吃一个文件");
             return 1;
         }
         const char *out = output ? output : "a.out";
@@ -10001,7 +10196,7 @@ int main(int argc, char **argv) {
     if (compile_only) {
         /* -c: 编译为目标文件 */
         if (n_inputs != 1) {
-            fprintf(stderr, "编译器小姐[E3006]: -c 模式一次只能吃一个文件\n");
+            diag_summary(3006, "-c 模式一次只能吃一个文件");
             return 1;
         }
         return compile_file(input_files[0], output, 0, debug, opt_level, target);
@@ -10049,7 +10244,7 @@ int main(int argc, char **argv) {
         return link_files(input_files, n_inputs, out, debug, target);
     }
 
-    fprintf(stderr, "编译器小姐[E3005]: 这个输入文件类型编译器小姐没见过\n");
+    diag_summary(3005, "这个输入文件类型编译器小姐没见过");
     return 1;
 }
 #endif /* MAZC_AS_LIBRARY */
@@ -10192,7 +10387,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     long size;
     char *src = read_file(input_path, &size);
     if (!src) {
-        fprintf(stderr, "编译器小姐[E3001]: 源文件 %s 打不开 (翻遍了抽屉也没有)\n", input_path);
+        diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input_path);
         gui_capture_stop();
         return 1;
     }
@@ -10210,14 +10405,14 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     struct_collect(prog);
 
     if (semantic_check_program(prog) != 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+        diag_summary(1045, "作用域检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
         gui_capture_stop();
         return 1;
     }
     FILE *c_file = fopen(output_path, "w");
     if (!c_file) {
-        fprintf(stderr, "编译器小姐[E3003]: 输出文件 %s 创建失败 (磁盘: 你礼貌吗)\n", output_path);
+        diag_summary(3003, "输出文件 %s 创建失败 (磁盘: 你礼貌吗)", output_path);
         free(src);
         gui_capture_stop();
         return 1;
