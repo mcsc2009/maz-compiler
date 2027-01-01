@@ -213,13 +213,14 @@ static int g_last_tok_col = 1; /* 最近消费 token 的 1-based 起始列 */
 
 /* ================= M1S2: 稳定诊断契约 =================
  * 三类 severity: error / warning / note。
- * 默认文本格式 (工具链稳定契约, 可正则解析):
- *     error[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
- *   汇总行无位置: error[E1002]: 解析阶段发现 1 个错误
- * --error-format=json: 每行一个 JSON 对象, 字段固定
+ * 默认文本格式 (maz 特色文案, 始终保留, 无开关):
+ *     编译器小姐[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt
+ *   汇总行无位置: 编译器小姐[E1002]: 解析阶段发现 1 个错误
+ *   格式仍可正则解析 (固定前缀 + E 码 + [行:列]); severity 不在文本里重复,
+ *   以免冲淡沙雕文案 —— 分级由 JSON 的 severity 字段与内部枚举承担。
+ * --error-format=json: 显式结构化输出, 每行一个 JSON 对象, 字段固定
  *     {"severity":"error","code":"E1090","line":3,"col":20,
  *      "message":"...","title":"...","doc":"..."}
- * --fun: 主行前缀回退为「编译器小姐[E...]」, 人格化文案仅在该开关下显示。
  * E 码表 g_ecodes[] 是稳定契约的一部分: --list-error-codes / JSON 的
  * title / doc 字段都取自它, 便于凭 E 码定位文档条目。
  * ==================================================== */
@@ -275,7 +276,6 @@ static void diag_list_ecodes(void) {
 }
 
 static int g_diag_json = 0;        /* --error-format=json */
-static int g_diag_fun = 0;         /* --fun: 人格化前缀 */
 static int g_diag_warnings = 0;
 
 static void diag_json_escape(FILE *f, const char *s) {
@@ -303,16 +303,12 @@ static void diag_print(DiagSeverity sev, int line, int col, int ecode, const cha
         diag_json_escape(stderr, msg);
         fprintf(stderr, "\",\"title\":\"%s\",\"doc\":\"docs/DIAGNOSTICS.md#e%04d\"}\n",
                 diag_ecode_title(ecode), ecode);
-    } else if (g_diag_fun) {
+    } else {
+        /* 默认文本: 人格化前缀 + E 码 + [行:列] + 沙雕文案, 恒定不变。 */
         if (line >= 0)
             fprintf(stderr, "编译器小姐[E%d][%d:%d]: %s\n", ecode, line, col, msg);
         else
             fprintf(stderr, "编译器小姐[E%d]: %s\n", ecode, msg);
-    } else {
-        if (line >= 0)
-            fprintf(stderr, "%s[E%d][%d:%d]: %s\n", sn, ecode, line, col, msg);
-        else
-            fprintf(stderr, "%s[E%d]: %s\n", sn, ecode, msg);
     }
 }
 static void diag_emit_va(DiagSeverity sev, int line, int col, int ecode,
@@ -10022,12 +10018,12 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --uefi          生成 UEFI 注释标记\n");
     fprintf(stderr, "  --with-kmalloc  内置 kmalloc/kfree 内存分配器\n");
     fprintf(stderr, "  --error-format <text|json> 诊断输出格式 (默认 text, CI/编辑器用 json)\n");
-    fprintf(stderr, "  --fun          趣味模式: 诊断前缀回退为「编译器小姐[E...]」\n");
     fprintf(stderr, "  --list-error-codes  列出稳定 E 码表与文档条目\n");
     fprintf(stderr, "  --version      显示编译器版本\n");
     fprintf(stderr, "  -h, --help     显示本帮助\n");
-    fprintf(stderr, "\n诊断格式 (默认 text, severity = error/warning/note):\n");
-    fprintf(stderr, "  error[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
+    fprintf(stderr, "\n诊断格式 (默认 text, 保留 maz 特色文案):\n");
+    fprintf(stderr, "  编译器小姐[E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
+    fprintf(stderr, "  severity (error/warning/note) 分级见 --error-format=json\n");
     fprintf(stderr, "  --error-format=json 时每行一个 JSON 对象, 字段:\n");
     fprintf(stderr, "  severity, code, line, col, message, title, doc\n");
     fprintf(stderr, "  E 码表见 docs/DIAGNOSTICS.md (或 --list-error-codes)\n");
@@ -10108,8 +10104,6 @@ int main(int argc, char **argv) {
             } else if (strcmp(argv[i], "--list-error-codes") == 0) {
                 diag_list_ecodes();
                 return 0;
-            } else if (strcmp(argv[i], "--fun") == 0) {
-                g_diag_fun = 1;
             } else if (strncmp(argv[i], "--error-format=", 15) == 0) {
                 const char *v = argv[i] + 15;
                 if (strcmp(v, "text") == 0) g_diag_json = 0;

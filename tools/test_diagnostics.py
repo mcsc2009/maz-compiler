@@ -52,18 +52,20 @@ def main():
         # ---------- A. 默认文本格式 (工具链稳定契约) ----------
         r = run([mazc, 'bad.maz', '-o', 'a.out'])
         lines = [l for l in r.stderr.strip().splitlines() if l.strip()]
-        pat = re.compile(r'^(error|warning|note)\[(E\d+)\](?:\[(\d+):(\d+)\])?: (.*)$')
+        pat = re.compile(r'^编译器小姐\[(E\d+)\](?:\[(\d+):(\d+)\])?: (.*)$')
         parsed = [pat.match(l) for l in lines]
-        check('A01 每条诊断都是 severity[E码][行:列]: 消息',
+        check('A01 每条诊断都是 编译器小姐[E码][行:列]: 消息 (默认特色文案)',
               r.returncode != 0 and all(parsed) and len(parsed) >= 2,
               r.stderr.strip().replace('\n', ' | ')[:150])
         check('A02 具体诊断 E1090 带行列, 汇总行 E1045 无行列',
-              any(m and m.group(2) == 'E1090' and m.group(3) == '3' and m.group(4) == '20'
+              any(m and m.group(1) == 'E1090' and m.group(2) == '3' and m.group(3) == '20'
                   for m in parsed)
-              and any(m and m.group(2) == 'E1045' and m.group(3) is None for m in parsed), '')
-        check('A03 消息含期望/实际类型, 无「内部错误」字样',
-              any('期望 int, 实际 txt' in (m.group(5) if m else '') for m in parsed)
-              and '内部错误' not in r.stderr and '编译器小姐' not in r.stderr, '')
+              and any(m and m.group(1) == 'E1045' and m.group(2) is None for m in parsed), '')
+        check('A03 沙雕前缀保留、消息含期望/实际类型、无 severity 文本前缀',
+              any('期望 int, 实际 txt' in (m.group(4) if m else '') for m in parsed)
+              and '内部错误' not in r.stderr
+              and '编译器小姐[E1090]' in r.stderr
+              and not re.search(r'^(error|warning|note)\[E', r.stderr, re.M), '')
         check('A04 诊断确定性 (同输入两次输出逐字一致)',
               run([mazc, 'bad.maz', '-o', 'a2.out']).stderr == r.stderr, '')
         check('A05 语义错误不产产物',
@@ -117,12 +119,15 @@ def main():
         check('C04 E1099 内部错误归 error 且带断言位置/最小复现',
               'MAZ_SEM_BUG' in native and '(ecode == 1099) sev = DIAG_ERROR' in csrc, '')
         rfun = run([mazc, '--fun', 'bad.maz', '-o', 'f.out'])
-        check('C05 --fun 才显示人格化前缀',
-              '编译器小姐[E1090][3:20]' in rfun.stderr
-              and '编译器小姐' not in r.stderr, rfun.stderr.strip()[:100])
-        check('C06 --fun 与 json 组合时 JSON 优先, 不混入文本',
-              run([mazc, '--fun', '--error-format=json', 'bad.maz', '-o', 'fj.out']).stderr
-              == rj.stderr, '')
+        check('C05 无 --fun 开关: 传入按未知选项报 E3007',
+              'E3007' in rfun.stderr and rfun.returncode != 0,
+              rfun.stderr.strip().splitlines()[0][:100] if rfun.stderr.strip() else '')
+        check('C06 默认文本恒定人格化, 源码/帮助中无 --fun 残留',
+              '编译器小姐[E1090][3:20]' in r.stderr
+              and '--fun' not in csrc and 'g_diag_fun' not in csrc
+              and '--fun' not in run([mazc, '--help']).stderr, '')
+        check('C06b json 是唯一例外 (显式结构化输出), 不混入文本前缀',
+              '编译器小姐' not in rj.stderr and all(_safe_json(l) for l in rj.stderr.strip().splitlines()), '')
 
         # ---------- D. E 码表 / CLI ----------
         rl = run([mazc, '--list-error-codes'])
@@ -138,24 +143,26 @@ def main():
               run([mazc, '--version']).stdout.strip() == 'mazc 1.1.0-dev', '')
         h = run([mazc, '--help']).stderr
         check('D04 --help 完整覆盖新选项与格式说明',
-              all(x in h for x in ('--error-format', '--fun', '--version',
-                                   '--list-error-codes', 'severity = error/warning/note',
-                                   'docs/DIAGNOSTICS.md')), '')
+              all(x in h for x in ('--error-format', '--version',
+                                   '--list-error-codes', '保留 maz 特色文案',
+                                   'docs/DIAGNOSTICS.md')) and '--fun' not in h, '')
         check('D05 契约层集中: err_at/lex_error 走 diag_emit_va',
               'diag_emit_va(DIAG_ERROR, g_lex.line' in csrc
               and 'diag_emit_va(DIAG_ERROR, line > 0' in csrc
               and 'static const ECodeEntry g_ecodes[]' in csrc, '')
         dp = csrc[csrc.index('static void diag_print'):csrc.index('static void diag_emit_va')]
-        outside = [l for l in csrc.replace(dp, '').splitlines()
-                   if 'fprintf(stderr, "编译器小姐[E' in l]
-        check('D06 无裸诊断输出 (人格化前缀只在 --fun 分支内)',
-              not outside and 'g_diag_fun' in dp and 'diag_native(nerr)' in csrc, '')
+        usage = csrc[csrc.index('static void print_usage'):csrc.index('#ifndef MAZC_AS_LIBRARY')]
+        outside = [l for l in csrc.replace(dp, '').replace(usage, '').splitlines()
+                   if '编译器小姐[E' in l and 'fprintf(stderr' in l]
+        check('D06 人格化前缀是 diag_print 默认分支的唯一文本格式',
+              not outside and dp.count('编译器小姐[E%d]') == 2
+              and 'g_diag_fun' not in dp and 'diag_native(nerr)' in csrc, '')
 
         doc = (os.path.exists(os.path.join(ROOT, 'docs', 'DIAGNOSTICS.md'))
                and open(os.path.join(ROOT, 'docs', 'DIAGNOSTICS.md'), encoding='utf-8').read())
         check('D07 docs/DIAGNOSTICS.md 与 E 码表逐项对应 (doc 锚点不悬空)',
               bool(doc) and all(('id="e%04d"' % int(c)) in doc for c in listed)
-              and 'error[E1090][3:20]' in doc, '')
+              and '编译器小姐[E1090][3:20]' in doc and '--fun' not in doc, '')
         print('-' * 100)
         print('结果: %s —— M1S2 诊断契约有格式/JSON/分级/E 码表回归覆盖'
               % ('全部通过' if ok else '有失败项'))
