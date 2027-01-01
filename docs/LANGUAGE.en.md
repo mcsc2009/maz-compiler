@@ -4,7 +4,7 @@
 
 maz is a statically typed compiled language with a distinctive syntax: **every statement ends with a period `.`**, and arrows denote the direction of data flow (`<==` in / `==>` out). This document is written against the compiler sources (`mazc.c`, `maz_native.h`) and the runtime library (`maz_runtime.c` / `.h`). Examples have been verified against the compiler and cover four paths: C fallback, ELF direct, PE direct and WASM direct.
 
-> This document describes the current mainline source: the `buf(N)` type and `let` variable transforms are merged into `master` and shipped with the source; see the [README version history](../README.en.md#20-version-history) for release status. The `docx` type shown in older page snapshots has been removed, and I/O forms without type suffixes (e.g. `out ==> a ==> b.`) are obsolete.
+> This document describes the current mainline source: the `buf(N)` type and `let` variable transforms are merged into `master` and shipped with the source; the M1 "trustworthy" baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) is merged into mainline and shipped with the source; see the [README version history](../README.en.md#20-version-history) for release status. The `docx` type shown in older page snapshots has been removed, and I/O forms without type suffixes (e.g. `out ==> a ==> b.`) are obsolete.
 
 ## Contents
 
@@ -518,6 +518,9 @@ Whitespace inside the parentheses is always optional; the compact form `(>0.2)` 
 
 Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bare `exit(1)`.
 
+**Stable diagnostics contract**: the default text format is `编译器小姐[error][E1090][3:20]: ...` (personified prefix + `[severity]` + `[E-code]` + `[line:col]` + message), with `severity` in `error` / `warning` / `note`. `--error-format=json` is explicit structured output; `--list-error-codes` and [`docs/DIAGNOSTICS.md`](DIAGNOSTICS.md) provide the full stable E-code table and per-code doc anchors, so an E-code locates its entry directly.
+
+
 | Range | Coverage |
 |-------|----------|
 | `E1011`–`E1016` | Borrow-check conflicts / unfreed borrows, generics planned (`E1016`) |
@@ -525,6 +528,9 @@ Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bar
 | `E1050`–`E1061` | Atomic first arg must be `&var`, missing/cyclic modules, alias overflow, missing headers, non-C ABI, missing-registration guards in traversal/codegen (`E1059`/`E1061`), codegen failure collection (`E1045`) |
 | `E1070`–`E1079` | External runtime orchestration: alias, value parse / embedded newline, too few lines, extra-line warning, non-zero child exit, path, illegal statement in channel block, trust switch, I/O item declaration/arrow, explicit IR-path rejection |
 | `E1080`–`E1086` | `let` transforms (negative / digit overflow / undeclared slot / threshold format / illegal direction) and `buf(N)` capacity invalid / out of range |
+| `E1087`–`E1089` | `https_*` no-chain, illegal compile template, compile step failed |
+| `E1090`–`E1095` | Semantic analysis: type mismatch, argument count, missing field, unsupported IR type op; unsupported target (`E1094`), header mismatch (`E1095`) |
+| `E1099` | Internal compiler error (assertion site + minimal repro hint) |
 | `E2001` | Direct back end does not support this construct → automatic C toolchain fallback |
 | `E3001`–`E3010` | Path / toolchain / kernel and WASM privileged-instruction boundaries (`E3010`: freestanding cannot emit a disguised WASM) |
 | `E4001`–`E4003` | Toolchain invocation failures, missing clang, etc. |
@@ -548,7 +554,10 @@ Common mappings:
 | `let` transform source/target slot not `create`d | `E1082` |
 | `buf(N)` capacity invalid / out of range | `E1083` / `E1084` |
 | Threshold format or comparator invalid | `E1085` |
-| Custom carry used outside float→integer | `E1086` |
+| Custom carry on a non-float→int direction | `E1086` |
+| `https_*` chain / template placeholder missing / compile failed | `E1087` / `E1088` / `E1089` |
+| Assignment type mismatch / argument count / missing field | `E1090` / `E1091` / `E1092` |
+| Unsupported target / artifact header mismatch | `E1094` / `E1095` |
 
 ---
 
@@ -678,4 +687,6 @@ Notes:
 | External runtime spawn | ✅ | ✅ (raw syscalls) | ✅ (15-entry IAT) | ❌ explicitly excluded |
 | `try` / `?` / `extern` / `arena` / kernel statements | ✅ | `E2001` fallback | `E2001` fallback | `E2001` fallback |
 
-Exceeding the physical code-section limit (ELF `0x3F00` / PE `0x2C00`) falls back to the C toolchain by design. LLVM IR mode supports neither `buf(N)` nor `let` transforms.
+Exceeding the physical code-section limit (ELF `0x3F00` / PE `0x2C00`) falls back to the C toolchain by design. LLVM IR mode does not support `buf(N)` or `let` transforms.
+
+Read the table as three states — **native / C fallback / unsupported**: ✅ is native, `E2001 fallback` is C fallback (only for legal but unimplemented constructs), ❌ is unsupported with a dedicated E-code. States are bound to regressions: semantics and diagnostics via `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`, four-path capabilities via `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`, and the doc three-state assertions via `test_doc_matrix.py`.

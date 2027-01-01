@@ -11,7 +11,7 @@
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current mainline source. **v1.0.4** is the latest GitHub Release; the `buf(N)` type, `let` variable transforms, the bilingual docs and icon integration are all merged into `master` and shipped with the source. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **v1.0.4** is the latest GitHub Release; the `buf(N)` type, `let` variable transforms, the bilingual docs and icon integration are all merged into `master` and shipped with the source; the M1 "trustworthy" baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) is merged into mainline and shipped with the source. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -79,7 +79,7 @@ Source (any extension, content sniffing)
    │    └─ Embedded helper blob (mh_* machine code, 26 entries)
    │         ├─ ELF: raw Linux syscalls
    │         ├─ PE : kernel32 IAT (15 entries), no CRT
-   │         └─ WASM: bytecode helpers + 11 host imports
+   │         └─ WASM: bytecode helpers + 13 host imports
    │
    ├─ C fallback (alternate)  → generate C → gcc/MinGW → link libmaz.a
    ├─ LLVM IR (alternate)     → .ll → clang assembles to an object file
@@ -106,12 +106,29 @@ Key implementation files:
 |----------|---------|--------------|--------|-------|
 | ELF direct | default (Linux host) | none | Linux x86-64 ELF | Single `PT_LOAD`, no `PT_INTERP`, no dynamic segment; `ldd` reports `not a dynamic executable` |
 | PE direct | `--target windows-x86_64` or `-o *.exe` | none | Windows PE32+ | 15 kernel32 imports, code section from RVA `0x1400`, no CRT |
-| WASM direct | `--target wasm` or `-o *.wasm` | none (a WASM host to run it) | `.wasm` binary | 11 host imports (print / scan / readfile / writefile / itoa / ftoa / filesize) |
+| WASM direct | `--target wasm` or `-o *.wasm` | none (a WASM host to run it) | `.wasm` binary | 13 host imports (print / scan / readfile / writefile / itoa / ftoa / filesize / https_get / https_post, etc.) |
 | C fallback | automatic (`E2001`) or `--force-c` | gcc / MinGW + `libmaz.a` | executable | Full-language fallback; GUI compilation uses this path |
 | LLVM IR | `-S` | clang (to assemble `.ll`) | `.ll` / `.o` | Used by system-level / kernel features |
 | Object file | `-c` | host C compiler | `.o` | Multi-file compilation and linking |
 
 `--target` accepts only `linux-x86_64` / `windows-x86_64` / `wasm32` (aliases `linux` / `windows` / `wasm`); unsupported architectures such as `linux-aarch64`, `riscv64`, `macos` fail explicitly with `E1094`, non-zero exit and no artifact, consistently across the direct / C / LLVM IR paths. After a successful direct build the artifact header is verified (mismatch → `E1095`). Whether an input is already an object file is decided by **content sniffing** (ELF/PE/COFF/Mach-O/ar/WASM), not by its extension.
+
+**Capability three-state convention**: every capability claim is tagged **native / C fallback / unsupported** and bound to a regression script, so CI can snapshot the docs:
+
+| Capability | State | Bound regression |
+|------|----------|----------|
+| Semantic checks (assignment LHS / duplicate declare / type mismatch), `--force-c` cannot bypass | native | `test_semantic_check.py` |
+| Diagnostics contract (`--error-format=json`, E-code table, `--version`), `[severity]` levels | native | `test_diagnostics.py` |
+| `--target` dispatch, artifact-header verification (`E1094` / `E1095`) | native | `test_target_dispatch.py` |
+| Six-kind I/O, `buf(N)`, `let` transforms, same-name multitype composite key | native | `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py` |
+| `https_*` no-chain, `compile_cmd` compile-time hook | native | `test_compile_cmd_https.py` |
+| External runtime spawn (ELF raw syscalls / PE 15-entry IAT) | native; **unsupported on WASM** (sandbox exclusion) | `test_foreign_elf.py` / `test_foreign_pe.py` |
+| Icon single source / derivatives / `.rsrc` wiring | native | `test_icon_assets.py` |
+| `try` / `?` / `extern` / `arena` / kernel statements, code-section size limit | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
+| `generic` generics, WASM kernel privileged instructions | **unsupported** (`E1016` / `E3010`) | `test_trust_me.py` / `test_kernel.py` |
+| CI suite list, explicit SKIP reporting, prebuilt smoke | native | `test_p6_release.py` / `test_doc_matrix.py` |
+
+The states are not rhetoric: `native` vs `C fallback` is delimited by `E2001` and `E1099`, and `unsupported` must carry a dedicated E-code with non-zero exit and no artifact.
 
 ---
 
@@ -286,11 +303,16 @@ Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bar
 | `E1070`–`E1079` | External runtime orchestration: alias, value parse / embedded newline, too few lines, extra-line warning, non-zero child exit, path, illegal statement in channel block, trust switch, I/O item declaration/arrow, explicit IR-path rejection |
 | `E1087`–`E1089` | `https_*` no-chain; compile-template placeholder / dangerous char / variable form; compile step failed (normalized exit code) |
 | `E1080`–`E1086` | `let` transforms: negative value, digit overflow, undeclared slot; `buf(N)` capacity invalid / out of range; threshold format / comparator; illegal rule direction |
+| `E1090`–`E1095` | Semantic analysis: type mismatch, argument count, missing field, unsupported IR type op; unsupported/conflicting target (`E1094`), artifact-header mismatch (`E1095`) |
+| `E1099` | Internal compiler error (assertion site + minimal repro hint) |
 | `E2001` | Direct back end does not support this construct → automatic C toolchain fallback |
 | `E3001`–`E3010` | Path / toolchain / kernel and WASM privileged-instruction boundaries (`E3010`: freestanding cannot emit a disguised WASM) |
 | `E4001`–`E4003` | Toolchain invocation failures, missing clang, etc. |
 
 For example, a negative value under custom carry, a target slot not `create`d, and a `readfile` inside the channel block yield `E1080` / `E1082` / `E1076` respectively, each with `[line:col]`.
+
+**Stable diagnostics contract**: default text is **`编译器小姐[error][E1090][3:20]: ...`** — the personified prefix and playful wording are a project feature, always on with no switch; `[severity]` is `error` / `warning` / `note`, the rigor baseline. `--error-format=json` is explicit structured output (one JSON object per line: `severity` / `code` / `line` / `col` / `message` / `title` / `doc`), from the same source. `--list-error-codes` and **`docs/DIAGNOSTICS.md`** provide the stable E-code table and doc anchors (`--version` prints the compiler version); `E1099` is an internal compiler error, and `E2001` falls back to C only for legal constructs the direct back end does not implement.
+
 
 ---
 
@@ -327,7 +349,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **16 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **20 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -347,6 +369,10 @@ The repository ships **16 self-contained regression suites** (they build `mazc` 
 | `compare_win_io.py` | Wine-free equivalence check between direct PE and C fallback (three evidence chains) |
 | `test_compile_cmd_https.py` | `compile_cmd` compile-time hook, E1088/E1089 diagnostics, `https_*` no-chain + direct back ends |
 | `test_icon_assets.py` | Icon single-source / derivative consistency / `.rsrc` and window-icon wiring (see §22) |
+| `test_semantic_check.py` | M1S1 independent semantic pass (negative set, E-code snapshots, five-entry non-bypass) |
+| `test_diagnostics.py` | M1S2 stable diagnostics contract (text / JSON / levels / E-code table / CLI) |
+| `test_target_dispatch.py` | M1S3 exact target dispatch, artifact-header assertions, false-success guard |
+| `test_doc_matrix.py` | M1S5 bilingual doc assertions (three states, diagnostics table, version state, stale numbers) |
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 
@@ -502,6 +528,16 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
+| **released (source)** | `35dc753` | `compile_cmd` compile-time hook; `https_*` no-chain + three-target native direct back ends |
+| **released (source)** | `84528c2` | M1S1 independent back-end-agnostic semantic pass, closing missed checks and false fallback |
+| **released (source)** | `082c959` | M1S2 stable diagnostics contract (JSON / E-code table / `--version` / full `--help`) |
+| **released (source)** | `28e589c` | M1S2 fix: removed `--fun`, playful diagnostics kept permanently |
+| **released (source)** | `c4e9f12` | M1S2 fix: `[severity]` restored in text diagnostics |
+| **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
+| **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
+
+**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.0.4 is still the latest GitHub Release.** Pushing the M1 commits and the next Release assets happen at a milestone; the docs do not invent a Release that does not exist yet.
+
 
 ---
 

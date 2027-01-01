@@ -11,7 +11,7 @@
 
 **maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui + GLFW 编写的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析、作用域检查与类型推断；**主力后端是零依赖直译后端**，可直接生成 Linux ELF、Windows PE（`.exe`）与 WebAssembly（`.wasm`），生成过程不需要 gcc / clang / LLVM 参与；LLVM IR、目标文件与 C 代码转译作为备选路径保留。项目使用 **Apache-2.0** 许可，以 **Linux 为主要目标平台**、Windows 为次要兼容平台。
 
-> 本文按当前主线源码编写。**v1.0.4** 是最新 GitHub Release；`buf(N)` 类型、`let` 变量变换、中英双文文档与图标接入均已合入 `master` 并随源码发布。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
+> 本文按当前主线源码编写。**v1.0.4** 是最新 GitHub Release；`buf(N)` 类型、`let` 变量变换、中英双文文档与图标接入均已合入 `master` 并随源码发布；M1「可信」基线（S1 语义检查、S2 诊断契约、S3 目标分派、S4 CI）已合入主线并随源码发布。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
 
 ---
 
@@ -79,7 +79,7 @@
    │    └─ 内嵌 helper blob (mh_* 机器码, 26 个入口)
    │         ├─ ELF: 裸 Linux syscall
    │         ├─ PE : kernel32 IAT (15 项), 零 CRT
-   │         └─ WASM: 字节码 helper + 11 个宿主 import
+   │         └─ WASM: 字节码 helper + 13 个宿主 import
    │
    ├─ C 回退 (备选)  → 生成 C → gcc/MinGW 编译 → 链接 libmaz.a
    ├─ LLVM IR (备选) → .ll → clang 汇编为目标文件
@@ -106,12 +106,29 @@
 |------|----------|------|------|------|
 | ELF 直译 | 默认（Linux 宿主） | 无 | Linux x86-64 ELF | 单 `PT_LOAD`、无 `PT_INTERP`、无动态段；`ldd` 显示 `not a dynamic executable` |
 | PE 直译 | `--target windows-x86_64` 或 `-o *.exe` | 无 | Windows PE32+ | 15 项 kernel32 导入、代码段 RVA `0x1400` 起、零 CRT |
-| WASM 直译 | `--target wasm` 或 `-o *.wasm` | 无（运行需 WASM 宿主） | `.wasm` 二进制 | 11 个宿主 import（print / scan / readfile / writefile / itoa / ftoa / filesize） |
+| WASM 直译 | `--target wasm` 或 `-o *.wasm` | 无（运行需 WASM 宿主） | `.wasm` 二进制 | 13 个宿主 import（print / scan / readfile / writefile / itoa / ftoa / filesize / https_get / https_post 等） |
 | C 回退 | 自动（`E2001`）或 `--force-c` | gcc / MinGW + `libmaz.a` | 可执行文件 | 语言全集兜底；GUI 内编译走此路径 |
 | LLVM IR | `-S` | clang（汇编 `.ll` 时） | `.ll` / `.o` | 系统级/内核特性走此路径 |
 | 目标文件 | `-c` | 宿主 C 编译器 | `.o` | 多文件编译链接 |
 
 `--target` 只接受 `linux-x86_64` / `windows-x86_64` / `wasm32`（别名 `linux` / `windows` / `wasm`）；`linux-aarch64`、`riscv64`、`macos` 等不受支持的架构会明确报 `E1094`、非 0 退出且不产产物，直译 / C / LLVM IR 三条路径口径一致。产物成功后还会读文件头兜底（不符报 `E1095`）。输入是否已是目标文件由**内容嗅探**（ELF/PE/COFF/Mach-O/ar/WASM）决定，不看后缀。
+
+**能力三态口径**：文档中每条能力声明按 **原生支持 / 回退 C / 不支持** 三态标注，并绑定回归脚本，CI 可对文档断言做快照：
+
+| 能力 | 三态 | 绑定回归 |
+|------|------|----------|
+| 语义检查（赋值左值/重复声明/类型不匹配）、`--force-c` 绕不过 | 原生支持 | `test_semantic_check.py` |
+| 诊断契约（`--error-format=json`、E 码表、`--version`）、`[severity]` 分级 | 原生支持 | `test_diagnostics.py` |
+| `--target` 精确分派、产物头字段兜底（`E1094` / `E1095`） | 原生支持 | `test_target_dispatch.py` |
+| 六类 I/O、`buf(N)`、`let` 变换、同名多类型复合键 | 原生支持 | `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py` |
+| `https_*` 禁长链、`compile_cmd` 编译期挂点 | 原生支持 | `test_compile_cmd_https.py` |
+| 外部运行时 spawn（ELF 裸 syscall / PE 15 项 IAT） | 原生支持；**WASM 不支持**（沙箱排除） | `test_foreign_elf.py` / `test_foreign_pe.py` |
+| 图标单源与派生一致性、`.rsrc` 接入 | 原生支持 | `test_icon_assets.py` |
+| `try` / `?` / `extern` / `arena` / 内核语句、代码段超物理上限 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
+| `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
+| CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
+
+三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。
 
 ---
 
@@ -300,11 +317,16 @@ main {
 | `E1070`–`E1079` | 外部运行时编排：别名、值解析/含换行、行数不足、多余行警告、子进程非零退出、路径、通道块非法语句、信任开关、I/O 项声明/箭头、IR 路径明确拒绝 |
 | `E1080`–`E1086` | `let` 变换：负数、位数超限、槽未声明、诊断码；`buf(N)` 容量非法/超限；阈值格式/比较符；规则方向非法 |
 | `E1087`–`E1089` | `https_*` 禁止长链；编译命令模板缺占位符/危险字符/变量形式；编译步骤失败（带归一化退出码） |
+| `E1090`–`E1095` | 语义分析：类型不匹配、实参个数、字段不存在、IR 不支持的类型操作；目标架构不支持/与后缀冲突（`E1094`）、产物文件头不符（`E1095`） |
+| `E1099` | 内部编译器错误（带断言位置与最小复现提示） |
 | `E2001` | 直译后端不支持该构造 → 自动回退 C 工具链 |
 | `E3001`–`E3010` | 路径/工具链/内核与 WASM 特权指令边界（`E3010`：freestanding 不能产出伪装的 WASM） |
 | `E4001`–`E4003` | 工具链调用失败、clang 缺失等明确诊断 |
 
 例如自定义进位遇负数、目标槽未 `create`、通道块里写了 `readfile` 分别会得到 `E1080` / `E1082` / `E1076`，且都带 `[行:列]`。
+
+**稳定诊断契约**：默认文本是 **`编译器小姐[error][E1090][3:20]: ...`** —— 人格化前缀与沙雕正文是本项目特色，恒定保留、无开关；`[severity]` 取 `error` / `warning` / `note`，是诊断严谨性底线。`--error-format=json` 为显式结构化输出（每行一个 JSON 对象，字段 `severity` / `code` / `line` / `col` / `message` / `title` / `doc`），与文本同源。`--list-error-codes` 与 **`docs/DIAGNOSTICS.md`** 提供稳定 E 码表及文档锚点（`--version` 查编译器版本）；`E1099` 为内部编译器错误，`E2001` 只对合法但直译后端未实现的构造回退 C。
+
 
 ---
 
@@ -341,7 +363,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **16 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **20 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -361,6 +383,10 @@ maz/
 | `compare_win_io.py` | 零 Wine 的直译 PE 与 C 回退等价确认（三段证据链） |
 | `test_icon_assets.py` | 图标单源 / 派生一致性 / `.rsrc` 与窗口图标接入（见 §22） |
 | `test_compile_cmd_https.py` | `compile_cmd` 编译期挂点、E1088/E1089 诊断、`https_*` 禁长链与三目标直译 |
+| `test_semantic_check.py` | M1S1 独立语义分析 pass（负向集、E 码快照、五入口不可绕过） |
+| `test_diagnostics.py` | M1S2 稳定诊断契约（文本/JSON/分级/E 码表/CLI） |
+| `test_target_dispatch.py` | M1S3 目标精确分派、产物头字段断言、假成功防线 |
+| `test_doc_matrix.py` | M1S5 中英双文文档断言（三态、诊断表、版本口径、旧数字） |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
@@ -516,6 +542,16 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 | **已发布** | `ac19dbc` | §8 `let` 变量变换与舍入策略（四路径同等实现） |
 | **已发布** | `ac97374` | 中英双文重写 README / LANGUAGE / Windows 说明，落 SVG 单源主视觉 |
 | v1.0.4 | `master` | 图标全层接入（`.rc`/`.ico`/GLFW 窗口图标/`.desktop`/README 顶图）与 GUI 重建 |
+| **已发布（随源码）** | `35dc753` | `compile_cmd` 编译期挂点；`https_*` 禁长链后三目标原生直译 |
+| **已发布（随源码）** | `84528c2` | M1S1 独立、后端无关的语义分析 pass，堵住漏检与假回退 |
+| **已发布（随源码）** | `082c959` | M1S2 稳定诊断契约（JSON / E 码表 / `--version` / 完整 `--help`） |
+| **已发布（随源码）** | `28e589c` | M1S2 修正：删除 `--fun`，沙雕报错文案永久保留 |
+| **已发布（随源码）** | `c4e9f12` | M1S2 修正：文本诊断塞回 `[severity]` |
+| **已发布（随源码）** | `621973c` | M1S3 `--target` 精确分派、产物头字段兜底（`E1094` / `E1095`） |
+| **已发布（随源码）** | `b437e37` | M1S4 CI 工作流、SKIP 显式标记、预编译冒烟 |
+
+**状态口径**：项目按「主线提交即视为已发布」记录，`已发布（随源码）` 指已合入 `master` 主线并随源码交付；**v1.0.4 仍是最新 GitHub Release**。M1 这组提交的远端推送与下一个 Release 资产按里程碑另行进行，文档不编造尚不存在的 Release。
+
 
 ---
 
