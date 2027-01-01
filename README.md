@@ -131,7 +131,7 @@
 | `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
 | CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
 
-三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。标准库逐 API 的三态权威清单见 [docs/STDLIB.md](docs/STDLIB.md)（英文 [STDLIB.en.md](docs/STDLIB.en.md)），`mazc --list-stdlib` 输出同一份机器可读表；`unsupported` 项编译期报 `E1096` + 替代方案，C / IR 路径不受影响。
+S10 把 core 层补齐了三个方法入口：`arr.sum()`（数学归约）、`arr.reverse()`（容器原地逆序）、`s.find(t)`（字符串首次下标），三目标经内嵌 helper / `WH_*` 原生实现，也可用在赋值右值；`std` 层仍按三态标注，不靠回退 C 冒充标准库。三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。标准库逐 API 的三态权威清单见 [docs/STDLIB.md](docs/STDLIB.md)（英文 [STDLIB.en.md](docs/STDLIB.en.md)），`mazc --list-stdlib` 输出同一份机器可读表；`unsupported` 项编译期报 `E1096` + 替代方案，C / IR 路径不受影响。
 
 **堆增长与字符串 builder（S8 / S8+）**：ELF/PE 的 32MB BSS 不再是「单调 bump 的硬上限」，而是**初始预留**。每个块带 8B 头 `[size|USED]`（S8+ 起另有 `BLK_MAPPED` 位），`mh_free` 校验后插回单向 freelist，`mh_alloc` 先 first-fit 命中、可切分剩余块，未命中才推进 bump 顶；`mh_heap_stat` 暴露 used/reused/peak/free_blocks/mapped_bytes/mapped_blocks 供基准断言。堆元数据占 `0x414000..0x414100`（BSS 零填充），实际块起点 `0x414100`。**预留耗尽时由 `mh_heap_map` 向宿主申请独立映射段**：ELF 侧走裸 `SYS_mmap`/`SYS_MUNMAP` syscall（零 libc、零新增依赖），PE 侧走新增的 `VirtualAlloc`/`VirtualFree` 两项 kernel32 导入；映射块头标 `BLK_MAPPED`，`mh_free` 走 `mh_heap_unmap` 整段归还，不进 freelist。为此 PE 的 IAT 从 15 项扩到 **17 项**，并从 RVA `0x1280` 后移到 `0x1300`（ILT `0x1200` → 间距 `0x100` = 32 项容量，仍不侵入代码段 `0x1400`）；helper blob 入口 32 → **34**（末尾追加两个平台钩子），PE IAT REL32 patch 29 → **31** 项。字符串 builder `mh_sb_new/append/finish` 按 2 倍摊销扩容、旧缓冲 `mh_free` 回收，外部运行时 `out` 链的 `acc = concat(acc, item)` 累加（最集中的 O(n²)）已改用它，摊销线性；**通用 `txt` 的 `+` 表达式链仍逐次复制**，WASM 侧仍是 8MB bump 堆、无映射增长。
 
@@ -396,7 +396,7 @@ maz/
 | `test_target_dispatch.py` | M1S3 目标精确分派、产物头字段断言、假成功防线 |
 | `test_doc_matrix.py` | M1S5 中英双文文档断言（三态、诊断表、版本口径、旧数字） |
 | `test_code_size_limit.py` | M2S7 代码规模分档（5k 行 ELF 真跑、PE 三节与 IAT REL32 patch、紧凑档不回归） |
-| `test_stdlib_matrix.py` | M2S9 标准库三态逐项断言、E1096 编译期拒绝、core 层四路径一致性 |
+| `test_stdlib_matrix.py` | M2S9 标准库三态逐项断言、E1096 编译期拒绝；S10 的 sum/reverse/find 方法四路径一致性 |
 | `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
@@ -458,6 +458,7 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 | `double` 输出 | 定点最多 6 位小数、去尾零（`\|v\|>1e18` 输出 `inf`，NaN 输出 `nan`）；C 回退字面量改用 `%.17g` 发射以保 IEEE754 round-trip |
 | 标准库能力 | core 层三目标原生（helper / 六类 I/O 语句）；std 层编译期 `E1096` + 替代方案；`fallback-c` 项 `E2001` 写明构造；权威清单 `docs/STDLIB.md` |
 | 堆边界 | ELF/PE 数据段之后 32MB BSS **初始预留**（不撑大输出文件），S8 起带 freelist 复用/切分/基本释放，S8+ 起预留耗尽时按需映射独立段（ELF `mmap` / PE `VirtualAlloc`）；WASM 8MB 线性内存堆仍为 bump；`mh_alloc` 在溢出或映射失败时返回 0，helper 安全退化而不写空指针 |
+| 统一空指针契约（S11） | WASM 线性内存地址 0 保留为**哨兵字节**、字符串常量从 1 起（ELF/PE 常量区起于 `0x4040C0`），于是 `ptr==0` 在三目标一律表示空/分配失败；helper 用 `if(!p)` 判空不必按后端分叉，新 helper 无需逐个审查地址 0 语义 |
 
 `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。外部运行时 `out` 链构造已改用 `mh_sb_*` builder（2 倍摊销 + 旧缓冲回收），摊销线性；通用 `txt` 的 `+` 表达式链仍逐次复制累计 O(n²) 字节，超长拼接建议用 `box` 或走 C 回退（详见「堆复用与字符串 builder」）。
 

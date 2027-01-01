@@ -66,6 +66,8 @@ ORDER = [
     'mh_free', 'mh_heap_stat', 'mh_sb_new', 'mh_sb_append', 'mh_sb_finish',
     # S8+: 堆增长平台钩子 (两侧 ORDER 必须一致, 末尾追加)
     'mh_heap_map', 'mh_heap_unmap',
+    # M2S10: core 层扩展 helper (数学/容器/字符串), 两侧 ORDER 必须一致
+    'mh_box_sum', 'mh_box_reverse', 'mh_str_find',
 ]
 text_secs = {s['name'][6:]: s for s in secs if s['name'].startswith('.text$mh_')}
 rdata_secs = [s for s in secs if s['name'].startswith('.rdata')]

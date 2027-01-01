@@ -71,7 +71,7 @@ enum {
     PE_IMPORT_COUNT
 };
 #define NC_PE_IAT(n) (NC_IMAGE_BASE + NC_PE_IAT_RVA + (uint64_t)(n) * 8)
-/* P3/P4: ELF 与 Win32 两份 helper blob 的 ORDER 完全一致 (34 项),
+/* P3/P4: ELF 与 Win32 两份 helper blob 的 ORDER 完全一致 (37 项),
  * 因此共用 maz_native_helpers.h 的 MH_IDX_FOREIGN_* 索引即可:
  * ng_call_h 会按 c->is_pe 选对应的 maz_helper_offs[] / maz_helper_win_offs[]。 */
 /* 档 0 (紧凑档): 代码紧接文件头, 数据段固定在 RVA 0x4000, 二者间距即上限
@@ -831,7 +831,10 @@ static int nc_is_builtin_method(const char *name) {
     return strncmp(name, "__maz_method_", 13) == 0 &&
            (strcmp(name, "__maz_method_push") == 0 ||
             strcmp(name, "__maz_method_pop") == 0 ||
-            strcmp(name, "__maz_method_clear") == 0);
+            strcmp(name, "__maz_method_clear") == 0 ||
+            strcmp(name, "__maz_method_sum") == 0 ||
+            strcmp(name, "__maz_method_reverse") == 0 ||
+            strcmp(name, "__maz_method_find") == 0);
 }
 
 static int nc_check_expr(NC *c, Expr *e, char *err, int errsz) {
@@ -1434,10 +1437,27 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
+            /* M2S10: find 是 txt 参数, 需展开成 (a,alen,b,blen) 四槽,
+             * 与 mh_str_concat 的装配同构; 返回 rax 即下标 (不是 MazStr)。 */
+            if (strcmp(e->u.call.name, "__maz_method_find") == 0) {
+                if (e->u.call.argc != 2) { snprintf(err, errsz, "find 要 2 个参数"); return 1; }
+                if (ng_str_expr(c, e->u.call.args[0], err, errsz)) return 1;
+                x_push(c, X_RAX); c->push_depth++;
+                x_push(c, X_RDX); c->push_depth++;
+                if (ng_str_expr(c, e->u.call.args[1], err, errsz)) return 1;
+                x_mov_r64_r64(c, X_RCX, X_RDX);
+                x_mov_r64_r64(c, X_RDX, X_RAX);
+                x_pop(c, X_RSI); c->push_depth--;
+                x_pop(c, X_RDI); c->push_depth--;
+                ng_call_h(c, MH_IDX_STR_FIND);
+                return 0;
+            }
             int hidx = -1;
             if (strcmp(e->u.call.name, "__maz_method_push") == 0) hidx = MH_IDX_BOX_PUSH;
             else if (strcmp(e->u.call.name, "__maz_method_pop") == 0) hidx = MH_IDX_BOX_POP;
             else if (strcmp(e->u.call.name, "__maz_method_clear") == 0) hidx = MH_IDX_BOX_CLEAR;
+            else if (strcmp(e->u.call.name, "__maz_method_sum") == 0) hidx = MH_IDX_BOX_SUM;
+            else if (strcmp(e->u.call.name, "__maz_method_reverse") == 0) hidx = MH_IDX_BOX_REVERSE;
             if (ng_setup_args(c, e->u.call.args, e->u.call.argc, err, errsz)) return 1;
             ng_call_h(c, hidx);
             return 0;
@@ -2760,7 +2780,9 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos,
 enum {
     WH_ALLOC = 0, WH_STR_CONCAT, WH_STR_CMP, WH_STR_AT, WH_STR_SET_AT,
     WH_BOX_CREATE, WH_BOX_LEN, WH_BOX_AT, WH_BOX_SET, WH_BOX_PUSH,
-    WH_BOX_POP, WH_BOX_CLEAR, WH_ROUND, WH_COUNT
+    WH_BOX_POP, WH_BOX_CLEAR, WH_ROUND,
+    /* M2S10: core 层扩展 (数学归约 / 容器 / 字符串) */
+    WH_BOX_SUM, WH_BOX_REVERSE, WH_STR_FIND, WH_COUNT
 };
 #define NW_IMPORTS 13  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
                         * 7 writefile, 8 itoa, 9 ftoa, 10 filesize,
@@ -3397,6 +3419,74 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         wi_get(&b, 7); REP(0x7C);                 /* i64.add */
         break;
     }
+
+    case WH_BOX_SUM: { /* param 0=box; locals 1=i 2=sum 3=size 4=items */
+        nw_emit_body_begin(&b, 4, 0);
+        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 8); wi_set(&b, 3);
+        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 0); wi_set(&b, 4);
+        wi_i64c(&b, 0); wi_set(&b, 2);
+        wi_i64c(&b, 0); wi_set(&b, 1);
+        REP(0x02); REP(0x40); REP(0x03); REP(0x40);
+            wi_get(&b, 1); wi_get(&b, 3); REP(0x59); REP(0x0D); w_u32(&b, 1); /* i>=size → 出 */
+            wi_get(&b, 2);
+            wi_get(&b, 4); wi_get(&b, 1); wi_i64c(&b, 3); REP(0x86); REP(0x7C); wi_addr32(&b);
+            wi_i64load(&b, 0);
+            REP(0x7C); wi_set(&b, 2);
+            wi_get(&b, 1); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 1);
+            REP(0x0C); w_u32(&b, 0);
+        REP(0x0B); REP(0x0B);
+        wi_get(&b, 2);
+        break;
+    }
+    case WH_BOX_REVERSE: { /* param 0=box; locals 1=i 2=j 3=t 4=items 5=size */
+        nw_emit_body_begin(&b, 5, 0);
+        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 8); wi_set(&b, 5);
+        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 0); wi_set(&b, 4);
+        wi_i64c(&b, 0); wi_set(&b, 1);
+        wi_get(&b, 5); wi_i64c(&b, 1); REP(0x7D); wi_set(&b, 2); /* j = size-1 */
+        REP(0x02); REP(0x40); REP(0x03); REP(0x40);
+            wi_get(&b, 1); wi_get(&b, 2); REP(0x59); REP(0x0D); w_u32(&b, 1); /* i>=j → 出 */
+            /* addr_i = items + i*8, addr_j = items + j*8 */
+            wi_get(&b, 4); wi_get(&b, 1); wi_i64c(&b, 3); REP(0x86); REP(0x7C); wi_addr32(&b);
+            wi_i64load(&b, 0); wi_set(&b, 3); /* t = items[i] */
+            wi_get(&b, 4); wi_get(&b, 1); wi_i64c(&b, 3); REP(0x86); REP(0x7C); wi_addr32(&b);
+            wi_get(&b, 4); wi_get(&b, 2); wi_i64c(&b, 3); REP(0x86); REP(0x7C); wi_addr32(&b);
+            wi_i64load(&b, 0); wi_i64store(&b, 0);
+            wi_get(&b, 4); wi_get(&b, 2); wi_i64c(&b, 3); REP(0x86); REP(0x7C); wi_addr32(&b);
+            wi_get(&b, 3); wi_i64store(&b, 0);
+            wi_get(&b, 1); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 1);
+            wi_get(&b, 2); wi_i64c(&b, 1); REP(0x7D); wi_set(&b, 2);
+            REP(0x0C); w_u32(&b, 0);
+        REP(0x0B); REP(0x0B);
+        wi_get(&b, 0);
+        break;
+    }
+    case WH_STR_FIND: { /* params 0=a 1=alen 2=b 3=blen; local 4=i
+         * 复用已验证的 WH_STR_CMP 逐段比较, 避免手写内层匹配循环。 */
+        nw_emit_body_begin(&b, 1, 0);
+        wi_get(&b, 3); REP(0x50); REP(0x04); REP(0x40);
+            wi_i64c(&b, 0); REP(0x0F); REP(0x0B); /* blen==0 → 0 */
+        /* 与 mh_str_find 同构: blen>alen / a==0 / b==0 → -1。
+         * 三目标统一空指针语义后, WASM 侧不再需要特例。 */
+        wi_get(&b, 3); wi_get(&b, 1); REP(0x55);
+        wi_get(&b, 0); REP(0x50); REP(0x72);
+        wi_get(&b, 2); REP(0x50); REP(0x72);
+        REP(0x04); REP(0x40); wi_i64c(&b, -1); REP(0x0F); REP(0x0B);
+        wi_i64c(&b, 0); wi_set(&b, 4); /* i=0 */
+        REP(0x02); REP(0x40); REP(0x03); REP(0x40); /* B / L */
+            wi_get(&b, 4); wi_get(&b, 3); REP(0x7C); wi_get(&b, 1); REP(0x55);
+            REP(0x0D); w_u32(&b, 1);   /* i+blen>alen → 出 B */
+            wi_get(&b, 0); wi_get(&b, 4); REP(0x7C); /* a+i */
+            wi_get(&b, 3); wi_get(&b, 2); wi_get(&b, 3); /* blen, b, blen */
+            wi_call(&b, NW_HBASE + WH_STR_CMP);
+            REP(0x50); /* 相等 → i32 1 */
+            REP(0x04); REP(0x40); wi_get(&b, 4); REP(0x0F); REP(0x0B);
+            wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 4);
+            REP(0x0C); w_u32(&b, 0);
+        REP(0x0B); REP(0x0B);
+        wi_i64c(&b, -1);
+        break;
+    }
     default: break;
     }
     REP(0x0B);
@@ -3752,13 +3842,26 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_CALL: {
         if (nc_is_builtin_method(e->u.call.name)) {
+            /* M2S10: find 的两个 txt 参数各展开为 (ptr,len) 两个 i64 槽 */
+            if (strcmp(e->u.call.name, "__maz_method_find") == 0) {
+                if (e->u.call.argc != 2) { snprintf(err, errsz, "find 要 2 个参数"); return 1; }
+                if (nw_str_expr(w, e->u.call.args[0], err, errsz)) return 1;
+                if (nw_str_expr(w, e->u.call.args[1], err, errsz)) return 1;
+                wi_call(&w->w, NW_HBASE + WH_STR_FIND);
+                return 0;
+            }
             int hidx = -1;
             if (strcmp(e->u.call.name, "__maz_method_push") == 0) hidx = WH_BOX_PUSH;
             else if (strcmp(e->u.call.name, "__maz_method_pop") == 0) hidx = WH_BOX_POP;
             else if (strcmp(e->u.call.name, "__maz_method_clear") == 0) hidx = WH_BOX_CLEAR;
+            else if (strcmp(e->u.call.name, "__maz_method_sum") == 0) hidx = WH_BOX_SUM;
+            else if (strcmp(e->u.call.name, "__maz_method_reverse") == 0) hidx = WH_BOX_REVERSE;
             for (int i = 0; i < e->u.call.argc; i++)
                 if (nw_expr(w, e->u.call.args[i], err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + hidx); /* push/pop/clear 均无返回值 */
+            wi_call(&w->w, NW_HBASE + hidx);
+            /* 只有 WH_BOX_REVERSE 的签名带 i64 返回 (为复用 box 指针),
+             * 语句形式需丢弃; push/pop/clear 本来就是 (i64..)->()。 */
+            if (hidx == WH_BOX_REVERSE) wi_op(&w->w, 0x1A);
             return 0;
         }
         int fi = nw_find_func(w, e->u.call.name);
@@ -4298,7 +4401,12 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     NW w; memset(&w, 0, sizeof(w));
     ncb_init(&w.w);
     w.opt_level = opt_level;
-    w.data_len = 0; /* 字符串常量从地址 0 起; 堆起点由 global 0 指定 */
+    /* 统一空指针契约 (S11): 线性内存地址 0 保留为哨兵字节, 字符串常量从
+     * 地址 1 起 (str_off[i] >= 1)。ELF/PE 的字符串常量区在 NC_STR_BASE =
+     * 0x4040C0, ptr==0 同样是空指针; 因此三目标 helper 可以共用同一套
+     * "ptr==0 表示分配失败/空串" 的判空语义, 新 helper 无需逐后端审查。
+     * 代价只有 1 字节, 堆起点由 global 0 自动 8 对齐到常量区之后。 */
+    w.data_len = 1;
 
     /* 预检 (复用 NC) */
     {
@@ -4400,7 +4508,8 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
      * box_set(i64^3)->(), box_push(i64,i64)->(), box_pop/clear(i64)->() */
     static const uint32_t htype[WH_COUNT] = {
         12, 13, 13, 14, 13, 15, 12,  5, 18, 17, 16, 16,
-        20  /* §8 WH_ROUND: (i64 x_bits, i64 mode, i64 N, i64 d) -> i64 */
+        20,  /* §8 WH_ROUND: (i64 x_bits, i64 mode, i64 N, i64 d) -> i64 */
+        12, 12, 13  /* M2S10: box_sum/box_reverse (i64)->i64; str_find (i64^4)->i64 */
     };
     /* import section: 0..3 print; 4 scan_str, 5 scan_int, 6 readfile, 7 writefile, 8 itoa, 9 ftoa */
     {
@@ -4571,13 +4680,14 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         ncb_put8(wasm,10); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
-    /* data section: 字符串常量 (偏移从 0 起, 与 str_off 一致) */
+    /* data section: [0]=哨兵 + 字符串常量 (str_off 从 1 起, 与段内偏移一致) */
     {
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,1);
         ncb_put8(&sec,0); /* active segment, mem 0 */
         ncb_put8(&sec,0x41); w_s64(&sec,0); wi_op(&sec,0x0B); /* i32.const 0 */
         w_u32(&sec,(uint32_t)w.data_len);
+        ncb_put8(&sec,0); /* 地址 0 的哨兵字节: 永不作为合法字符串指针 */
         for (int i = 0; i < w.nstrs; i++) ncb_write(&sec,w.strs[i],strlen(w.strs[i]));
         ncb_put8(wasm,11); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);

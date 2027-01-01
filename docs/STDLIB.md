@@ -1,10 +1,10 @@
-# maz 标准库能力矩阵（M2S9）
+# maz 标准库能力矩阵（M2S9 / S10）
 
 本文件是**标准库三态标注**的权威清单，由 `mazc.c` 的 `g_stdlib_caps[]` 单一数据源导出；`mazc --list-stdlib` 输出同样一份机器可读表，`tools/test_stdlib_matrix.py` 逐项核对三者一致。与 [LANGUAGE.md §16](LANGUAGE.md) 的 C 接口列表对应。
 
 ## 分层与三态
 
-- **core**：字符串 / 容器 / I/O / 数学。直译后端经内嵌 helper 或六类 I/O 语句原生实现（`via` 给出载体），不链接 CRT、不回退 C。
+- **core**：字符串 / 容器 / I/O / 数学。直译后端经内嵌 helper 或六类 I/O 语句原生实现（`via` 给出载体），不链接 CRT、不回退 C。S10 补了数学归约（`sum`）、容器（`reverse`）、字符串扩展（`find`）三个方法入口。
 - **std**：正则 / 线程 / socket·TLS / 格式化串 / 扩展字符串处理等需 C 运行时或宿主能力的模块。**编译期明确标注**，不把"回退 C"当作标准库实现。
 
 | 状态 | 含义 | 诊断 |
@@ -14,6 +14,8 @@
 | `unsupported` | 目标不支持，**不回退 C**、非 0 退出、不产产物 | `E1096`（error 级，带替代方案） |
 
 `E1096` 文案带 `[行:列]` 与具体替代方案；`--error-format=json` 下为 `severity=error, code=1096` 的结构化对象。能力检查只对直译路径（`compile_native_mode` 已知目标 kind）执行，C / LLVM IR 路径不受影响。
+
+- **入口层次**：能力表的 `native` 表示该能力在直译后端经语言层入口（六类 I/O 语句 / box / let 变换 / 内嵌 helper）原生实现；§16 的 `maz_*` 是 C 接口名，**不是 maz 语言层 API**。直接调用这些名字时，编译期同样报 `E1096`，文案把 `via` 作为替代方案；`fallback-c` 项（`maz_sprintf`）仍按 `E2001` 写明构造后回退 C。
 
 ## API 清单
 
@@ -28,7 +30,7 @@
 | `maz_dtos` | core | native | native | native | 0 | mh_ftoa / WH_FTOA | `test_io_unified.py` |
 | `maz_atoi` | core | native | native | native | 0 | mh_foreign_atoi / WH_FOREIGN_ATOI | `test_foreign_elf.py` |
 | `maz_atod` | core | native | native | native | 0 | mh_foreign_atod / WH_FOREIGN_ATOD | `test_foreign_elf.py` |
-| `maz_box_create` | core | native | native | native | 0 | mh_box_* helper / WH_BOX_* + __maz_method_push/pop/clear (含 at/len/set/pop/clear/free) | `test_same_name_multitype.py` |
+| `maz_box_create` | core | native | native | native | 0 | mh_box_* helper / WH_BOX_* + __maz_method_push/pop/clear (含 at/len/set/pop/clear/free; S10 另加 sum/reverse) | `test_same_name_multitype.py` |
 | `maz_readfile` | core | native | native | native | 0 | readfile 语句 + mh_readfile / WH_READFILE | `test_io_unified.py` |
 | `maz_writefile` | core | native | native | native | 0 | writefile 语句 + mh_writefile / WH_WRITEFILE | `test_io_unified.py` |
 | `maz_https_get` | core | native | native | native | 0 | https_get/https_post 语句三目标原生 (ELF 裸 syscall / PE curl.exe / WASM 宿主 import); C 接口直接调用仍属 std | `test_compile_cmd_https.py` |
@@ -38,7 +40,9 @@
 | `maz_kill_process` | core | native | native | unsupported | 1096 | ELF syscall / PE TerminateProcess IAT; WASM 无进程 / 替代: WASM 目标不支持进程操作 | `test_foreign_pe.py` |
 | `maz_sprintf` | std | fallback-c | fallback-c | fallback-c | 2001 | 合法构造但直译后端未实现格式化串 (IR/C 路径有 declare) / 替代: E2001 回退 C (明确写出构造); 或改用 out 语句逐项输出 | `test_stdlib_matrix.py` |
 | `maz_substr` | std | unsupported | unsupported | unsupported | 1096 | 需 C 运行时堆与字符串族 / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
-| `maz_str_find` | std | unsupported | unsupported | unsupported | 1096 | 需 C 运行时字符串族 (含 replace/split/trim/starts_with/ends_with) / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
+| `maz_str_find` | core | native | native | native | 0 | mh_str_find / WH_STR_FIND + __maz_method_find (S10 字符串扩展: 首次下标, 找不到 -1); replace/split/trim/starts_with/ends_with 仍属 std | `test_stdlib_matrix.py` |
+| `maz_box_sum` | core | native | native | native | 0 | mh_box_sum / WH_BOX_SUM + __maz_method_sum (S10 数学归约: box 元素求和) | `test_stdlib_matrix.py` |
+| `maz_box_reverse` | core | native | native | native | 0 | mh_box_reverse / WH_BOX_REVERSE + __maz_method_reverse (S10 容器扩展: 原地逆序) | `test_stdlib_matrix.py` |
 | `maz_regex_match` | std | unsupported | unsupported | unsupported | 1096 | 需正则引擎 (含 maz_regex_replace) / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
 | `maz_thread_create` | std | unsupported | unsupported | unsupported | 1096 | 需 pthread/Win32 线程 (含 join/detach) / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
 | `maz_mutex_create` | std | unsupported | unsupported | unsupported | 1096 | 需线程同步原语 (含 lock/unlock/destroy) / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
@@ -46,7 +50,6 @@
 | `maz_http_parse_request` | std | unsupported | unsupported | unsupported | 1096 | 需 HTTP 解析与 socket/TLS 系列; https_get/post 语句已三目标原生 / 替代: 改用 https_get/https_post 语句; 解析需求用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
 | `maz_url_encode` | std | unsupported | unsupported | unsupported | 1096 | 需 URL 编解码 (含 maz_url_decode) / 替代: 用 --force-c 走 C 运行时库 (需 gcc), 或用 let ... run 编排外部脚本处理 | `test_stdlib_matrix.py` |
 
-- **入口层次**：能力表的 `native` 表示该能力在直译后端经语言层入口（六类 I/O 语句 / box / let 变换 / 内嵌 helper）原生实现；§16 的 `maz_*` 是 C 接口名，**不是 maz 语言层 API**。直接调用这些名字时，编译期同样报 `E1096`，文案把 `via` 作为替代方案；`fallback-c` 项（`maz_sprintf`）仍按 `E2001` 写明构造后回退 C。
 ## 达标口径
 
 - 文档列出的每个标准库 API 在 ELF / PE / WASM 上要么 `native`、要么明确 `unsupported` + 替代方案（`fallback-c` 项须写明构造与原因）。

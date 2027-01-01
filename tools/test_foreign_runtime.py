@@ -473,8 +473,9 @@ main { }
         # I10 WASM 仍排除
         r = comp(maz_var(['a(int)'], ['user_in(long long)'], script_arg='"std.py"'),
                  'z.wasm', ('--target', 'wasm'), force_c=False)
-        check('I10 WASM 明确拒绝, 不产 .wasm',
-              r.returncode != 0 and 'WASM 沙箱装不下' in r.stderr
+        check('I10 WASM 明确拒绝 (M2S9 统一到 E1096 + 替代方案), 不产 .wasm',
+              r.returncode != 0 and 'E1096' in r.stderr
+              and '标准库能力' in r.stderr
               and not os.path.exists(os.path.join(tmp, 'z.wasm')),
               r.stderr[-160:])
 

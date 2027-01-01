@@ -310,7 +310,7 @@ arr.push(10).
 out ==> arr[0] ==> len(arr).
 ```
 
-List methods: `push`, `pop`, `clear` (method-call syntax `arr.push(value).`).
+List methods: `push`, `pop`, `clear` (method-call syntax `arr.push(value).`). Since S10: `arr.sum()` (sum of elements, integer), `arr.reverse()` (in-place) and `s.find(t)` (first index, `-1` when absent); these also work on expression right-hand sides. All three targets implement them natively via `mh_box_sum`/`mh_box_reverse`/`mh_str_find` and the matching `WH_*` helpers; see [STDLIB.en.md](STDLIB.en.md).
 
 **Index assignment** `arr[i] <== value.` grows automatically: when `i` exceeds the current length, capacity expands by powers of two, intermediate positions are zero-filled, and length becomes `i+1`; negative indices are safely ignored. So `arr[0] <== 7.` on an empty list works. The C fallback and the ELF / PE / WASM direct targets are semantically identical (the direct side uses the embedded `mh_box_set` helper; the bump heap cannot realloc, so growth allocates a new array and copies).
 

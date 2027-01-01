@@ -41,6 +41,54 @@ CORE = '''main {
 }
 '''
 CORE_WANT = '7+2=9\nabcd\n42\n'
+CORE10 = '''main {
+  create arr(box), s(txt), t(txt), total(int), idx(int), miss(int).
+  arr.push(3).
+  arr.push(5).
+  arr.push(7).
+  s(txt) <== "hello maz world".
+  t(txt) <== "maz".
+  total(int) <== arr.sum().
+  out ==> total(int) ==> next.
+  arr.reverse().
+  out ==> arr[0] ==> "," ==> arr[1] ==> "," ==> arr[2] ==> next.
+  idx(int) <== s.find(t).
+  out ==> idx(int) ==> next.
+  miss(int) <== s.find("zz").
+  out ==> miss(int) ==> next.
+}
+'''
+CORE10_WANT = '15\n7,5,3\n6\n-1\n'
+# S11 护栏: 第一个登记的字符串常量同时做 haystack 与 needle。
+# 哨兵缺失时它的 WASM 指针为 0, helper 判空会误判 → -1; 有哨兵则应为 0。
+SENTINEL = '''main {
+  create s(txt), i(int).
+  s(txt) <== "abc".
+  i(int) <== s.find("abc").
+  out ==> i(int) ==> next.
+}
+'''
+SENTINEL_WANT = '0\n'
+
+
+def wasm_sections(blob):
+    """极简 WASM section 解析: 返回 {id: bytes} (跳过 LEB128 长度)。"""
+    p = 8
+    out = {}
+    def uleb(q):
+        v, sh = 0, 0
+        while True:
+            b = blob[q]; q += 1
+            v |= (b & 127) << sh
+            if not b & 128:
+                return v, q
+            sh += 7
+    while p < len(blob):
+        sid = blob[p]; p += 1
+        sz, p = uleb(p)
+        out[sid] = blob[p:p + sz]
+        p += sz
+    return out
 
 
 def main():
@@ -202,6 +250,89 @@ def main():
               got.get('C') == CORE_WANT.encode() and got.get('ELF') == CORE_WANT.encode()
               and got.get('WASM') == CORE_WANT.encode() and got.get('PE') == b'ok',
               str({k: (v[:60] if isinstance(v, bytes) else v) for k, v in got.items()}))
+
+        # ---------- 动态: S10 三个 core 扩展方法的四路径一致性 ----------
+        w('core10.txt', CORE10)
+        g10 = {}
+        c = run([mazc, '--force-c', 'core10.txt', '-o', 'c10'])
+        if c.returncode == 0:
+            e = run(['./c10'])
+            g10['C'] = e.stdout if e.returncode == 0 else None
+        c = run([mazc, 'core10.txt', '-o', 'c10.elf'])
+        if c.returncode == 0:
+            e = run(['./c10.elf'])
+            g10['ELF'] = e.stdout if e.returncode == 0 else None
+        c = run([mazc, '--target', 'windows-x86_64', 'core10.txt', '-o', 'c10.exe'])
+        g10['PE'] = b'ok' if c.returncode == 0 else None
+        c = run([mazc, '--target', 'wasm32', 'core10.txt', '-o', 'c10.wasm'])
+        if c.returncode == 0 and NODE:
+            e = run([NODE, WASM_HOST, 'c10.wasm'])
+            g10['WASM'] = e.stdout if e.returncode == 0 else None
+        check('D10 S10 方法 sum/reverse/find: C/ELF/WASM 输出逐字一致, PE 编译成功',
+              all(g10.get(k) == CORE10_WANT.encode() for k in ('C', 'ELF', 'WASM'))
+              and g10.get('PE') == b'ok',
+              str({k: (v[:60] if isinstance(v, bytes) else v) for k, v in g10.items()}))
+        # 静态: 新 helper 索引契约 (前 34 项不动, 末尾追加 3 项)
+        hh = open(os.path.join(ROOT, 'maz_native_helpers.h'), encoding='utf-8').read()
+        wh = open(os.path.join(ROOT, 'maz_native_helpers_win.h'), encoding='utf-8').read()
+        check('S12 两份 blob 扩到 37 项且新 helper 索引 34/35/36',
+              'MH_COUNT = 37' in hh and 'MAZ_HELPER_WIN_COUNT 37' in wh
+              and 'MH_IDX_BOX_SUM = 34' in hh and 'MH_IDX_BOX_REVERSE = 35' in hh
+              and 'MH_IDX_STR_FIND = 36' in hh)
+        check('S13 能力表三项 S10 能力均为三目标 native 且绑定本套件',
+              all(any(x[0] == n and x[1] == 'core'
+                      and x[2] == x[3] == x[4] == 'native'
+                      and x[6] == 'test_stdlib_matrix.py' for x in rows)
+                  for n in ('maz_box_sum', 'maz_box_reverse', 'maz_str_find')))
+
+        # ---------- S11: 统一空指针契约 (哨兵字节) ----------
+        nh = open(os.path.join(ROOT, 'maz_native.h'), encoding='utf-8').read()
+        hc = open(os.path.join(ROOT, 'maz_native_helpers.c'), encoding='utf-8').read()
+        check('S14 源码契约: WASM 数据区从 1 起且写哨兵, helper 编写约束成文',
+              'w.data_len = 1;' in nh
+              and 'ncb_put8(&sec,0); /* 地址 0 的哨兵字节' in nh
+              and 'ptr==0 在三目标一律表示' in hc
+              and 'ptr==0 是合法常量指针' not in nh,
+              '旧 WASM 特例文案已清除')
+        check('S15 WH_STR_FIND 恢复与 mh_str_find 同构的 ptr==0 判空 (无后端特例)',
+              '/* 与 mh_str_find 同构' in nh
+              and 'wi_get(&b, 0); REP(0x50); REP(0x72);' in nh
+              and 'wi_get(&b, 2); REP(0x50); REP(0x72);' in nh)
+        w('sent.txt', SENTINEL)
+        c = run([mazc, '--target', 'wasm32', 'sent.txt', '-o', 'sent.wasm'])
+        secs = wasm_sections(open(os.path.join(tmp, 'sent.wasm'), 'rb').read()) \
+            if c.returncode == 0 else {}
+        ds = secs.get(11, b'')
+        # data section: count(1), flag(0), i32.const 0, end, len, body
+        dlen = ds[5] if len(ds) > 6 else 0
+        body = ds[6:6 + dlen] if len(ds) >= 6 + dlen else b''
+        gs = secs.get(6, b'')
+        heap0 = None
+        if gs and gs[0] == 4:
+            # 首个 global: 0x7F 0x01 0x41 <sleb> 0x0B
+            q = 1 + 3
+            if gs[1] == 0x7f and gs[2] == 1 and gs[3] == 0x41:
+                heap0 = gs[4]  # 本用例初值 < 64, 单字节有符号 LEB
+        check('S16 产物结构: data 段首字节为 0 哨兵, 常量从 1 起, 堆起点在常量区之后',
+              body.startswith(b'\x00') and dlen >= 4 and body[1:] == b'abc'
+              and heap0 is not None and heap0 > dlen,
+              'data=%r heap0=%s' % (body, heap0))
+        gs10 = {}
+        c = run([mazc, '--force-c', 'sent.txt', '-o', 'sent_c'])
+        if c.returncode == 0:
+            e = run(['./sent_c'])
+            gs10['C'] = e.stdout if e.returncode == 0 else None
+        c = run([mazc, 'sent.txt', '-o', 'sent.elf'])
+        if c.returncode == 0:
+            e = run(['./sent.elf'])
+            gs10['ELF'] = e.stdout if e.returncode == 0 else None
+        c = run([mazc, '--target', 'wasm32', 'sent.txt', '-o', 'sent2.wasm'])
+        if c.returncode == 0 and NODE:
+            e = run([NODE, WASM_HOST, 'sent2.wasm'])
+            gs10['WASM'] = e.stdout if e.returncode == 0 else None
+        check('D11 首个字符串常量的 find: C/ELF/WASM 一致返回 0 (哨兵回归护栏)',
+              all(gs10.get(k) == SENTINEL_WANT.encode() for k in ('C', 'ELF', 'WASM')),
+              str({k: (v[:40] if isinstance(v, bytes) else v) for k, v in gs10.items()}))
 
         print('-' * 112)
         print('结果: %s —— 标准库三态标注有回归覆盖'

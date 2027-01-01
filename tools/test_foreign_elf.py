@@ -195,8 +195,8 @@ main {
               and "'mh_fr_path_ok',\n    'mh_foreign_exec', 'mh_foreign_next_line', 'mh_foreign_atoi'," in g2
               and "'mh_round'," in g1 and "'mh_round'," in g2
               and "'mh_https'," in g1 and "'mh_https'," in g2
-              and 'MH_COUNT = 34' in open(os.path.join(ROOT, 'maz_native_helpers.h')).read()
-              and 'MAZ_HELPER_WIN_COUNT 34' in open(os.path.join(ROOT, 'maz_native_helpers_win.h')).read()
+              and 'MH_COUNT = 37' in open(os.path.join(ROOT, 'maz_native_helpers.h')).read()
+              and 'MAZ_HELPER_WIN_COUNT 37' in open(os.path.join(ROOT, 'maz_native_helpers_win.h')).read()
               and all(("'mh_%s'," % n) in g1 and (("'mh_%s'," % n) in g2)
                   for n in ('free','heap_stat','sb_new','sb_append','sb_finish',
                             'heap_map','heap_unmap')), '')

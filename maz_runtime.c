@@ -1846,6 +1846,32 @@ MazBox* __maz_method_clear(MazBox *b) {
     return b;
 }
 
+/* M2S10: core 层扩展方法 — C 回退路径与直译三目标同语义 */
+int64_t __maz_method_sum(MazBox *b) {
+    if (!b || !b->items || b->size <= 0) return 0;
+    int64_t s = 0;
+    for (int64_t i = 0; i < b->size; i++) s += b->items[i];
+    return s;
+}
+MazBox* __maz_method_reverse(MazBox *b) {
+    if (!b || !b->items || b->size <= 1) return b;
+    int64_t i = 0, j = b->size - 1;
+    while (i < j) {
+        int64_t t = b->items[i];
+        b->items[i] = b->items[j];
+        b->items[j] = t;
+        i++; j--;
+    }
+    return b;
+}
+int64_t __maz_method_find(const char *a, const char *b) {
+    if (!b) return -1;
+    if (!*b) return 0;
+    if (!a) return -1;
+    const char *p = strstr(a, b);
+    return p ? (int64_t)(p - a) : -1;
+}
+
 /* ========== live/die (兼容函数) ========== */
 int __maz_live(const char *s) {
     return s ? 1 : 0;

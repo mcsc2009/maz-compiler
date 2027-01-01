@@ -312,7 +312,7 @@ arr.push(10).
 out ==> arr[0] ==> len(arr).
 ```
 
-列表方法：`push`、`pop`、`clear`（方法调用语法 `arr.push(值).`）。
+列表方法：`push`、`pop`、`clear`（方法调用语法 `arr.push(值).`）。S10 起另有 `arr.sum()`（元素求和，返回整数）、`arr.reverse()`（原地逆序）与 `s.find(t)`（首次出现下标，找不到返回 `-1`）；这三个也可用在表达式右值。三目标经 `mh_box_sum`/`mh_box_reverse`/`mh_str_find` 与 `WH_*` 同名 helper 原生实现，能力矩阵见 [STDLIB.md](STDLIB.md)。
 
 **下标赋值** `arr[i] <== 值.` 会自动扩容：`i` 超出当前长度时按 2 的幂扩展容量，中间位置补 0，长度变为 `i+1`；负索引安全忽略。因此空列表上直接 `arr[0] <== 7.` 也能生效。C 回退与 ELF / PE / WASM 直译三目标语义一致（直译侧由内嵌 `mh_box_set` helper 完成；bump 堆不能 realloc，扩容时另分配并拷贝）。
 

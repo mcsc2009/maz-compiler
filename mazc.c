@@ -1703,6 +1703,60 @@ static Expr *parse_factor(void) {
             name = resolved;
         }
 
+        /* M2S10: name.method(args...) 作为表达式 (方法调用语法进入赋值右值 /
+         * 一般表达式)。与 parse_statement 的语句形式构造同一个
+         * __maz_method_<member>(name, args...) 调用, 生成层统一分派。
+         * 单独的语句终止符 '.' 用前瞻排除, 不吞掉句号。 */
+        if (peek_type() == TOK_DOT) {
+            SrcState msv = save_src_state();
+            int saved_last_tok_col = g_last_tok_col;
+            Token dot = get_token();
+            Token mm = get_token();
+            Token lp = peek_token();
+            /* '.' 在 maz 里同时是语句终止符。只认「紧邻接收者 + 同行 +
+             * 紧邻方法名 + 紧邻左括号」的形态, 否则 '... + i.' 末尾的点
+             * 会和下一行 'i(int)' 拼成假方法调用 i.i(int)。 */
+            int anchored = (dot.line == tok.line &&
+                            dot.col == tok.col + (int)strlen(name));
+            int contiguous = (mm.line == dot.line && mm.col == dot.col + 1 &&
+                              lp.type == TOK_LPAREN && lp.line == mm.line &&
+                              lp.col == mm.col + (int)strlen(mm.text));
+            int is_method = (mm.type == TOK_IDENT && anchored && contiguous);
+            restore_src_state(msv);
+            g_last_tok_col = saved_last_tok_col;
+            if (is_method) {
+                get_token();                 /* 消费 . */
+                Token member = get_token();  /* 方法名 */
+                get_token();                 /* 消费 ( */
+                Expr **margs = arena_alloc(&g_arena, (MAX_PARAMS + 1) * sizeof(Expr*));
+                Expr *recv = new_expr(EXPR_IDENT);
+                recv->col = ident_col;
+                recv->u.ident.name = name;
+                recv->value_type = TYPE_UNKNOWN;
+                margs[0] = recv;
+                int argc = 1;
+                if (peek_type() != TOK_RPAREN) {
+                    margs[argc++] = parse_expression();
+                    while (peek_type() == TOK_COMMA) {
+                        get_token();
+                        if (argc >= MAX_PARAMS)
+                            lex_error("实参像不要钱似的往外冒, 编译器小姐的胳膊已经抱断了");
+                        margs[argc++] = parse_expression();
+                    }
+                }
+                expect(TOK_RPAREN);
+                char mname[128];
+                snprintf(mname, sizeof(mname), "__maz_method_%s", member.text);
+                Expr *call = new_expr(EXPR_CALL);
+                call->col = ident_col;
+                call->u.call.name = arena_strdup(&g_arena, mname);
+                call->u.call.args = margs;
+                call->u.call.argc = argc;
+                call->value_type = TYPE_UNKNOWN;
+                return call;
+            }
+        }
+
         if (peek_type() == TOK_LPAREN) {
             /* P5 延伸: name(type) 是"类型化变量引用", 不是函数调用。
              * 统一 I/O 之外的地方 (赋值右值 / 索引赋值右值 / 字段赋值右值 /
@@ -7351,7 +7405,10 @@ static void ir_emit_runtime_decls(IRGen *g) {
     fprintf(g->out, "declare i32 @__maz_die(i8*)\n");
     fprintf(g->out, "declare %%struct.MazBox* @__maz_method_push(%%struct.MazBox*, i64)\n");
     fprintf(g->out, "declare %%struct.MazBox* @__maz_method_pop(%%struct.MazBox*)\n");
-    fprintf(g->out, "declare %%struct.MazBox* @__maz_method_clear(%%struct.MazBox*)\n\n");
+    fprintf(g->out, "declare %%struct.MazBox* @__maz_method_clear(%%struct.MazBox*)\n");
+    fprintf(g->out, "declare i64 @__maz_method_sum(%%struct.MazBox*)\n");
+    fprintf(g->out, "declare %%struct.MazBox* @__maz_method_reverse(%%struct.MazBox*)\n");
+    fprintf(g->out, "declare i64 @__maz_method_find(i8*, i8*)\n\n");
     fprintf(g->out, "declare i32 @maz_htons(i32)\n");
     fprintf(g->out, "declare i64 @maz_htonl(i64)\n");
     fprintf(g->out, "declare i64 @maz_ntohs(i64)\n");
@@ -9659,7 +9716,7 @@ static const StdlibCap g_stdlib_caps[] = {
     {"maz_atod", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
      "mh_foreign_atod / WH_FOREIGN_ATOD", "", 0, "test_foreign_elf.py"},
     {"maz_box_create", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
-     "mh_box_* helper / WH_BOX_* + __maz_method_push/pop/clear (含 at/len/set/pop/clear/free)", "", 0, "test_same_name_multitype.py"},
+     "mh_box_* helper / WH_BOX_* + __maz_method_push/pop/clear (含 at/len/set/pop/clear/free; S10 另加 sum/reverse)", "", 0, "test_same_name_multitype.py"},
     {"maz_readfile", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
      "readfile 语句 + mh_readfile / WH_READFILE", "", 0, "test_io_unified.py"},
     {"maz_writefile", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
@@ -9683,8 +9740,12 @@ static const StdlibCap g_stdlib_caps[] = {
      "E2001 回退 C (明确写出构造); 或改用 out 语句逐项输出", 2001, "test_stdlib_matrix.py"},
     {"maz_substr", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
      "需 C 运行时堆与字符串族", ALT_C, 1096, "test_stdlib_matrix.py"},
-    {"maz_str_find", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
-     "需 C 运行时字符串族 (含 replace/split/trim/starts_with/ends_with)", ALT_C, 1096, "test_stdlib_matrix.py"},
+    {"maz_str_find", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_str_find / WH_STR_FIND + __maz_method_find (S10 字符串扩展: 首次下标, 找不到 -1); replace/split/trim/starts_with/ends_with 仍属 std", "", 0, "test_stdlib_matrix.py"},
+    {"maz_box_sum", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_box_sum / WH_BOX_SUM + __maz_method_sum (S10 数学归约: box 元素求和)", "", 0, "test_stdlib_matrix.py"},
+    {"maz_box_reverse", "core", CAP_NATIVE, CAP_NATIVE, CAP_NATIVE,
+     "mh_box_reverse / WH_BOX_REVERSE + __maz_method_reverse (S10 容器扩展: 原地逆序)", "", 0, "test_stdlib_matrix.py"},
     {"maz_regex_match", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,
      "需正则引擎 (含 maz_regex_replace)", ALT_C, 1096, "test_stdlib_matrix.py"},
     {"maz_thread_create", "std", CAP_UNSUPPORTED, CAP_UNSUPPORTED, CAP_UNSUPPORTED,

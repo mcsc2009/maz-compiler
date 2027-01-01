@@ -144,14 +144,15 @@ def main():
         g2 = open(os.path.join(ROOT, 'gen_helpers_win.py'), encoding='utf-8').read()
         idx = dict((m.group(1), int(m.group(2))) for m in
                    re.finditer(r'    (MH_IDX_[A-Z0-9_]+) = (\d+),', h))
-        check('S01 两侧 ORDER 扩到 34 项, 前 27 项索引不变',
-              'MH_COUNT = 34' in h and 'MAZ_HELPER_WIN_COUNT 34' in wh
+        check('S01 两侧 ORDER 扩到 37 项, 前 27 项索引不变',
+              'MH_COUNT = 37' in h and 'MAZ_HELPER_WIN_COUNT 37' in wh
               and idx['MH_IDX_ALLOC'] == 0 and idx['MH_IDX_HTTPS'] == 26
               and idx['MH_IDX_FREE'] == 27 and idx['MH_IDX_SB_FINISH'] == 31
               and idx['MH_IDX_HEAP_MAP'] == 32 and idx['MH_IDX_HEAP_UNMAP'] == 33,
               'MH_IDX_HEAP_UNMAP=%s' % idx.get('MH_IDX_HEAP_UNMAP'))
         for n in ('free', 'heap_stat', 'sb_new', 'sb_append', 'sb_finish',
-                  'heap_map', 'heap_unmap'):
+                  'heap_map', 'heap_unmap',
+                  'box_sum', 'box_reverse', 'str_find'):
             check('S02 ORDER 两侧同含 mh_%s' % n,
                   ("'mh_%s'," % n) in g1 and ("'mh_%s'," % n) in g2)
         check('S03 PE IAT patch 数 31 (S8+ 新增 2 处 VirtualAlloc/Free 调用)',

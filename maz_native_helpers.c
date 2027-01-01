@@ -26,6 +26,10 @@
  * 独立映射段 (ELF 裸 SYS_mmap / PE VirtualAlloc IAT), 块头标 BLK_MAPPED,
  * mh_free 走 mh_heap_unmap 归还。越界或映射失败时 mh_alloc 返回 0,
  * 各 helper 安全退化而不写空指针。
+ * S11 统一空指针契约: ELF/PE 字符串常量区起于 0x4040C0, WASM 线性
+ * 内存地址 0 保留为哨兵 (常量从 1 起), 因此 ptr==0 在三目标一律表示
+ * "空/分配失败", helper 可以放心用 if(!p) 判空, 不必按后端分叉。
+ * 新增 helper 只要遵守「不写地址 0」, 判空语义即自动与三目标对齐。
  * ============================================================ */
 #include <stdint.h>
 
@@ -349,6 +353,51 @@ __attribute__((used, noinline)) MAZ_ABI void mh_box_pop(uint64_t box) {
 __attribute__((used, noinline)) MAZ_ABI void mh_box_clear(uint64_t box) {
     if (!box) return;
     ((MazBox *)box)->size = 0;
+}
+
+/* ---- M2S10: core 层扩展 helper (数学归约 / 容器 / 字符串) ----
+ * 三个都是纯计算, 不碰 I/O 与 IAT, 因此 ELF 与 PE 两份 blob 共享同一份源码
+ * (maz_native_helpers_win.c 直接 include 本文件); WASM 侧由 WH_* 手写字节码
+ * 对应实现。全部按「边界安全退化」约定: 空指针/越界返回 0 或 -1, 不写空地址。 */
+
+/* 数学归约: box 元素求和 (i64 回绕, 与 maz 的 int/long 算术一致) */
+__attribute__((used, noinline)) MAZ_ABI int64_t mh_box_sum(uint64_t box) {
+    if (!box) return 0;
+    MazBox *b = (MazBox *)box;
+    if (!b->items || b->size <= 0) return 0;
+    int64_t s = 0;
+    for (int64_t i = 0; i < b->size; i++) s += b->items[i];
+    return s;
+}
+
+/* 容器扩展: 原地逆序, 返回同一个 box (便于链式/表达式使用) */
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_box_reverse(uint64_t box) {
+    if (!box) return 0;
+    MazBox *b = (MazBox *)box;
+    if (!b->items || b->size <= 1) return box;
+    int64_t i = 0, j = b->size - 1;
+    while (i < j) {
+        int64_t t = b->items[i];
+        b->items[i] = b->items[j];
+        b->items[j] = t;
+        i++; j--;
+    }
+    return box;
+}
+
+/* 字符串扩展: 首次出现下标, 找不到返回 -1; 空 needle 返回 0 (与 C 的 strstr 口径一致) */
+__attribute__((used, noinline)) MAZ_ABI int64_t mh_str_find(
+        uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+    if (blen == 0) return 0;
+    if (!a || !b || blen > alen) return -1;
+    const unsigned char *sa = (const unsigned char *)a;
+    const unsigned char *sb = (const unsigned char *)b;
+    for (uint64_t i = 0; i + blen <= alen; i++) {
+        uint64_t k = 0;
+        while (k < blen && sa[i + k] == sb[k]) k++;
+        if (k == blen) return (int64_t)i;
+    }
+    return -1;
 }
 
 /* ---- 浮点转字符串 (类 %g/%f, 6 位小数, 去尾零) ---- */

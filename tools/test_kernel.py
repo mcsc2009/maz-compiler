@@ -82,7 +82,8 @@ def main():
         r_e = mrun([logic, '-o', logic_elf])
         wasm_ok = (r_w.returncode == 0 and os.path.exists(wasm) and
                    open(wasm, 'rb').read(4) == b'\0asm')
-        ok &= check('计算逻辑子集编译为真 WASM', wasm_ok)
+        ok &= check('计算逻辑子集编译为真 WASM', wasm_ok,
+                    r_w.stderr.strip()[:160] if not wasm_ok else '')
         if wasm_ok and r_e.returncode == 0:
             node = shutil.which('node')
             run_js = os.path.join(ROOT, 'tools', 'run_wasm.js')

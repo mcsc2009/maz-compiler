@@ -131,6 +131,9 @@ void        maz_box_clear(MazBox *b);
 MazBox*     __maz_method_push(MazBox *b, int64_t item);
 MazBox*     __maz_method_pop(MazBox *b);
 MazBox*     __maz_method_clear(MazBox *b);
+int64_t     __maz_method_sum(MazBox *b);
+MazBox*     __maz_method_reverse(MazBox *b);
+int64_t     __maz_method_find(const char *a, const char *b);
 
 /* ========== 多线程 ========== */
 /* 创建线程：func_ptr 是函数指针(int64_t 传参), arg 是参数
