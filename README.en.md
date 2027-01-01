@@ -111,7 +111,7 @@ Key implementation files:
 | LLVM IR | `-S` | clang (to assemble `.ll`) | `.ll` / `.o` | Used by system-level / kernel features |
 | Object file | `-c` | host C compiler | `.o` | Multi-file compilation and linking |
 
-`--target` also accepts cross-compilation targets such as `linux-aarch64`. Whether an input is already an object file is decided by **content sniffing** (ELF/PE/COFF/Mach-O/ar/WASM), not by its extension.
+`--target` accepts only `linux-x86_64` / `windows-x86_64` / `wasm32` (aliases `linux` / `windows` / `wasm`); unsupported architectures such as `linux-aarch64`, `riscv64`, `macos` fail explicitly with `E1094`, non-zero exit and no artifact, consistently across the direct / C / LLVM IR paths. After a successful direct build the artifact header is verified (mismatch → `E1095`). Whether an input is already an object file is decided by **content sniffing** (ELF/PE/COFF/Mach-O/ar/WASM), not by its extension.
 
 ---
 
@@ -217,7 +217,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc -O2 input.txt -o output    # optimization level 0..3 (default -O1 conservative)
 ./mazc -Ofast input.txt -o output # aggressive (= -O3, strictly equivalent, no FP relaxation)
 ./mazc a.txt b.txt -o output      # multi-file compile and link
-./mazc --target linux-aarch64 input.txt -o output   # cross compile
+./mazc --target windows-x86_64 input.txt -o output.exe # cross emit a Windows PE
 ./mazc --target wasm input.txt -o output.bin        # explicit output target, not extension-based
 ./mazc hello.anything -o output   # input extension and magic number are unrestricted
 ./mazc --force-c input.txt -o output      # force the C toolchain fallback (for comparison)

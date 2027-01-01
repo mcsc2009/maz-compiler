@@ -87,8 +87,10 @@
 | [E1091](#e1091) | 函数实参个数不匹配 | error |
 | [E1092](#e1092) | 结构体字段不存在 | error |
 | [E1093](#e1093) | IR 生成层不支持的类型操作 | error |
+| [E1094](#e1094) | 目标架构不支持或与输出格式冲突 | error |
+| [E1095](#e1095) | 产物文件头与目标格式不符 | error |
 | [E1099](#e1099) | 内部编译器错误 | error |
-| [E2001](#e2001) | 直译后端不支持该合法构造 (回退 C) | note (后端不支持见 E2001; 内部错误见 E1099) |
+| [E2001](#e2001) | 直译后端不支持该合法构造 (回退 C) | note |
 | [E3001](#e3001) | 源文件打不开 | error |
 | [E3002](#e3002) | 临时文件创建失败 | error |
 | [E3003](#e3003) | 输出文件创建失败 | error |
@@ -406,6 +408,22 @@
 - 严重级: `error`
 - JSON: `{"code":"E1093","title":"IR 生成层不支持的类型操作","doc":"docs/DIAGNOSTICS.md#e1093"}`
 - 查表: `mazc --list-error-codes | grep E1093`
+
+### <a id="e1094"></a>E1094 · 目标架构不支持或与输出格式冲突
+
+- 严重级: `error`
+- 直译后端仅支持 `linux-x86_64` / `windows-x86_64` / `wasm32` (别名 `linux` / `windows` / `wasm`);
+  `--target` 不在清单内、宿主架构不符、或显式 target 与 `-o` 后缀冲突时, 非 0 退出、不产产物
+- JSON: `{"code":"E1094","title":"目标架构不支持或与输出格式冲突","doc":"docs/DIAGNOSTICS.md#e1094"}`
+- 查表: `mazc --list-error-codes | grep E1094`
+
+### <a id="e1095"></a>E1095 · 产物文件头与目标格式不符
+
+- 严重级: `error`
+- 直译成功分支读产物头兜底 (ELF `e_machine=62` / PE `Machine=0x8664` / WASM `\0asm` v1),
+  不符则报 `E1095`、删除产物、不回退 C
+- JSON: `{"code":"E1095","title":"产物文件头与目标格式不符","doc":"docs/DIAGNOSTICS.md#e1095"}`
+- 查表: `mazc --list-error-codes | grep E1095`
 
 ### <a id="e1099"></a>E1099 · 内部编译器错误
 

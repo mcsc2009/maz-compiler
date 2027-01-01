@@ -111,7 +111,7 @@
 | LLVM IR | `-S` | clang（汇编 `.ll` 时） | `.ll` / `.o` | 系统级/内核特性走此路径 |
 | 目标文件 | `-c` | 宿主 C 编译器 | `.o` | 多文件编译链接 |
 
-`--target` 还支持 `linux-aarch64` 等交叉编译目标；输入是否已是目标文件由**内容嗅探**（ELF/PE/COFF/Mach-O/ar/WASM）决定，不看后缀。
+`--target` 只接受 `linux-x86_64` / `windows-x86_64` / `wasm32`（别名 `linux` / `windows` / `wasm`）；`linux-aarch64`、`riscv64`、`macos` 等不受支持的架构会明确报 `E1094`、非 0 退出且不产产物，直译 / C / LLVM IR 三条路径口径一致。产物成功后还会读文件头兜底（不符报 `E1095`）。输入是否已是目标文件由**内容嗅探**（ELF/PE/COFF/Mach-O/ar/WASM）决定，不看后缀。
 
 ---
 
@@ -216,7 +216,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 ./mazc -O2 input.txt -o output    # 优化级别 0~3 (默认 -O1 保守)
 ./mazc -Ofast input.txt -o output # 激进档 (= -O3, 严格等价, 不放宽浮点)
 ./mazc a.txt b.txt -o output      # 多文件编译链接
-./mazc --target linux-aarch64 input.txt -o output   # 交叉编译
+./mazc --target windows-x86_64 input.txt -o output.exe # 交叉产出 Windows PE
 ./mazc --target wasm input.txt -o output.bin        # 输出目标显式指定, 不靠后缀
 ./mazc hello.anything -o output   # 输入不限后缀与魔数
 ./mazc --force-c input.txt -o output      # 强制走 C 工具链回退 (用于对比验证)

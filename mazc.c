@@ -254,6 +254,8 @@ static const ECodeEntry g_ecodes[] = {
     {1088, "编译命令模板非法"}, {1089, "编译步骤失败"},
     {1090, "赋值类型不匹配"}, {1091, "函数实参个数不匹配"},
     {1092, "结构体字段不存在"}, {1093, "IR 生成层不支持的类型操作"},
+    {1094, "目标架构不支持或与输出格式冲突"},
+    {1095, "产物文件头与目标格式不符"},
     {1099, "内部编译器错误"},
     {2001, "直译后端不支持该合法构造 (回退 C)"},
     {3001, "源文件打不开"}, {3002, "临时文件创建失败"}, {3003, "输出文件创建失败"},
@@ -7538,6 +7540,80 @@ static Platform parse_target(const char *target) {
     return PLATFORM_LINUX_X86_64;
 }
 
+
+/* ================= M1S3: --target 精确解析与「假成功」防线 =================
+ * 直译后端实际只支持三种产物: Linux x86-64 ELF / Windows x86-64 PE / WASM。
+ * 旧行为是 parse_target() 用 strstr 模糊匹配, linux-aarch64 / riscv64 / macos
+ * 都悄悄落回 x86-64 ELF 并打印「编译成功 [Linux ELF 直译后端]」, e_machine 仍是 62。
+ * 现在统一为精确表: 支持清单之内产正确文件头, 之外一律 E1094 + 非 0 退出、
+ * 不产产物; --target 在直译 / C / LLVM IR 三条路径语义一致 (校验在 main 的
+ * 唯一入口完成, 所有 CLI 模式必经)。 */
+typedef enum { MAZ_TGT_ELF = 0, MAZ_TGT_PE = 1, MAZ_TGT_WASM = 2 } MazTargetKind;
+static const char *maz_target_kind_name(MazTargetKind k) {
+    return k == MAZ_TGT_PE ? "Windows PE (x86-64)"
+         : k == MAZ_TGT_WASM ? "WebAssembly" : "Linux ELF (x86-64)";
+}
+typedef struct { const char *name; MazTargetKind kind; const char *canon; } MazTargetEnt;
+static const MazTargetEnt g_targets[] = {
+    /* 精确规范名 + 常用别名 (含 README/回归历史用法) */
+    {"linux-x86_64", MAZ_TGT_ELF, "linux-x86_64"},
+    {"linux-amd64", MAZ_TGT_ELF, "linux-x86_64"},
+    {"x86_64", MAZ_TGT_ELF, "linux-x86_64"},
+    {"linux", MAZ_TGT_ELF, "linux-x86_64"},
+    {"windows-x86_64", MAZ_TGT_PE, "windows-x86_64"},
+    {"win64", MAZ_TGT_PE, "windows-x86_64"},
+    {"mingw", MAZ_TGT_PE, "windows-x86_64"},
+    {"windows", MAZ_TGT_PE, "windows-x86_64"},
+    {"wasm32", MAZ_TGT_WASM, "wasm32"},
+    {"wasm", MAZ_TGT_WASM, "wasm32"}
+};
+static const int g_ntargets = (int)(sizeof(g_targets) / sizeof(g_targets[0]));
+
+/* 返回 1 = 合法; 0 = 已报 E1094 且调用方须非 0 退出。
+ * raw == NULL 表示未显式指定, 按宿主架构推导 (同样不允许悄悄产 x86-64)。 */
+static int maz_target_resolve(const char *raw, const char *output,
+                              MazTargetKind *out_kind, const char **out_canon) {
+    MazTargetKind k = MAZ_TGT_ELF;
+    const char *canon = "linux-x86_64";
+    if (raw) {
+        int found = 0;
+        for (int i = 0; i < g_ntargets; i++)
+            if (strcmp(raw, g_targets[i].name) == 0) {
+                k = g_targets[i].kind; canon = g_targets[i].canon; found = 1; break;
+            }
+        if (!found) {
+            diag_summary(1094, "目标 '%s' 不是直译后端支持的架构, 不会假装成功 (支持: "
+                         "linux-x86_64 / windows-x86_64 / wasm32)", raw);
+            return 0;
+        }
+    } else {
+        Platform hp = detect_host_platform();
+        if (hp == PLATFORM_WINDOWS_X86_64) { k = MAZ_TGT_PE; canon = "windows-x86_64"; }
+        else if (hp != PLATFORM_LINUX_X86_64) {
+            diag_summary(1094, "宿主平台 %d 不是直译后端支持的 x86-64 架构, "
+                         "不会产出 e_machine=62 的假 ELF (支持: linux-x86_64 / "
+                         "windows-x86_64 / wasm32)", (int)hp);
+            return 0;
+        }
+    }
+    /* 显式 --target 与输出后缀冲突也是「假成功」的一种: 提前拒绝 */
+    if (raw && output) {
+        const char *dot = strrchr(output, '.');
+        MazTargetKind suffix_kind = (MazTargetKind)-1;
+        if (dot && strcmp(dot, ".wasm") == 0) suffix_kind = MAZ_TGT_WASM;
+        else if (dot && (strcmp(dot, ".exe") == 0 || strcmp(dot, ".obj") == 0))
+            suffix_kind = MAZ_TGT_PE;
+        if (suffix_kind != (MazTargetKind)-1 && suffix_kind != k) {
+            diag_summary(1094, "--target %s (%s) 与输出后缀 %s 冲突, 拒绝产出"
+                         "名不副实的文件", raw, maz_target_kind_name(k), dot);
+            return 0;
+        }
+    }
+    *out_kind = k;
+    if (out_canon) *out_canon = canon;
+    return 1;
+}
+
 /* 获取平台对应的 C 编译器：链接 .o 用 gcc/cc 即可，彻底解除 clang 硬依赖。
  * 只有 LLVM IR (.ll) → .o 这一步仍需 clang（属备选模式，界面已标注）。 */
 static const char *get_compiler(Platform p) {
@@ -9581,6 +9657,46 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
 static int g_maz_force_c_backend = 0; /* GUI 备选模式: 强制走 C 工具链 */
 static int g_target_wasm = 0;         /* 显式指定 WASM 目标, 输出名不必带 .wasm 后缀 */
 
+/* 产物文件头校验兜底: 不看「编译成功」文案, 直接读魔数/架构字段。
+ * 失败报 E1095 + 删除产物 + 非 0 退出, 绝不回退 C 掩盖。 */
+static int maz_verify_output_header(const char *path, MazNativeKind kind) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        diag_summary(1095, "产物 %s 打不开, 没法核对文件头", path);
+        return 0;
+    }
+    unsigned char h[64];
+    size_t n = fread(h, 1, sizeof(h), f);
+    int ok = 0;
+    const char *want = maz_target_kind_name((MazTargetKind)kind);
+    if (kind == MAZ_NATIVE_ELF) {
+        /* ELF64 little-endian, e_machine = EM_X86_64 (62) */
+        ok = (n >= 20 && h[0] == 0x7f && h[1] == 'E' && h[2] == 'L' && h[3] == 'F'
+              && h[4] == 2 && h[5] == 1 && h[18] == 62 && h[19] == 0);
+    } else if (kind == MAZ_NATIVE_WASM) {
+        ok = (n >= 8 && h[0] == 0 && h[1] == 'a' && h[2] == 's' && h[3] == 'm'
+              && h[4] == 1 && h[5] == 0 && h[6] == 0 && h[7] == 0);
+    } else {
+        /* PE32+: MZ -> e_lfanew -> "PE\0\0" + Machine == IMAGE_FILE_MACHINE_AMD64 */
+        if (n >= 64 && h[0] == 'M' && h[1] == 'Z') {
+            uint32_t off = (uint32_t)h[0x3c] | ((uint32_t)h[0x3d] << 8)
+                         | ((uint32_t)h[0x3e] << 16) | ((uint32_t)h[0x3f] << 24);
+            unsigned char ph[8];
+            if (off + 8 < 0x100000 && fseek(f, (long)off, SEEK_SET) == 0
+                && fread(ph, 1, 8, f) == 8)
+                ok = (ph[0] == 'P' && ph[1] == 'E' && ph[2] == 0 && ph[3] == 0
+                      && ph[4] == 0x64 && ph[5] == 0x86);
+        }
+    }
+    fclose(f);
+    if (!ok) {
+        diag_summary(1095, "产物 %s 的文件头不是 %s, 拒绝把假成功交到用户手上", path, want);
+        remove(path);
+        return 0;
+    }
+    return 1;
+}
+
 static int compile_c_mode(const char *input, const char *output, int debug, int opt_level, Platform target) {
     /* ===== 主力路径: 直译后端 (零外部依赖) =====
      * 输出目标由 --target wasm 或输出名后缀 (.wasm/.exe) 决定, 均属输出约定;
@@ -9596,8 +9712,11 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
             nkind = MAZ_NATIVE_PE;
         else
             nkind = MAZ_NATIVE_ELF;
-        if (compile_native_mode(input, output, nkind, opt_level) == 0)
+        if (compile_native_mode(input, output, nkind, opt_level) == 0) {
+            /* M1S3: 文案不算数, 直接核对产物头 (魔数 / e_machine / Machine)。 */
+            if (!maz_verify_output_header(output, nkind)) return 1;
             return 0;
+        }
         if (g_error_count > 0)
             return 1; /* 真报错 (作用域/解析错误), 不回退 — 案发现场已经定位 */
         if (nkind == MAZ_NATIVE_WASM)
@@ -10007,7 +10126,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -C             生成 C 代码作为后备 (使用 cc/gcc 编译)\n");
     fprintf(stderr, "  -g             生成调试信息\n");
     fprintf(stderr, "  -O<级别>       优化级别 (0-3, 默认 1 保守; -O2/-O3 激进但严格等价)\n");
-    fprintf(stderr, "  --target <目标> 指定目标平台 (linux/windows/macos/arm64/riscv64/wasm)\n");
+    fprintf(stderr, "  --target <目标> 指定目标架构 (linux-x86_64 / windows-x86_64 / wasm32;\n");
+    fprintf(stderr, "                   别名 linux / windows / wasm; 不支持的架构明确报 E1094)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --trust-me      信任程序员模式: 关闭全部编译期检查 (默认关闭)\n");
     fprintf(stderr, "  --allow-runtime 允许 set / let...run 调外部运行时 (默认关闭, 不复用 --trust-me)\n");
@@ -10049,6 +10169,7 @@ int main(int argc, char **argv) {
     int debug = 0;
     int opt_level = 1;  /* 默认开启基本优化 */
     const char *target_str = NULL;
+    const char *target_raw = NULL;
 
     char *input_files[64];
     int n_inputs = 0;
@@ -10072,6 +10193,7 @@ int main(int argc, char **argv) {
                 if (opt_level < 0 || opt_level > 3) opt_level = 1;
             } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
                 target_str = argv[++i];
+                target_raw = target_str;
                 if (strcmp(target_str, "wasm") == 0 || strcmp(target_str, "wasm32") == 0) {
                     g_target_wasm = 1;
                     target_str = NULL; /* WASM 不是 C 工具链宿主平台, 不向下传 --target */
@@ -10133,6 +10255,16 @@ int main(int argc, char **argv) {
     }
 
     Platform target = parse_target(target_str);
+
+    /* M1S3: 所有 CLI 模式 (直译 / C / LLVM IR / OBJ / 链接) 的唯一目标校验点。
+     * 不支持的架构、宿主架构不符、显式 target 与输出后缀冲突, 一律 E1094 早退,
+     * 绝不落到「编译成功 [Linux ELF 直译后端]」却给一个 e_machine=62 的产物。 */
+    {
+        MazTargetKind tk;
+        const char *canon = NULL;
+        if (!maz_target_resolve(target_raw, output, &tk, &canon)) return 1;
+        (void)tk; (void)canon;
+    }
 
     /* WASM 是沙箱字节码, 没有端口 I/O / 控制寄存器 / cli·hlt 等特权指令;
      * freestanding 内核走宿主 x86-64 ELF 路径, 不能把 ELF 改名成 .wasm 糊弄人 */
