@@ -241,7 +241,7 @@ def main():
               and 'MH_IDX_ROUND' in nh and 'NW_HBASE + WH_ROUND' in nh
               and 'mh_round' in hs and 'LET8_NEG_DIAG' in nh, '')
         check('D03 直译 helper mh_round 两侧 blob 都登记',
-              'MH_IDX_ROUND' in hh and 'MAZ_HELPER_WIN_COUNT 26' in wh
+              'MH_IDX_ROUND' in hh and 'MAZ_HELPER_WIN_COUNT 27' in wh
               and 'WH_ROUND' in nh, '')
         check('D04 文档写明紧凑写法与逐位数字比较',
               '(>0.2)' in lang and '(<0.2)' in lang

@@ -52,11 +52,26 @@ const imports = { env: {
   },
   itoa: (v, bp, cap) => BigInt(writeStr(bp, String(BigInt.asIntN(64, v)))),
   ftoa: (v, bp, cap) => BigInt(writeStr(bp, String(v))),
+  https_get: (pp, pl, bp, cap) => wasmHttps('GET', pp, pl, bp, cap),
+  https_post: (pp, pl, bp, cap) => wasmHttps('POST', pp, pl, bp, cap),
   filesize: (pp, pl) => {
     const path = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
     try { return BigInt(fs.statSync(path).size); } catch (e) { return 0n; }
   },
 }};
+// https_* 直译后端的宿主通道: 与 readfile/writefile 同构, 由宿主发真实 HTTP 请求,
+// 把响应体写进线性内存缓冲并返回长度 (WASM 沙箱本身不开 socket)。
+function wasmHttps(method, pp, pl, bp, cap) {
+  const url = Buffer.from(mem.buffer, Number(pp), Number(pl)).toString('utf8');
+  // 同步请求: WASM import 必须是同步的, 用子进程 curl 完成; 失败返回 0。
+  try {
+    const out = require('child_process').execFileSync('curl',
+      ['-sS', '-L', '-X', method, url], { maxBuffer: Number(cap) });
+    const n = Math.min(out.length, Number(cap));
+    out.slice(0, n).copy(Buffer.from(mem.buffer), Number(bp));
+    return BigInt(n);
+  } catch (e) { return 0n; }
+}
 const mod = new WebAssembly.Module(buf);
 const inst = new WebAssembly.Instance(mod, imports);
 mem = inst.exports.memory;

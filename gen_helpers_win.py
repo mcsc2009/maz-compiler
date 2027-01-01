@@ -60,6 +60,8 @@ ORDER = [
     'mh_foreign_atod', 'mh_foreign_char',
     # §8: let 变换舍入 helper (两侧 ORDER 必须一致)
     'mh_round',
+    # https_* 直译 (禁长链后交给直译后端); 两侧 ORDER 必须一致
+    'mh_https',
 ]
 text_secs = {s['name'][6:]: s for s in secs if s['name'].startswith('.text$mh_')}
 rdata_secs = [s for s in secs if s['name'].startswith('.rdata')]

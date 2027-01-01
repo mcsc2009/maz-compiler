@@ -157,8 +157,8 @@ out ==> "jumped here".
 
 - **Variable items always carry a type suffix**, written `name(type)`, e.g. `out ==> a(int).`, `in <== n(int).`; string/number literals and general expressions (`arr[0]`, `p.x`, `a + b`) remain items without suffixes.
 - **Direction is strict**: the inbound side (`in` / `readfile` / `https_*`) accepts only `<==`, the outbound side (`out` / `writefile`) only `==>`; chains never mix arrows.
-- **Chains can be long**, with no item limit, joined by one kind of arrow.
-- **Long-chain semantics**: a `readfile` / `https_*` chain assigns **the same read content to each variable on the chain in order**; a `writefile` chain **writes each item in order** (like `out`); an `in` chain reads once per item in order.
+- **Chains can be long**, with no item limit, joined by one kind of arrow; **the sole exception is `https_*`**: one request takes exactly one `name(txt)` item, long chains / non-`txt` items report `E1087` (this tightening hands it to the direct back ends natively).
+- **Long-chain semantics**: a `readfile` chain assigns **the same read content to each variable on the chain in order**; a `writefile` chain **writes each item in order** (like `out`); an `in` chain reads once per item in order.
 - **`next` is the sole exception**: a newline control item, not a type, without a type suffix, appearing only in `==>` chains; each statement still ends with `.`.
 - Path/URL strings are parameters of the statement, not I/O items.
 
@@ -168,8 +168,8 @@ out ==> "jumped here".
 | `in` | `<==` | none | `in <== n(int) <== m(long).` |
 | `writefile` | `==>` | path | `writefile "/tmp/out.txt" ==> "content".` |
 | `readfile` | `<==` | path | `readfile "/tmp/out.txt" <== data(txt).` |
-| `https_get` | `<==` | URL | `https_get "https://example.com" <== body(txt).` |
-| `https_post` | `<==` | URL | `https_post "https://example.com" <== body(txt).` |
+| `https_get` | `<==` | URL | `https_get "https://example.com" <== body(txt).` (no long chains) |
+| `https_post` | `<==` | URL | `https_post "https://example.com" <== body(txt).` (no long chains) |
 
 **Output**:
 
@@ -414,7 +414,7 @@ let Python run (code(txt)) { ... }
 - **Unified syntax, division of place**: `in`/`out` inside the block share the same item rules as outside (typed suffix, strict direction, long chains, `next` exception, period terminator); the only difference is that codegen swaps the other I/O end from console/keyboard to child-process pipes.
 - Value protocol, timing and deadlock mitigation are in [§4.1](#41-value-protocol-external-runtime-channel).
 
-### 12.4 Trust Switch and Disambiguation
+### 12.4 Trust Switch, Disambiguation and Compile-Time Hook
 
 - **Trust switch**: `set` + `let ... run` is equivalent to embedded command execution in the source and requires an explicit `--allow-runtime`; `--trust-me` cannot substitute (`E1077`). Paths must additionally pass existence/dangerous-character audits.
 - **`let` disambiguation**: if `let` is followed by a `create`d typed variable and ends with a period → variable transform (see [§13](#13-let-variable-transforms-and-rounding)); if followed by a runtime alias and closed by `}` → external runtime. Both share one keyword, dispatched by this criterion in the parser.

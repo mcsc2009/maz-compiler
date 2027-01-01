@@ -464,6 +464,7 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
     uint64_t olen = 0;
     uint64_t t0 = mh_now_ms();
     char tmp[768];
+    int exited = 0, exit_status = 0;
     /* poll 双工泵: 同时收 stdout/stderr, 契约要求子进程读完 stdin 才输出,
      * 因此不会与"先全写"阶段互锁; stderr 原样回显到 fd 2 (C14)。 */
     for (;;) {
@@ -489,9 +490,14 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
         }
         int status = 0;
         long w = mh_sys6(SYS_WAIT4, pid, (long)&status, 1 /* WNOHANG */, 0, 0, 0);
-        if (w == pid && !(pfds[0].revents & 1) && !(pfds[1].revents & 1)) {
+        /* wait4(WNOHANG) 只在子进程刚退出那一轮返回 pid; 若同一轮恰好也读到了
+         * stdout/stderr 数据, 旧写法会因 revents 非零跳过成功分支, 之后 wait4
+         * 只会返回 -ECHILD, 永远等不到下一次 w==pid → 30s 超时误报 E1074。
+         * 故把"已退出"状态单独记下, 只要后续某轮管道无残留即可收尾。 */
+        if (w == pid) { exited = 1; exit_status = status; }
+        if (exited && !(pfds[0].revents & 1) && !(pfds[1].revents & 1)) {
             ob[olen] = 0;
-            int code = (status >> 8) & 0xff;
+            int code = (exit_status >> 8) & 0xff;
             FR_STATUS = (uint64_t)code;
             mh_sys3(SYS_CLOSE, outpipe[0], 0, 0); mh_sys3(SYS_CLOSE, errpipe[0], 0, 0);
             FR_CURSOR = obuf; FR_END = obuf + olen;
@@ -507,6 +513,96 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
             return r;
         }
     }
+}
+
+
+/* ========== https_* 直译后端 (ELF): 明文 HTTP GET/POST, 裸 syscall ==========
+ * 一次请求只回填一个 txt 变量 (前端 E1087 禁止长链)。
+ * rdi=url, rsi=ulen, rdx=is_post (0=GET, 1=POST, body 为空, 与 C 回退一致)。
+ * 返回 MazStr: rax=ptr, rdx=len; 失败返回空串。
+ * 只支持 http:// + 点分 IPv4 字面量; TLS 不由裸 syscall 直译负责。 */
+#define SYS_SOCKET  41
+#define SYS_CONNECT 42
+
+__attribute__((always_inline)) static inline uint32_t https_ipv4(const char *h, uint64_t n) {
+    uint32_t v = 0; int part = 0, cur = 0, ok = 0;
+    for (uint64_t i = 0; i <= n; i++) {
+        char c = i < n ? h[i] : '.';
+        if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); ok = 1; }
+        else if (c == '.') {
+            if (!ok || cur > 255 || part >= 4) return 0;
+            v |= (uint32_t)cur << (part * 8); part++; cur = 0; ok = 0;
+        } else return 0;
+    }
+    return part == 4 ? v : 0;
+}
+
+static void https_append(char *b, uint64_t *k, uint64_t cap, const char *s, uint64_t n) {
+    for (uint64_t i = 0; i < n && *k < cap - 1; i++) b[(*k)++] = s[i];
+}
+
+__attribute__((used, noinline)) MAZ_ABI MazStr
+mh_https(uint64_t url, uint64_t ulen, uint64_t is_post) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    const char *u = (const char *)url;
+    if (!u || ulen < 8) return r;
+    uint64_t st = 0;
+    if (u[0]=='h'&&u[1]=='t'&&u[2]=='t'&&u[3]=='p'&&u[4]==':'&&u[5]=='/'&&u[6]=='/') st = 7;
+    else return r;  /* https:// 无 TLS 栈, 明确不支持 */
+    uint64_t slash = st;
+    while (slash < ulen && u[slash] != '/') slash++;
+    uint64_t hp = st, colon = hp;
+    while (colon < slash && u[colon] != ':') colon++;
+    uint64_t hostn = (colon < slash) ? colon - hp : slash - hp;
+    int port = 80;
+    if (colon < slash) {
+        port = 0;
+        for (uint64_t i = colon + 1; i < slash; i++) {
+            if (u[i] < '0' || u[i] > '9') return r;
+            port = port * 10 + (u[i] - '0');
+        }
+        if (port <= 0 || port > 65535) return r;
+    }
+    uint32_t addr = https_ipv4(u + hp, hostn);
+    if (!addr) return r;
+    const char *path = (slash < ulen) ? u + slash : "/";
+    uint64_t plen = (slash < ulen) ? ulen - slash : 1;
+    struct { uint16_t fam, port; uint32_t addr; uint32_t zero[2]; } sa;
+    sa.fam = 2; sa.port = (uint16_t)((port & 0xff) << 8 | (port >> 8));
+    sa.addr = addr; sa.zero[0] = 0; sa.zero[1] = 0;
+    long fd = mh_sys3(SYS_SOCKET, 2, 1, 0);
+    if (fd < 0) return r;
+    if (mh_sys3(SYS_CONNECT, fd, (long)&sa, 16) < 0) { mh_sys3(SYS_CLOSE, fd, 0, 0); return r; }
+    char req[1024]; uint64_t k = 0;
+    https_append(req, &k, sizeof(req), is_post ? "POST " : "GET ", 5);
+    https_append(req, &k, sizeof(req), path, plen);
+    https_append(req, &k, sizeof(req), " HTTP/1.0\r\nHost: ", 17);
+    https_append(req, &k, sizeof(req), u + hp, hostn);
+    https_append(req, &k, sizeof(req), "\r\nConnection: close\r\n", 21);
+    if (is_post) https_append(req, &k, sizeof(req), "Content-Length: 0\r\n", 19);
+    https_append(req, &k, sizeof(req), "\r\n", 2);
+    req[k] = 0;
+    if (mh_sys3(SYS_WRITE, fd, (long)req, (long)k) != (long)k) {
+        mh_sys3(SYS_CLOSE, fd, 0, 0); return r;
+    }
+    const uint64_t cap = 64u * 1024u;
+    uint64_t buf = mh_alloc(cap + 1);
+    if (!buf) { mh_sys3(SYS_CLOSE, fd, 0, 0); return r; }
+    char *b = (char *)buf; uint64_t n = 0;
+    for (;;) {
+        long g = mh_sys3(SYS_READ, fd, (long)(b + n), (long)(cap - n));
+        if (g <= 0) break;
+        n += (uint64_t)g;
+        if (n >= cap) break;
+    }
+    b[n] = 0;
+    mh_sys3(SYS_CLOSE, fd, 0, 0);
+    /* 剥掉响应头, 只把 body 交给 txt 变量 */
+    uint64_t body = 0;
+    for (uint64_t i = 0; i + 3 < n; i++)
+        if (b[i]=='\r' && b[i+1]=='\n' && b[i+2]=='\r' && b[i+3]=='\n') { body = i + 4; break; }
+    r.ptr = buf + body; r.len = n - body;
+    return r;
 }
 
 #endif /* !MAZ_HELPER_WIN32 */

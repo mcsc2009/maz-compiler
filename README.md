@@ -128,11 +128,11 @@
 - **数组**：`box` 的 `push` / `pop` / `clear` / `len` / 下标读写与自动扩容
 - **字符缓冲区**：`buf(N)` 内联字节数组，下标字节读写、整体按 C 字符串输出、`len` 返回容量
 - **指针**：`&x` 取地址、`*p` 解引用与解引用赋值（ELF/PE/WASM 三目标原生支持，可作函数参数）
-- **I/O**：六类语句（`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`）共用的「箭头 + 项链」语法；变量项带类型后置、方向严格、允许长链、`next` 为换行例外
-- **外部运行时编排**：`set` 注册解释器、`let ... run` spawn 子进程，通过 stdin/stdout 通道双向传值（ELF/PE 原生，C 回退可用，**WASM 明确排除**）
+- **I/O**：六类语句（`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`）共用的「箭头 + 项链」语法；变量项带类型后置、方向严格、允许长链、`next` 为换行例外（`https_*` 是唯一例外：禁止长链，只能回填一个 `txt` 变量，`E1087`）
+- **外部运行时编排**：`set` 注册解释器、`let ... run` spawn 子进程，通过 stdin/stdout 通道双向传值；`set` 可带 `==> ("编译命令模板")` 在**编译期调用其他编译器**再执行产物（ELF/PE 原生，C 回退可用，**WASM 明确排除**）
 - **let 变量变换**：值转换/拷贝、默认四舍五入、自定义进位规则（四路径同等实现）
 
-内嵌 helper blob 现有 **26 个入口**：Linux 侧用裸 syscall，PE 侧用 kernel32 IAT，WASM 侧用字节码 helper；两侧 x86-64 blob 共用同一组 `MH_IDX_*` 索引。
+内嵌 helper blob 现有 **27 个入口**（含 `mh_https`）：Linux 侧用裸 syscall，PE 侧用 kernel32 IAT，WASM 侧用字节码 helper；两侧 x86-64 blob 共用同一组 `MH_IDX_*` 索引。
 
 ---
 
@@ -143,7 +143,8 @@
 | 构造 | 直译后端 | 回退后 |
 |------|----------|--------|
 | `?` 错误传播、`try` / `catch` | 不支持 | C 工具链（`E2001`） |
-| `https_get` / `https_post`、正则、socket/TLS、多线程 | 不支持 | C 工具链 + 运行时库 |
+| `https_get` / `https_post`（**禁长链**） | **原生支持**：ELF 裸 syscall 明文 HTTP / PE 复用 `mh_foreign_exec` 调 `curl.exe` / WASM 宿主 import；一次请求只回填一个 `txt` 变量（`E1087`） | 无需回退 |
+| `https://` TLS URL（ELF 直译）、正则、socket/TLS、多线程 | 不支持 | C 工具链 + 运行时库；ELF 侧 https 只认 `http://` + 点分 IPv4 |
 | `extern "C" function ...` FFI 声明与调用 | 不支持 | C 工具链（声明进函数表，IR/C 发 declare） |
 | `arena` / `arena_alloc` / `arena_free`、`borrow` / `drop` | 不支持 | C 工具链（IR 路径亦可用）；表达式形式 `arena_alloc(A, size)` 返回分配指针 |
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链；首参必须 `&变量`，否则解析期报 `E1050` |
@@ -155,7 +156,7 @@
 | `let` 变量变换与舍入策略 | **原生支持**（四路径一致，`mh_round` / `WH_ROUND` helper） | LLVM IR 模式报 `E1079` |
 | 代码超过代码段物理上限（ELF `0x3F00` / PE `0x2C00`） | 不支持（长链等大代码量场景） | C 工具链（`E2001`） |
 
-`https_get` 相关的运行时桩：编译时若关闭 curl（`-DMAZ_ENABLE_CURL=0`，或 Windows MinGW 无 libcurl/OpenSSL 开发库），`maz_https_get/post` 与 TLS 系列是**桩实现**——只返回空值/错误码而不真正发请求；需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库（`libcurl4-openssl-dev`）。
+**`https_*` 的两条路径要分清**：直译后端原生完成（禁长链后无需 C 回退），ELF 侧用裸 `socket`/`connect`/`read`/`write` 实现明文 `http://` + 点分 IPv4，PE 侧复用已有 15 项 kernel32 IAT 调系统 `curl.exe`（因此也支持 `https://`），WASM 侧由宿主 `https_get`/`https_post` import 发真实请求并写回线性内存。只有 **C 回退路径**仍走 `maz_https_get/post`：编译时若关闭 curl（`-DMAZ_ENABLE_CURL=0`，或 Windows MinGW 无 libcurl/OpenSSL 开发库），它们是桩实现，只返回空值/错误码；需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库（`libcurl4-openssl-dev`）。
 
 ---
 
@@ -233,7 +234,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 
 完整语法见 [docs/LANGUAGE.md](docs/LANGUAGE.md)（[English](docs/LANGUAGE.en.md)）。这里给出最容易被旧文档误导的几条：
 
-**六类 I/O 语句共用一套规定**：`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post` 的变量项**一律带类型后置**；流入侧只接受 `<==`、流出侧只接受 `==>`；链可很长；`next` 是唯一的换行控制例外。
+**六类 I/O 语句共用一套规定**：`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post` 的变量项**一律带类型后置**；流入侧只接受 `<==`、流出侧只接受 `==>`；链可很长；`next` 是唯一的换行控制例外。**例外**：`https_*` 禁止长链，一次请求只 `<==` 一个 `name(txt)`（`E1087`）——正是这条收紧让它能交给直译后端原生完成。
 
 ```text
 create a(int), b(int).
@@ -269,6 +270,21 @@ main {
 ```
 
 传值协议为**一行一值**（换行分隔，空格是值内普通字符）、**先全写再全读**；花括号内是子进程通道，天然只收 `in` / `out`（语法统一、场所分工）。路径可以硬编码，也可以写成 `set Python <== (address(txt)).` 由用户在运行期输入，以解决开发机与用户机路径不一致（**路径按运行目标机解释**：`set` / `let ... run` 里的路径按产物实际运行的那台机器的文件系统解释，编译器不做跨平台路径改写）。变量形式有等价的**运行期路径审计**，避免任意文件执行。
+**编译期编译挂点**（`compile_cmd`）：`set` 可再带一个 `==> ("模板")`，在**编译期**调用其他编译器把源码编成产物，再让 `let ... run` 执行产物路径。模板里 `%s` 是源码路径、`%o` 是产物路径，两者都必须出现：
+
+```text
+set CC <== ("/usr/bin/gcc") ==> ("gcc -x c %s -o %o").
+main {
+  create a(int), a(long), a(double).
+  let CC run ("hello.c") {
+    in <== a(int) <== a(long) <== a(double).
+  }
+  out ==> a(int) ==> "," ==> a(long) ==> "," ==> a(double) ==> next.
+}
+```
+
+模板是源码字面量，走与解释器路径同源的危险字符审计；模板缺占位符报 `E1088`，外部编译器返回非 0 报 `E1089`（带归一化退出码），命令失败时不产生连锁路径误报。登记了模板的别名要求 `run` 用路径字面量（变量形式 `E1088`）。这一步发生在编译期，与 `--allow-runtime` 的运行期 spawn 共用信任开关，WASM 仍明确排除。
+
 
 ---
 
@@ -283,6 +299,7 @@ main {
 | `E1050`–`E1061` | 原子操作首参须 `&变量`、模块缺失/循环依赖、别名溢出、头文件缺失、ABI 非 C、各遍历/生成层漏登记防线（`E1059` / `E1061`）、代码生成阶段收口（`E1045`） |
 | `E1070`–`E1079` | 外部运行时编排：别名、值解析/含换行、行数不足、多余行警告、子进程非零退出、路径、通道块非法语句、信任开关、I/O 项声明/箭头、IR 路径明确拒绝 |
 | `E1080`–`E1086` | `let` 变换：负数、位数超限、槽未声明、诊断码；`buf(N)` 容量非法/超限；阈值格式/比较符；规则方向非法 |
+| `E1087`–`E1089` | `https_*` 禁止长链；编译命令模板缺占位符/危险字符/变量形式；编译步骤失败（带归一化退出码） |
 | `E2001` | 直译后端不支持该构造 → 自动回退 C 工具链 |
 | `E3001`–`E3010` | 路径/工具链/内核与 WASM 特权指令边界（`E3010`：freestanding 不能产出伪装的 WASM） |
 | `E4001`–`E4003` | 工具链调用失败、clang 缺失等明确诊断 |
@@ -324,7 +341,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **15 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **16 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -343,6 +360,7 @@ maz/
 | `test_kernel.py` | 内核能力自包含回归（编译 + Unicorn 模拟 + WASM） |
 | `compare_win_io.py` | 零 Wine 的直译 PE 与 C 回退等价确认（三段证据链） |
 | `test_icon_assets.py` | 图标单源 / 派生一致性 / `.rsrc` 与窗口图标接入（见 §22） |
+| `test_compile_cmd_https.py` | `compile_cmd` 编译期挂点、E1088/E1089 诊断、`https_*` 禁长链与三目标直译 |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 

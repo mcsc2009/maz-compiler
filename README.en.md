@@ -129,10 +129,10 @@ The primary back end covers the following subset, **semantically identical acros
 - **Character buffers**: `buf(N)` inline byte array, byte-level indexed access, whole-buffer C-string output, `len` returns capacity
 - **Pointers**: `&x` address-of, `*p` dereference and dereference assignment (native on ELF/PE/WASM, usable as function arguments)
 - **I/O**: one unified "arrow + item chain" grammar shared by six statement kinds (`in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`); variable items carry a type suffix, direction is strict, chains may be long, `next` is the newline exception
-- **External runtime orchestration**: `set` registers an interpreter, `let ... run` spawns a process and exchanges values over stdin/stdout (native ELF/PE, available via C fallback, **explicitly excluded on WASM**)
+- **External runtime orchestration**: `set` registers an interpreter, `let ... run` spawns a process and exchanges values over stdin/stdout; `set` may carry `==> ("compile template")` to **call another compiler at compile time** before executing the artifact (native ELF/PE, available via C fallback, **explicitly excluded on WASM**)
 - **`let` variable transforms**: value conversion/copy, default rounding, custom carry rules (equally implemented on all four paths)
 
-The embedded helper blob currently has **26 entries**: raw Linux syscalls on ELF, kernel32 IAT calls on PE, and bytecode helpers on WASM. Both x86-64 blobs share one set of `MH_IDX_*` indices.
+The embedded helper blob currently has **27 entries** (including `mh_https`): raw Linux syscalls on ELF, kernel32 IAT calls on PE, and bytecode helpers on WASM. Both x86-64 blobs share one set of `MH_IDX_*` indices.
 
 ---
 
@@ -143,12 +143,14 @@ Constructs outside the native subset print `[E2001][line:col]` and fall back to 
 | Construct | Direct back end | After fallback |
 |-----------|-----------------|----------------|
 | `?` error propagation, `try` / `catch` | unsupported | C toolchain (`E2001`) |
-| `https_get` / `https_post`, regex, socket/TLS, threads | unsupported | C toolchain + runtime library |
+| `https_get` / `https_post` (**no long chains**) | **native**: ELF raw-syscall plaintext HTTP / PE reuses `mh_foreign_exec` with `curl.exe` / WASM host imports; one request fills one `txt` variable (`E1087`) | no fallback needed |
+| `https://` TLS URLs (direct ELF), regex, socket/TLS, threads | unsupported | C toolchain + runtime library; direct ELF https accepts `http://` + dotted IPv4 only |
 | `extern "C" function ...` FFI | unsupported | C toolchain (declared in function table, IR/C emits `declare`) |
 | `arena` / `arena_alloc` / `arena_free`, `borrow` / `drop` | unsupported | C toolchain (IR path also works); expression form `arena_alloc(A, size)` returns a pointer |
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` and other kernel statements | unsupported | C toolchain; first argument must be `&var`, otherwise `E1050` at parse time |
 | Inline assembly, control-register access, `@entry` / freestanding kernel | unsupported | LLVM IR / C path (requires clang) |
 | Multi-file linking, string-returning functions, structs with `txt` / nested fields | unsupported | multi-file via IR→.o→link; others fall back to C |
+| `set` with `==> ("compile template")` | **native at compile time**: `%s`/`%o` template expanded and an external compiler invoked before `let ... run`; `E1088` (bad template), `E1089` (compile step failed) | — |
 | `set` / `let ... run` external runtime orchestration | **native on Windows PE** (IAT extended to 15 kernel32 entries, no CRT, full spawn chain dynamically verified by a full IAT stub); **native on Linux ELF** (raw `pipe2`/`fork`/`execve`/`wait4`, no libc); C fallback retained (`--force-c`) | **explicitly excluded on WASM** (a sandbox cannot spawn processes) |
 | `create a(int),a(long),a(double).` same-name multi-type | **native** (local table `(name, type)` composite key; WASM `nw_*` uses the same composite key) | C fallback disambiguates by type through the symbol table |
 | `buf(N)` character buffer | **native** (identical on all four paths, inline N bytes) | unsupported in LLVM IR mode; use `txt` for whole-value assignment / concatenation / function args / struct fields |
@@ -233,7 +235,7 @@ gcc -o mazc mazc.c -std=c99 -O2 -D_GNU_SOURCE
 
 Full syntax: [docs/LANGUAGE.md](docs/LANGUAGE.md) ([English](docs/LANGUAGE.en.md)). The points most likely to be misread from older docs:
 
-**Six I/O statement kinds share one grammar**: `in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`. Variable items **always carry a type suffix**; the inbound side accepts only `<==`, the outbound side only `==>`; chains can be long; `next` is the sole newline-control exception.
+**Six I/O statement kinds share one grammar**: `in` / `out` / `readfile` / `writefile` / `https_get` / `https_post`. Variable items **always carry a type suffix**; the inbound side accepts only `<==`, the outbound side only `==>`; chains can be long; `next` is the sole newline-control exception. **Carve-out**: `https_*` forbids long chains and takes exactly one `name(txt)` (`E1087`) — this restriction is what lets the direct back ends handle it natively.
 
 ```text
 create a(int), b(int).
@@ -282,6 +284,7 @@ Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bar
 | `E1042`–`E1046` | Scope checks (undeclared/duplicate), function table / calls |
 | `E1050`–`E1061` | Atomic first argument must be `&var`, missing/cyclic modules, alias overflow, missing headers, non-C ABI, missing-registration guards in traversal/codegen (`E1059` / `E1061`), codegen failure collection (`E1045`) |
 | `E1070`–`E1079` | External runtime orchestration: alias, value parse / embedded newline, too few lines, extra-line warning, non-zero child exit, path, illegal statement in channel block, trust switch, I/O item declaration/arrow, explicit IR-path rejection |
+| `E1087`–`E1089` | `https_*` no-chain; compile-template placeholder / dangerous char / variable form; compile step failed (normalized exit code) |
 | `E1080`–`E1086` | `let` transforms: negative value, digit overflow, undeclared slot; `buf(N)` capacity invalid / out of range; threshold format / comparator; illegal rule direction |
 | `E2001` | Direct back end does not support this construct → automatic C toolchain fallback |
 | `E3001`–`E3010` | Path / toolchain / kernel and WASM privileged-instruction boundaries (`E3010`: freestanding cannot emit a disguised WASM) |
@@ -324,7 +327,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **15 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **16 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -342,6 +345,7 @@ The repository ships **15 self-contained regression suites** (they build `mazc` 
 | `test_no_suffix_magic.py` | Extension/magic-free input, object-file sniffing |
 | `test_kernel.py` | Self-contained kernel capability regression (compile + Unicorn emulation + WASM) |
 | `compare_win_io.py` | Wine-free equivalence check between direct PE and C fallback (three evidence chains) |
+| `test_compile_cmd_https.py` | `compile_cmd` compile-time hook, E1088/E1089 diagnostics, `https_*` no-chain + direct back ends |
 | `test_icon_assets.py` | Icon single-source / derivative consistency / `.rsrc` and window-icon wiring (see §22) |
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).

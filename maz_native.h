@@ -663,7 +663,9 @@ static void nc_collect_stmt_one(NC *c, Stmt *s) {
         break;
     case STMT_EXPR: nc_collect_expr(c, s->u.expr.expr); break;
     case STMT_BLOCK: nc_collect_stmt(c, s->u.block.body); break;
-    case STMT_READFILE: nc_add_string(c, s->u.io.arg); break;
+    case STMT_READFILE:
+    case STMT_HTTPS_GET:
+    case STMT_HTTPS_POST: nc_add_string(c, s->u.io.arg); break;
     case STMT_WRITEFILE:
         nc_add_string(c, s->u.io.arg);
         for (int i = 0; i < s->u.io.count; i++) {
@@ -948,7 +950,10 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz) {
             break;
         case STMT_BREAK: case STMT_CONTINUE: break;
         case STMT_IN: case STMT_READFILE: case STMT_WRITEFILE:
-            /* ELF 用 Linux syscall helper, PE 用 Win32 API helper (maz_native_helpers_win.c),
+        case STMT_HTTPS_GET: case STMT_HTTPS_POST:
+            /* https_* 禁长链后由 mh_https 原生直译完成 (ELF 裸 syscall 明文 HTTP,
+             * PE 复用已有 Win32 IAT 调系统 curl.exe), 不再回退 C 工具链。
+             * ELF 用 Linux syscall helper, PE 用 Win32 API helper (maz_native_helpers_win.c),
              * 两者语义一致, Windows 目标不再回退 C 工具链。
              * mh_writefile 支持「链首截断 + 逐项追加」, 长链同样原生直译完成。 */
             if (s->type == STMT_WRITEFILE) {
@@ -2028,6 +2033,26 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             }
             break;
         }
+        case STMT_HTTPS_GET:
+        case STMT_HTTPS_POST: {
+            /* 前端 E1087 已保证恰好一个 txt 变量项; 调用 mh_https 后回填槽。
+             * rdi=url_ptr, rsi=url_len, rdx=is_post; 返回 MazStr (rax=ptr,rdx=len)。 */
+            int si = nc_add_string(c, s->u.io.arg);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            x_mov_rax_imm64(c, c->strs[si].addr); x_mov_r64_r64(c, X_RDI, X_RAX);
+            x_mov_r_imm32(c, X_RSI, c->strs[si].len);
+            x_mov_r_imm32(c, X_RDX, s->type == STMT_HTTPS_POST ? 1 : 0);
+            ng_call_h(c, MH_IDX_HTTPS);
+            IOItem *it = &s->u.io.items[0];
+            int idx = nl_find_ex(c, it->str, TYPE_TXT);
+            if (idx < 0) {
+                snprintf(err, errsz, "https 回流变量 '%s' 没登记 (作用域检查放水了)", it->str);
+                return 1;
+            }
+            x_mov_rm64_r64(c, X_RBP, c->locals[idx].off, X_RAX);
+            x_mov_rm64_r64(c, X_RBP, c->locals[idx].off - 8, X_RDX);
+            break;
+        }
         case STMT_READFILE: {
             /* P0.5 长链语义: 同一份读入内容依次赋给链上每个变量 */
             int si = nc_add_string(c, s->u.io.arg);
@@ -2643,8 +2668,9 @@ enum {
     WH_BOX_CREATE, WH_BOX_LEN, WH_BOX_AT, WH_BOX_SET, WH_BOX_PUSH,
     WH_BOX_POP, WH_BOX_CLEAR, WH_ROUND, WH_COUNT
 };
-#define NW_IMPORTS 11  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
-                        * 7 writefile, 8 itoa, 9 ftoa, 10 filesize */
+#define NW_IMPORTS 13  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
+                        * 7 writefile, 8 itoa, 9 ftoa, 10 filesize,
+                        * 11 https_get, 12 https_post */
 #define NW_HBASE   NW_IMPORTS
 #define NW_HEAP_LIMIT (8 * 1024 * 1024)  /* WASM 堆上限 8MB, 之上留给帧栈; 越界返回 0 */
 
@@ -3866,6 +3892,28 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             }
             break;
         }
+        case STMT_HTTPS_GET:
+        case STMT_HTTPS_POST: {
+            int si = nw_add_string(w, s->u.io.arg);
+            if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
+            /* buf = WH_ALLOC(64K); len = https_get/post(url,ulen,buf,cap); g1=len,g2=buf */
+            wi_i64c(&w->w, 65536); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+            wi_i64c(&w->w, w->str_off[si]);
+            wi_i64c(&w->w, (int64_t)strlen(s->u.io.arg));
+            wi_gget(&w->w, 2);
+            wi_i64c(&w->w, 65536);
+            wi_call(&w->w, s->type == STMT_HTTPS_POST ? 12 : 11);
+            wi_gset(&w->w, 1);
+            IOItem *it = &s->u.io.items[0];
+            int idx = nw_find_ex(w, it->str, TYPE_TXT);
+            if (idx < 0) {
+                idx = nw_local(w, it->str, TYPE_TXT);
+                if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
+            }
+            wi_gget(&w->w, 2); nw_vset(w, idx, 0);
+            wi_gget(&w->w, 1); nw_vset(w, idx, 1);
+            break;
+        }
         case STMT_READFILE: {
             int si = nw_add_string(w, s->u.io.arg);
             if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
@@ -4132,7 +4180,9 @@ static int nw_collect_strings(NW *w, Stmt *s) {
         case STMT_BLOCK:
             if (nw_collect_strings(w, s->u.block.body)) return 1;
             break;
-        case STMT_READFILE: nw_add_string(w, s->u.io.arg); break;
+        case STMT_READFILE:
+        case STMT_HTTPS_GET:
+        case STMT_HTTPS_POST: nw_add_string(w, s->u.io.arg); break;
         case STMT_WRITEFILE:
             nw_add_string(w, s->u.io.arg);
             for (int i = 0; i < s->u.io.count; i++) {
@@ -4259,7 +4309,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     /* import section: 0..3 print; 4 scan_str, 5 scan_int, 6 readfile, 7 writefile, 8 itoa, 9 ftoa */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec,11);
+        w_u32(&sec,13);
         w_name(&sec,"env"); w_name(&sec,"print_i64"); ncb_put8(&sec,0x00); w_u32(&sec,0);
         w_name(&sec,"env"); w_name(&sec,"print_str"); ncb_put8(&sec,0x00); w_u32(&sec,1);
         w_name(&sec,"env"); w_name(&sec,"newline"); ncb_put8(&sec,0x00); w_u32(&sec,2);
@@ -4271,6 +4321,8 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         w_name(&sec,"env"); w_name(&sec,"itoa");      ncb_put8(&sec,0x00); w_u32(&sec,25); /* (val,buf,cap)->len */
         w_name(&sec,"env"); w_name(&sec,"ftoa");      ncb_put8(&sec,0x00); w_u32(&sec,26); /* (f64,buf,cap)->len */
         w_name(&sec,"env"); w_name(&sec,"filesize");  ncb_put8(&sec,0x00); w_u32(&sec,23); /* (path,plen)->size */
+        w_name(&sec,"env"); w_name(&sec,"https_get"); ncb_put8(&sec,0x00); w_u32(&sec,24); /* (url,ulen,buf,cap)->len */
+        w_name(&sec,"env"); w_name(&sec,"https_post");ncb_put8(&sec,0x00); w_u32(&sec,24); /* 同上, body 为空 */
         ncb_put8(wasm,2); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }

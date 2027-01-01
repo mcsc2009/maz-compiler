@@ -17,6 +17,9 @@
 #include "maz_native_helpers.c"
 #include <windows.h>
 
+#define FR_HTTPS_GET_MAGIC  0x4D415A4854545047ull  /* "MAZHTTPG" */
+#define FR_HTTPS_POST_MAGIC 0x4D415A4854545050ull  /* "MAZHTTPP" */
+
 /* 从 stdin 读一行 (去掉 \r\n), 堆分配, 返回 [ptr,len] */
 __attribute__((used, noinline)) MAZ_ABI MazStr mh_scan_str(void) {
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
@@ -144,14 +147,29 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
     MazStr r;
     r.ptr = 0; r.len = 1;
     FR_CURSOR = 0; FR_END = 0; FR_STATUS = 0; FR_PERR = 0;
-    if (!fr_path_ok(ip, ilen) || !fr_path_ok(sp, slen)) { r.len = 4; return r; }
+    /* https_* 薄包装: inp==0 且 inlen 为魔法值 → 复用本 spawn 执行 curl.exe,
+     * URL 不是本地文件, 跳过 fr_path_ok, 且 inlen 归零 (无 stdin 数据)。 */
+    int https_mode = (inp == 0 && (inlen == FR_HTTPS_GET_MAGIC || inlen == FR_HTTPS_POST_MAGIC));
+    int https_post = (inlen == FR_HTTPS_POST_MAGIC);
+    if (https_mode) inlen = 0;
+    if (!https_mode && (!fr_path_ok(ip, ilen) || !fr_path_ok(sp, slen))) { r.len = 4; return r; }
 
-    /* 命令行: "interp" "script" */
+    /* 命令行: "interp" "script"; https 模式为 "curl.exe" [-X POST] "URL" */
     char cmd[768];
     uint64_t k = 0;
     cmd[k++] = '"';
-    for (uint64_t i = 0; i < ilen && k < sizeof(cmd) - 8; i++) cmd[k++] = ((const char *)ip)[i];
-    cmd[k++] = '"'; cmd[k++] = ' '; cmd[k++] = '"';
+    if (https_mode) {
+        const char *c = "curl.exe";
+        while (*c && k < sizeof(cmd) - 16) cmd[k++] = *c++;
+    } else {
+        for (uint64_t i = 0; i < ilen && k < sizeof(cmd) - 8; i++) cmd[k++] = ((const char *)ip)[i];
+    }
+    cmd[k++] = '"';
+    if (https_post) {
+        const char *x = " -X POST";
+        while (*x && k < sizeof(cmd) - 8) cmd[k++] = *x++;
+    }
+    cmd[k++] = ' '; cmd[k++] = '"';
     for (uint64_t i = 0; i < slen && k < sizeof(cmd) - 4; i++) cmd[k++] = ((const char *)sp)[i];
     cmd[k++] = '"'; cmd[k] = 0;
 
@@ -245,4 +263,16 @@ mh_foreign_exec(uint64_t ip, uint64_t ilen, uint64_t sp, uint64_t slen,
     r.ptr = obuf; r.len = olen;
     if (code != 0) { r.ptr = 0; r.len = 3; }
     return r;
+}
+
+/* ========== https_* 直译后端 (PE): 复用 mh_foreign_exec 的 spawn ==========
+ * 不自带第二套 CreatePipe/CreateProcess 泵: 直接把 curl.exe 当作"解释器"、
+ * URL 当作"脚本"复用 mh_foreign_exec, 只用一个魔法 inlen 区分 https 模式
+ * (跳过路径审计, 因为 URL 不是本地文件) 并插入 -X POST。
+ * 这样 PE blob 不膨胀, 不会把用户代码挤出 NC_MAX_CODE_SIZE_PE=0x2C00。 */
+
+__attribute__((used, noinline)) MAZ_ABI MazStr
+mh_https(uint64_t url, uint64_t ulen, uint64_t is_post) {
+    return mh_foreign_exec(0, 0, url, ulen, 0,
+                           is_post ? FR_HTTPS_POST_MAGIC : FR_HTTPS_GET_MAGIC);
 }

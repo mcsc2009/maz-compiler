@@ -525,7 +525,7 @@ main {
               and 'static int nw_local_ident(NW *w, const Expr *e)' in nh
               and 'int ex = nw_find_ex(w, name, type);' in nh, '')
         check('L07 收集/生成层不再手写单键循环',
-              nh.count('nw_find_ex(w, it->str, ') == 3
+              nh.count('nw_find_ex(w, it->str, ') == 4
               and 'if (strcmp(w->locals[j].name, it->str) == 0)' not in nh
               and nh.count('nw_local_ident(w, e)') == 2, '')
         check('L08 nw_local_ident 不用 coerce_type (与 nl_find_ident 同口径)',

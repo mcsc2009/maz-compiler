@@ -1128,7 +1128,8 @@ static int g_allow_runtime = 0;
 static int path_is_safe(const char *path);  /* 定义在下方, 此处仅作前向声明 */
 
 /* 运行时别名注册表: 与上面的 use 别名表分开, 不污染模块系统。
- * compile_cmd 是「先编译再执行产物」的可选挂点, 初始 NULL, P0–P6 不参与生成。 */
+ * compile_cmd 是「编译期调用其他编译器, 再执行产物」的挂点: 由 set 的可选
+ * ==> ("模板") 登记, let ... run 在编译期展开 %s/%o 并调用外部编译器。 */
 #define MAX_RUNTIME_ALIASES 32
 static struct {
     char *alias;
@@ -1190,7 +1191,8 @@ static int runtime_path_ok(const char *path, int need_exec) {
 
 /* 变量形式不做编译期路径审计 (值运行期才有); 等价审计挪到 maz_foreign_exec 入口,
  * 由 maz_foreign_fail(1075,...) 打 E1075 + [行:列]。 */
-static void runtime_alias_add(const char *alias, const char *path, int line, int col,
+static void runtime_alias_add(const char *alias, const char *path, const char *compile_cmd,
+                              int line, int col,
                               int is_var, const char *var_name, VarType var_type,
                               const char *scope_func) {
     if (runtime_alias_find(alias) >= 0) {
@@ -1208,7 +1210,8 @@ static void runtime_alias_add(const char *alias, const char *path, int line, int
     int i = g_runtime_alias_count++;
     g_runtime_aliases[i].alias = arena_strdup(&g_arena, alias);
     g_runtime_aliases[i].path = is_var ? NULL : arena_strdup(&g_arena, path);
-    g_runtime_aliases[i].compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+    g_runtime_aliases[i].compile_cmd = compile_cmd
+        ? arena_strdup(&g_arena, compile_cmd) : NULL;
     g_runtime_aliases[i].is_var = is_var;
     g_runtime_aliases[i].var_name = is_var ? arena_strdup(&g_arena, var_name) : NULL;
     g_runtime_aliases[i].var_type = var_type;
@@ -2102,6 +2105,41 @@ static void runtime_trust_check(Token t) {
                "外部运行时编排要显式加 --allow-runtime 才放行, --trust-me 不算 (安全边界)");
 }
 
+/* 编译期编译挂点 (compile_cmd): 展开 %s / %o 模板, 在编译期调用其他编译器,
+ * 再让 let ... run 执行产物路径。命令来自源码字面量, 走 path_is_safe 危险字符审计。
+ * %s = 源码/脚本路径, %o = 编译产物路径; 二者都必须在模板里出现。 */
+static const char *runtime_compile_step(const char *tmpl, const char *script,
+                                        int line, int col) {
+    if (!strstr(tmpl, "%s") || !strstr(tmpl, "%o")) {
+        err_at(line, col, 1088,
+               "编译命令模板得同时带 %%s (源码路径) 和 %%o (产物路径)");
+        return script;  /* 早退: 不执行命令, 避免连锁的路径误报 */
+    }
+    if (!path_is_safe(tmpl)) {
+        err_at(line, col, 1075, "编译命令模板含危险字符, 编译器小姐不敢替你执行");
+        return script;
+    }
+    char out[512];
+    maz_temp_path(out, sizeof(out), "mazcc", (int)maz_getpid(), ".out");
+    char cmd[2048];
+    size_t k = 0;
+    for (const char *q = tmpl; *q && k + 2 < sizeof(cmd); ) {
+        if (q[0] == '%' && q[1] == 's') {
+            k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%s", script); q += 2;
+        } else if (q[0] == '%' && q[1] == 'o') {
+            k += (size_t)snprintf(cmd + k, sizeof(cmd) - k, "%s", out); q += 2;
+        } else {
+            cmd[k++] = *q++;
+        }
+    }
+    cmd[k] = 0;
+    int rc = system(cmd);
+    if (rc != 0)
+        err_at(line, col, 1089, "编译步骤失败 (%%s -> %%o), 外部编译器返回 %d: %s",
+               tool_fail_status(rc), cmd);
+    return arena_strdup(&g_arena, out);
+}
+
 static Stmt *parse_run_block(Token let_tok, Token alias_tok) {
     expect(TOK_RUN);
     expect(TOK_LPAREN);
@@ -2129,10 +2167,30 @@ static Stmt *parse_run_block(Token let_tok, Token alias_tok) {
 
     runtime_trust_check(let_tok);
     /* 变量形式别名按隐藏 C 变量作用域, 跨函数不可见 */
-    if (runtime_alias_find_scoped(s->u.run_block.alias, g_parse_cur_func) < 0)
+    int cc_ai = runtime_alias_find_scoped(s->u.run_block.alias, g_parse_cur_func);
+    if (cc_ai < 0)
         err_at(let_tok.line, let_tok.col, 1070,
                "运行时别名 '%s' 还没 set 过 (或跨函数不可见), 编译器小姐不认识它",
                s->u.run_block.alias);
+    else if (g_runtime_aliases[cc_ai].compile_cmd) {
+        /* 编译期挂点: 先调外部编译器把源码编成产物, run 再执行产物路径 */
+        if (scr_is_var)
+            err_at(let_tok.line, let_tok.col, 1088,
+                   "别名登记了编译命令模板, run 的脚本路径得写字面量, 变量形式编译期展开不了");
+        else {
+            const char *cc_out = runtime_compile_step(
+                g_runtime_aliases[cc_ai].compile_cmd, s->u.run_block.script,
+                let_tok.line, let_tok.col);
+            s->u.run_block.script = cc_out;
+            /* 产物本身可执行 (如 gcc -o %o): 让它同时充当解释器,
+             * argv[1] 仍是它自己, 满足运行期路径审计且 C 程序可忽略。 */
+            if (access(cc_out, X_OK) == 0) {
+                g_runtime_aliases[cc_ai].path = (char *)cc_out;
+                g_runtime_aliases[cc_ai].is_var = 0;
+                g_runtime_aliases[cc_ai].scope_func = NULL;
+            }
+        }
+    }
     if (!scr_is_var && !runtime_path_ok(s->u.run_block.script, 0))
         err_at(let_tok.line, let_tok.col, 1075,
                "脚本路径 '%s' 不存在 / 不可读 / 含危险字符", s->u.run_block.script);
@@ -2161,13 +2219,29 @@ static Stmt *parse_set_runtime(Token set_tok) {
     parse_runtime_path_arg(set_tok.line, set_tok.col, "set 的解释器路径",
                            &p_is_var, &p_lit, &p_var, &p_vt);
     expect(TOK_RPAREN);
+    const char *cc_tmpl = NULL;
+    if (peek_type() == TOK_ARROW_R) {
+        get_token();
+        expect(TOK_LPAREN);
+        Token c = get_token();
+        if (c.type != TOK_STRING)
+            lex_error("set 的编译命令模板得是个字符串, 里头用 %s 和 %o 占位");
+        cc_tmpl = arena_strdup(&g_arena, c.text);
+        expect(TOK_RPAREN);
+        if (!strstr(cc_tmpl, "%s") || !strstr(cc_tmpl, "%o"))
+            err_at(set_tok.line, set_tok.col, 1088,
+                   "编译命令模板得同时带 %%s (源码路径) 和 %%o (产物路径)");
+        if (!path_is_safe(cc_tmpl))
+            err_at(set_tok.line, set_tok.col, 1075,
+                   "编译命令模板含危险字符, 编译器小姐不敢替你执行");
+    }
     expect(TOK_DOT);
 
     Stmt *s = new_stmt(STMT_SET_RUNTIME);
     s->line = set_tok.line; s->col = set_tok.col;
     s->u.set_runtime.alias = arena_strdup(&g_arena, a.text);
     s->u.set_runtime.path = p_is_var ? NULL : arena_strdup(&g_arena, p_lit);
-    s->u.set_runtime.compile_cmd = NULL;  /* 编译期入口挂点, 后续可选能力 */
+    s->u.set_runtime.compile_cmd = cc_tmpl ? (char *)cc_tmpl : NULL;
     s->u.set_runtime.path_is_var = p_is_var;
     s->u.set_runtime.path_var = p_is_var ? (char*)p_var : NULL;
     s->u.set_runtime.path_var_type = p_vt;
@@ -2177,7 +2251,7 @@ static Stmt *parse_set_runtime(Token set_tok) {
     if (p_is_var && !g_parse_cur_func)
         err_at(set_tok.line, set_tok.col, 1078,
                "set 用 name(txt) 变量形式得写在可执行块里, 顶层只能写死路径字面量");
-    runtime_alias_add(s->u.set_runtime.alias, s->u.set_runtime.path,
+    runtime_alias_add(s->u.set_runtime.alias, s->u.set_runtime.path, cc_tmpl,
                       set_tok.line, set_tok.col, p_is_var, p_var, p_vt,
                       g_parse_cur_func);
     return s;
@@ -2392,6 +2466,20 @@ static Stmt *parse_statement(void) {
             if (u.type != TOK_STRING) lex_error("https_get/https_post 得给个 URL 字符串, 编译器小姐不知道往哪连");
             s->u.io.arg = arena_strdup(&g_arena, u.text);
             parse_io_chain(s, TOK_ARROW_L, 1);
+            /* https_* 禁止长链: 一次请求只回填一个 txt 变量 (直译后端原生完成)。
+             * 收紧后不再需要 C 回退里的 maz_str_dup 依次赋值那套。 */
+            {
+                int nvars = 0, bad = 0;
+                for (int i = 0; i < s->u.io.count; i++) {
+                    IOItem *it = &s->u.io.items[i];
+                    if (it->kind != OUT_VAR) { bad = 1; continue; }
+                    nvars++;
+                    if (it->ts.type != TYPE_TXT) bad = 1;
+                }
+                if (nvars != 1 || bad)
+                    err_at(s->line, s->col, 1087,
+                           "https_get/https_post 不支持长链, 只能 <== 一个 name(txt) 变量");
+            }
             return s;
         }
 

@@ -164,11 +164,11 @@ main {
               re.search(r'static int g_allow_runtime = 0;', csrc) is not None
               and '--allow-runtime' not in ci_text, '')
 
-        # ---- D05: 编译期入口挂点 ----
-        check('D05 编译期入口挂点 compile_cmd 存在且初始 NULL',
+        # ---- D05: 编译期编译挂点 (由 §9 之后的 compile_cmd 实现补全) ----
+        check('D05 编译期编译挂点 compile_cmd 已实现',
               'compile_cmd' in csrc
-              and re.search(r'compile_cmd\s*=\s*NULL', csrc) is not None
-              and '/* 编译期入口挂点' in csrc, '')
+              and 'runtime_compile_step' in csrc
+              and 'g_runtime_aliases[i].compile_cmd = compile_cmd' in csrc, '')
 
         # ---- A12: 块内块外同一套 I/O 项解析器 (结构断言) ----
         m = re.search(r'static Stmt \*parse_run_block\([^)]*\)\s*\{(.*?)\n\}',
@@ -208,9 +208,9 @@ main {
                          nw_body, re.S)
         rb_txt = (rb_m.group(0) if rb_m else '')
         check('E08 WASM 不新增 import',
-              '#define NW_IMPORTS 11' in natsrc
+              '#define NW_IMPORTS 13' in natsrc
               and 'wi_call' not in rb_txt and 'nw_import' not in rb_txt,
-              'NW_IMPORTS 11 仍在, run 分支无 wi_call')
+              'NW_IMPORTS 13 (含 https_get/post), run 分支无 wi_call')
 
         # ---- P1 验收: 各遍历层已登记新 StmtType ----
         reg = {

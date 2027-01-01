@@ -14,6 +14,7 @@ REGRESSION_SCRIPTS = [
     'test_foreign_elf', 'test_same_name_multitype', 'test_io_unified',
     'test_bugfix_regression', 'test_trust_me', 'test_no_suffix_magic',
     'test_kernel', 'compare_win_io', 'test_icon_assets',
+    'test_let_transform', 'test_buf_type', 'test_compile_cmd_https',
 ]
 
 
@@ -71,11 +72,12 @@ def main():
             'test_buf_type.py', 'test_let_transform.py',
             'test_kernel.py', 'run_kernel.py', 'run_wasm.js',
             'gen_icon_assets.py', 'test_icon_assets.py',
+            'test_compile_cmd_https.py',
         ]
-        check('F05g README tools/ 列表覆盖全部 18 个脚本',
+        check('F05g README tools/ 列表覆盖全部 19 个脚本',
               all(n in readme for n in expected_tools),
               '缺:' + ','.join(n for n in expected_tools if n not in readme))
-        check('F05h 11 套既有回归脚本都在',
+        check('F05h 15 套驱动回归脚本都在',
               all(os.path.exists(os.path.join(ROOT, 'tools', n + '.py'))
                   for n in REGRESSION_SCRIPTS), '')
 
@@ -90,8 +92,8 @@ def main():
         rb_m = re.search(r'case STMT_RUN_BLOCK:(.*?)break;|case STMT_RUN_BLOCK:(.*?)return 1;',
                          nw_body, re.S)
         rb = rb_m.group(0) if rb_m else ''
-        check('E08 NW_IMPORTS 仍 11 项且 run 分支无 wi_call',
-              '#define NW_IMPORTS 11' in native and 'wi_call' not in rb, '')
+        check('E08 NW_IMPORTS 13 项且 run 分支无 wi_call',
+              '#define NW_IMPORTS 13' in native and 'wi_call' not in rb, '')
 
         # ---------- F04 生成阶段错误收口 (动态夹具) ----------
         check('F04a 驱动有「代码生成阶段翻车」的 E1045 汇总行',
