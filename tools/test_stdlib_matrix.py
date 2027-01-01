@@ -298,6 +298,17 @@ def main():
               '/* 与 mh_str_find 同构' in nh
               and 'wi_get(&b, 0); REP(0x50); REP(0x72);' in nh
               and 'wi_get(&b, 2); REP(0x50); REP(0x72);' in nh)
+        # S11 附: WASM 比较 opcode 的注释口径 (s/u 别写含糊缩写)
+        cmpseg = nh[nh.index('case WH_STR_CMP:'):nh.index('case WH_STR_AT:')] \
+            if 'case WH_STR_CMP:' in nh and 'case WH_STR_AT:' in nh else ''
+        check('S17 WH_STR_CMP 比较 opcode 注释与实际符号性一致, 无含糊 "(u)" 缩写',
+              all(x in cmpseg for x in (
+                  '0x53 i64.lt_s', '0x55 i64.gt_s',
+                  '0x54 i64.lt_u', '0x56 i64.gt_u',
+                  '/* i64.lt_s: alen < blen */', '/* i64.gt_s: alen > blen */',
+                  '/* i64.lt_u: ca < cb */', '/* i64.gt_u: ca > cb */'))
+              and 'ca < cb (u)' not in cmpseg and 'ca > cb (u)' not in cmpseg,
+              's 版用于长度/计数, u 版用于 load8_u 字节值')
         w('sent.txt', SENTINEL)
         c = run([mazc, '--target', 'wasm32', 'sent.txt', '-o', 'sent.wasm'])
         secs = wasm_sections(open(os.path.join(tmp, 'sent.wasm'), 'rb').read()) \

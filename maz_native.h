@@ -3262,7 +3262,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
     }
     case WH_BOX_POP: /* param 0=box */
         nw_emit_body_begin(&b, 0, 0);
-        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 8); wi_i64c(&b, 0); REP(0x55); /* size > 0 */
+        wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 8); wi_i64c(&b, 0); REP(0x55); /* i64.gt_s: size > 0 */
         REP(0x04); REP(0x40);
             wi_get(&b, 0); wi_addr32(&b);
             wi_get(&b, 0); wi_addr32(&b); wi_i64load(&b, 8); wi_i64c(&b, 1); REP(0x7D);
@@ -3287,25 +3287,29 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
         wi_get(&b, 5);
         break;
     }
-    case WH_STR_CMP: { /* params 0=a 1=alen 2=b 3=blen; locals 4=n 5=i 6=ca 7=cb */
+    case WH_STR_CMP: { /* params 0=a 1=alen 2=b 3=blen; locals 4=n 5=i 6=ca 7=cb
+         * 比较 opcode 的符号性按操作数分两类, 别只看缩写猜:
+         *   长度/计数 (alen/blen/n/i, 非负 i64) → s 版: 0x53 i64.lt_s / 0x55 i64.gt_s
+         *   字节值 (ca/cb 由 i64.load8_u 得 0..255) → u 版: 0x54 i64.lt_u / 0x56 i64.gt_u
+         *   后者用 u 版更贴切 (s 版在 0..255 上等价), 注释一律写完整 opcode 名。 */
         nw_emit_body_begin(&b, 4, 0);
-        wi_get(&b, 1); wi_get(&b, 3); REP(0x53);
+        wi_get(&b, 1); wi_get(&b, 3); REP(0x53); /* i64.lt_s: alen < blen */
         REP(0x04); REP(0x7E); wi_get(&b, 1); REP(0x05); wi_get(&b, 3); REP(0x0B); wi_set(&b, 4);
         wi_i64c(&b, 0); wi_set(&b, 5);
         REP(0x02); REP(0x40); REP(0x03); REP(0x40);
             wi_get(&b, 5); wi_get(&b, 4); REP(0x59); wi_op(&b,0x0D); w_u32(&b,1);
             wi_get(&b, 0); wi_get(&b, 5); REP(0x7C); wi_addr32(&b); wi_u8load(&b, 0); wi_set(&b, 6);
             wi_get(&b, 2); wi_get(&b, 5); REP(0x7C); wi_addr32(&b); wi_u8load(&b, 0); wi_set(&b, 7);
-            wi_get(&b, 6); wi_get(&b, 7); REP(0x54); /* ca < cb (u) */
+            wi_get(&b, 6); wi_get(&b, 7); REP(0x54); /* i64.lt_u: ca < cb */
             REP(0x04); REP(0x40); wi_i64c(&b, -1); REP(0x0F); REP(0x0B); /* return -1 */
-            wi_get(&b, 6); wi_get(&b, 7); REP(0x56); /* ca > cb (u) */
+            wi_get(&b, 6); wi_get(&b, 7); REP(0x56); /* i64.gt_u: ca > cb */
             REP(0x04); REP(0x40); wi_i64c(&b, 1); REP(0x0F); REP(0x0B);  /* return 1 */
             wi_get(&b, 5); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 5);
             REP(0x0C); w_u32(&b, 0);
         REP(0x0B); REP(0x0B);
-        wi_get(&b, 1); wi_get(&b, 3); REP(0x53);
+        wi_get(&b, 1); wi_get(&b, 3); REP(0x53); /* i64.lt_s: alen < blen */
         REP(0x04); REP(0x7E); wi_i64c(&b, -1); REP(0x05);
-            wi_get(&b, 1); wi_get(&b, 3); REP(0x55);
+            wi_get(&b, 1); wi_get(&b, 3); REP(0x55); /* i64.gt_s: alen > blen */
             REP(0x04); REP(0x7E); wi_i64c(&b, 1); REP(0x05); wi_i64c(&b, 0); REP(0x0B);
         REP(0x0B);
         break;
