@@ -125,7 +125,7 @@
 | 外部运行时 spawn（ELF 裸 syscall / PE 15 项 IAT） | 原生支持；**WASM 不支持**（沙箱排除） | `test_foreign_elf.py` / `test_foreign_pe.py` |
 | 图标单源与派生一致性、`.rsrc` 接入 | 原生支持 | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / 内核语句 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
-| 代码规模分档（紧凑档 / 扩展档，5k 行级程序零依赖直译） | 原生支持 | `test_code_size_limit.py` |
+| 代码规模分档（紧凑档 / 扩展档，5k 行级程序零依赖直译） | 原生支持 | `test_code_size_limit.py` / `test_foreign_pe.py`（扩展档 spawn 全 IAT 桩动态执行） |
 | `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
 | CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
 
@@ -472,7 +472,7 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 
 ## 15. Win64 调用栈对齐
 
-PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`callee` 入口 `rsp ≡ 8 mod 16`）。函数体起始 `rsp ≡ 8`，故 `ng_call_pad` 在 **`push_depth` 为偶数**时补 8 字节、`ng_call_unpad` 用同一判据恢复。早期实现按奇数补，基准反了：桩里一用 `movaps`（真实 Windows 的 `WriteFile` 等 API 内部常见）就会崩。全 IAT 桩动态回归（`tools/test_foreign_pe.py`）覆盖了该路径，正常值往返与 `E1071`/`E1072`/`E1073`/`E1074` 诊断均真跑通过。
+PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`callee` 入口 `rsp ≡ 8 mod 16`）。函数体起始 `rsp ≡ 8`，故 `ng_call_pad` 在 **`push_depth` 为偶数**时补 8 字节、`ng_call_unpad` 用同一判据恢复。早期实现按奇数补，基准反了：桩里一用 `movaps`（真实 Windows 的 `WriteFile` 等 API 内部常见）就会崩。全 IAT 桩动态回归（`tools/test_foreign_pe.py`）覆盖了该路径，正常值往返与 `E1071`/`E1072`/`E1073`/`E1074` 诊断均真跑通过；S7 扩展档（3 节、入口在堆之后）由同一副桩动态加载并真跑 spawn 全链路，是 29 项 IAT REL32 patch 的动态验证，另配「撤销 patch 必崩」负向夹具。
 
 ---
 

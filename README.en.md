@@ -125,7 +125,7 @@ Key implementation files:
 | External runtime spawn (ELF raw syscalls / PE 15-entry IAT) | native; **unsupported on WASM** (sandbox exclusion) | `test_foreign_elf.py` / `test_foreign_pe.py` |
 | Icon single source / derivatives / `.rsrc` wiring | native | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / kernel statements | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
-| Code-size tiers (compact / extended, 5k-line programs via the direct back end) | native | `test_code_size_limit.py` |
+| Code-size tiers (compact / extended, 5k-line programs via the direct back end) | native | `test_code_size_limit.py` / `test_foreign_pe.py` (extended-tier spawn, full IAT stub dynamic run) |
 | `generic` generics, WASM kernel privileged instructions | **unsupported** (`E1016` / `E3010`) | `test_trust_me.py` / `test_kernel.py` |
 | CI suite list, explicit SKIP reporting, prebuilt smoke | native | `test_p6_release.py` / `test_doc_matrix.py` |
 

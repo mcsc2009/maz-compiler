@@ -11,6 +11,9 @@
   (4) 全 IAT 桩 (15 项 Win32 API 用 Linux 原语实现) 在 Linux 上**全程动态执行**
       PE 生成代码 + mh_foreign_exec: 正常值往返 / E1071 / E1072 / E1073 /
       E1074 / §9 运行期路径变量, 不再记 SKIP。无 wine 也能覆盖 spawn 全链路。
+      S7 扩展档 (代码搬到堆之后 RVA 0x2014000) 同样由本桩动态加载 3 个节并
+      真跑 spawn 全链路 —— 这是对 helper blob 内 29 项 IAT REL32 patch 的
+      动态验证, 不只是静态核对。
 """
 import os, re, sys, shutil, struct, subprocess, tempfile
 
@@ -27,8 +30,9 @@ IMP_NAMES = [
     'GetExitCodeProcess', 'TerminateProcess', 'GetTickCount',
 ]
 
-# 全 IAT 桩: 把 PE 的 .text/.data 原样 mmap 到 0x400000, 15 个 IAT 槽填成
-# ms_abi 桩 (用 pipe/fork/execv/ioctl/waitpid 等 Linux 原语模拟 Win32 API),
+# 全 IAT 桩: 按 PE 节头把每个节原样 mmap 到 0x400000 + RVA (S7 扩展档会多
+# 一个 .text2 节, span 由节头动态算出), 15 个 IAT 槽填成 ms_abi 桩
+# (用 pipe/fork/execv/ioctl/waitpid 等 Linux 原语模拟 Win32 API),
 # 然后从 PE 入口跳进去真跑。这样 PE 生成代码 + 内嵌 helper blob +
 # mh_foreign_exec 的 spawn 全链路都在 Linux 上动态验证, 无需 wine。
 SPAWN_HARNESS = r'''#define _GNU_SOURCE
@@ -194,25 +198,51 @@ static void segv(int s, siginfo_t *si, void *v) {
 int main(int argc, char **argv) {
     struct sigaction sa = {0};
     sa.sa_sigaction = segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, 0);
-    size_t span = 0x2414000ull - BASE;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { fprintf(stderr, "[spawn-stub] open pe fail\n"); return 2; }
+    uint32_t peh, ep_rva;
+    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
+    uint32_t coff = peh + 4;
+    uint16_t nsec, optsz;
+    fseek(f, coff + 2, SEEK_SET);  fread(&nsec, 2, 1, f);
+    fseek(f, coff + 16, SEEK_SET); fread(&optsz, 2, 1, f);
+    uint32_t opt = coff + 20, sh = opt + optsz;
+    fseek(f, opt + 16, SEEK_SET);  fread(&ep_rva, 4, 1, f);
+    /* S7: 节数可为 2 (紧凑档) 或 3 (扩展档 .text2); 逐节读头, span 由
+     * 最大 (RVA + max(VirtualSize, SizeOfRawData)) 动态算出, 覆盖堆之后的
+     * 代码段。扩展档入口 RVA >= 0x2014000, 也必须落在这个 mmap 区间内。 */
+    typedef struct { char nm[8]; uint32_t vsize, vaddr, rsize, roff; } SEC;
+    SEC secs[8];
+    if (nsec > 8) { fprintf(stderr, "[spawn-stub] too many sections\n"); return 2; }
+    uint64_t maxend = 0;
+    for (int i = 0; i < nsec; i++) {
+        unsigned char h[40];
+        fseek(f, sh + i * 40, SEEK_SET); fread(h, 1, 40, f);
+        memcpy(secs[i].nm, h, 8);
+        secs[i].vsize = *(uint32_t*)(h + 8);
+        secs[i].vaddr = *(uint32_t*)(h + 12);
+        secs[i].rsize = *(uint32_t*)(h + 16);
+        secs[i].roff  = *(uint32_t*)(h + 20);
+        uint64_t end = (uint64_t)secs[i].vaddr +
+                       (secs[i].vsize > secs[i].rsize ? secs[i].vsize : secs[i].rsize);
+        if (end > maxend) maxend = end;
+        fprintf(stderr, "[spawn-stub] sec %d %-8.8s va=0x%x vs=0x%x rs=0x%x off=0x%x\n",
+                i, secs[i].nm, secs[i].vaddr, secs[i].vsize, secs[i].rsize, secs[i].roff);
+    }
+    size_t span = (size_t)((maxend + 0xFFFull) & ~(uint64_t)0xFFF);
+    if (span < 0x2014000ull) span = 0x2014000ull; /* 至少覆盖 32MB 堆 BSS */
+    fprintf(stderr, "[spawn-stub] nsec=%d ep=0x%x span=0x%zx\n", nsec, ep_rva, span);
     void *m = mmap((void*)BASE, span, PROT_READ|PROT_WRITE|PROT_EXEC,
                    MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
     if (m != (void*)BASE) { fprintf(stderr, "[spawn-stub] mmap fail\n"); return 2; }
     g_stdin_fd = (argc > 2) ? (uint64_t)open(argv[2], O_RDONLY) : 0;
-    FILE *f = fopen(argv[1], "rb");
-    uint32_t peh, ep_rva;
-    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
-    fseek(f, peh + 24 + 16, SEEK_SET); fread(&ep_rva, 4, 1, f);
-    uint32_t sh = peh + 24 + 240;
-    uint32_t t_vsize, t_vaddr, t_rsize, t_roff, d_vsize, d_vaddr, d_rsize, d_roff;
-    fseek(f, sh + 8, SEEK_SET);
-    fread(&t_vsize,4,1,f); fread(&t_vaddr,4,1,f); fread(&t_rsize,4,1,f); fread(&t_roff,4,1,f);
-    fseek(f, sh + 40 + 8, SEEK_SET);
-    fread(&d_vsize,4,1,f); fread(&d_vaddr,4,1,f); fread(&d_rsize,4,1,f); fread(&d_roff,4,1,f);
-    fseek(f, t_roff, SEEK_SET);
-    fread((void*)(BASE + t_vaddr), 1, t_rsize, f);
-    fseek(f, d_roff, SEEK_SET);
-    fread((void*)(BASE + d_vaddr), 1, d_rsize < 0x10000 ? d_rsize : 0x10000, f);
+    for (int i = 0; i < nsec; i++) {
+        size_t nread = secs[i].rsize;
+        /* .data 的 VirtualSize 是 32MB BSS (零填充), 文件内只有 64KB 有效数据 */
+        if (secs[i].vaddr == 0x4000 && nread > 0x10000) nread = 0x10000;
+        fseek(f, secs[i].roff, SEEK_SET);
+        fread((void*)(BASE + secs[i].vaddr), 1, nread, f);
+    }
     fclose(f);
     volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;
     for (int i = 0; i < 15; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
@@ -483,6 +513,69 @@ int main(int argc, char **argv) {
         w('path.txt', '/usr/bin/python3\n')
 
         if hs.returncode == 0:
+            # ---- S7 扩展档: 代码超过紧凑档间距 (PE 0x2C00), 自动搬到堆之后,
+            #      用同一副全 IAT 桩动态加载 3 节并真跑 spawn 全链路。
+            #      成功往返即证明 helper blob 内 29 项 IAT REL32 patch 生效。 ----
+            big_lines = ['set Python <== ("/usr/bin/python3").',
+                         'main {', '  create a(int),b(long),c(double).']
+            big_lines += ['  a(int) <== %d.' % (i % 100) for i in range(1600)]
+            big_lines += ['''  let Python run ("std.py") {
+    in <== a(int) <== b(long) <== c(double).
+  }
+  out ==> a(int) ==> "," ==> b(long) ==> "," ==> c(double) ==> next.
+}''']
+            w('ext.txt', '\n'.join(big_lines) + '\n')
+            ce = run([mazc, '--allow-runtime', '--target', 'windows-x86_64',
+                      'ext.txt', '-o', 'ext.exe'])
+            ext_ok = False
+            if ce.returncode == 0 and os.path.exists(os.path.join(tmp, 'ext.exe')):
+                d = open(os.path.join(tmp, 'ext.exe'), 'rb').read()
+                lf, = struct.unpack_from('<I', d, 60)
+                coff = lf + 4
+                nsec, = struct.unpack_from('<H', d, coff + 2)
+                optsz, = struct.unpack_from('<H', d, coff + 16)
+                opt = coff + 20
+                ep, = struct.unpack_from('<I', d, opt + 16)
+                ext_ok = (nsec == 3 and ep >= 0x2014000)
+                check('S7 扩展档 PE 大程序: nsec=3 且入口在堆之后',
+                      ext_ok, 'nsec=%d ep=%s' % (nsec, hex(ep)))
+            else:
+                check('S7 扩展档 PE 大程序生成', False, ce.stderr.strip()[:200])
+            if ext_ok:
+                ee = spawn('ext.exe')
+                check('S7 扩展档 PE spawn 全程动态执行 (29 项 IAT REL32 patch 生效)',
+                      ee.returncode == 0 and ee.stdout == '7,8,3.5\n'
+                      and '[spawn-stub] exit=0' in ee.stderr
+                      and 'SEGV' not in ee.stderr
+                      and '[spawn-stub] nsec=3' in ee.stderr,
+                      'out=%r err=%r' % (ee.stdout.strip()[:120], ee.stderr.strip()[-260:]))
+
+                # 负向夹具: 把 .text2 内 29 个 IAT REL32 改回紧凑档按 0x1400
+                # 静态算好的值 (即"忘 patch"), 桩必须崩/错。证明上面的成功
+                # 不是空转: 它真的在动态验证 S7 的重定位修正。
+                win_h = open(os.path.join(ROOT, 'maz_native_helpers_win.h'),
+                             encoding='utf-8').read()
+                poffs = [int(x) for x in re.findall(r'\d+', re.search(
+                    r'maz_helper_win_iat_patch_offs\[MAZ_HELPER_WIN_IAT_PATCH_COUNT\] = \{(.*?)\};',
+                    win_h, re.S).group(1))]
+                pidx = [int(x) for x in re.findall(r'\d+', re.search(
+                    r'maz_helper_win_iat_patch_idx\[MAZ_HELPER_WIN_IAT_PATCH_COUNT\] = \{(.*?)\};',
+                    win_h, re.S).group(1))]
+                t2_off, = struct.unpack_from('<I', d, opt + optsz + 2 * 40 + 20)
+                bad = bytearray(d)
+                for p, idx in zip(poffs, pidx):
+                    tgt = 0x400000 + 0x1280 + idx * 8
+                    rel_bad = tgt - (0x401400 + p + 4)
+                    struct.pack_into('<i', bad, t2_off + p, rel_bad)
+                w('ext_bad.exe', '')  # 占位, 用二进制写覆盖
+                open(os.path.join(tmp, 'ext_bad.exe'), 'wb').write(bad)
+                eb = spawn('ext_bad.exe')
+                check('S7 负向夹具: 撤销 29 项 IAT patch 后动态执行必崩/错',
+                      'SEGV' in eb.stderr or eb.returncode != 0
+                      or eb.stdout != '7,8,3.5\n',
+                      'rc=%d out=%r err=%r' % (eb.returncode, eb.stdout.strip()[:80],
+                                               eb.stderr.strip()[-160:]))
+
             # 正常值往返 (目标样例, 已有 native.exe)
             e = spawn('native.exe')
             check('P3a PE spawn 值往返 7,8,3.5 (入口到 ExitProcess 全程)',
