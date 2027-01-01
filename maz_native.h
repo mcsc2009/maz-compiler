@@ -28,6 +28,21 @@
 #if !defined(_WIN32)
 #  include <sys/stat.h>
 #endif
+
+/* ========== M1S1: 三类诊断之「内部编译器错误」 ==========
+ * 用户代码错误由 mazc.c 的语义分析 pass 在前置阶段报出 (E1042/E1043/E1090-1092);
+ * 「后端不支持」是 E2001; 走到这里的只能是编译器自身断言被击穿 (E1099)。
+ * 统一带 [行:列] + 断言位置 + 最小复现提示, 不再输出裸的「内部错误」字样,
+ * 也不被上层当成"可回退 C 的不支持构造"。 */
+static int g_sem_diag_line = 1, g_sem_diag_col = 1;
+#define MAZ_SEM_BUG(err, errsz, ...) do { \
+    int _k = snprintf(err, errsz, "[E1099][%d:%d]: 内部编译器错误 (断言 maz_native.h:%d: ", \
+                      g_sem_diag_line, g_sem_diag_col, __LINE__); \
+    int _n = (_k > 0 && _k < (int)(errsz)) ? snprintf(err + _k, errsz - (size_t)_k, __VA_ARGS__) : 0; \
+    if (_k > 0 && _n > 0 && _k + _n < (int)(errsz)) \
+        snprintf(err + _k + _n, errsz - (size_t)(_k + _n), \
+                 "), 这不是用户代码错误, 请附最小复现提交 issue"); \
+} while (0)
 #include "maz_native_helpers.h"
 #include "maz_native_helpers_win.h"
 
@@ -872,6 +887,8 @@ static int nc_check_stmt_inner(NC *c, Stmt *s, char *err, int errsz);
 /* wrapper: 逐条语句包装, 失败时补上该语句的 [E2001][行:列] 前缀 */
 static int nc_check_stmt(NC *c, Stmt *s, char *err, int errsz) {
     for (Stmt *p = s; p; p = p->next) {
+        g_sem_diag_line = p->line > 0 ? p->line : 1;
+        g_sem_diag_col  = p->col  > 0 ? p->col  : 1;
         char one[512];
         one[0] = 0;
         if (nc_check_stmt_inner(c, p, one, sizeof(one))) {
@@ -1065,7 +1082,7 @@ static int ng_str_expr(NC *c, Expr *e, char *err, int errsz) {
     }
     case EXPR_IDENT: {
         int idx = nl_find_ident(c, e);
-        if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (作用域检查竟然放水了, 内部错误)", e->u.ident.name); return 1; }
+        if (idx < 0) { MAZ_SEM_BUG(err, errsz, "EXPR_IDENT 查槽落空: %s", e->u.ident.name); return 1; }
         x_mov_r64_rm64(c, X_RAX, X_RBP, c->locals[idx].off);
         x_mov_r64_rm64(c, X_RDX, X_RBP, c->locals[idx].off - 8);
         return 0;
@@ -1135,7 +1152,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     case EXPR_IDENT: {
         int idx = nl_find_ident(c, e);
-        if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (作用域检查竟然放水了, 内部错误)", e->u.ident.name); return 1; }
+        if (idx < 0) { MAZ_SEM_BUG(err, errsz, "EXPR_IDENT 查槽落空: %s", e->u.ident.name); return 1; }
         nc_load_typed(c, c->locals[idx].off, c->locals[idx].type);
         return 0;
     }
@@ -1415,7 +1432,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         int fi = -1;
         for (int i = 0; i < c->nfuncs; i++)
             if (strcmp(c->funcs[i].name, e->u.call.name) == 0) { fi = i; break; }
-        if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
+        if (fi < 0) { MAZ_SEM_BUG(err, errsz, "EXPR_CALL 查函数落空: %s", e->u.call.name); return 1; }
         Stmt *fs = c->funcs[fi].stmt;
         int nslots = c->funcs[fi].narg_slots;
         if (c->is_pe && nslots > 4) { snprintf(err, errsz, "Windows ABI 的传参窗口只有 4 个座位, 客满了 → 走 C 模式 (备选)"); return 1; }
@@ -1449,7 +1466,7 @@ static int ng_expr(NC *c, Expr *e, char *err, int errsz) {
         return 0;
     }
     default:
-        snprintf(err, errsz, "这个表达式溜过了安检 (内部错误)");
+        MAZ_SEM_BUG(err, errsz, "ng_expr 未覆盖的表达式类型");
         return 1;
     }
 }
@@ -1744,6 +1761,8 @@ static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
 
 static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
     for (; s; s = s->next) {
+        g_sem_diag_line = s->line > 0 ? s->line : 1;
+        g_sem_diag_col  = s->col  > 0 ? s->col  : 1;
         if (!s) break;
         switch (s->type) {
         case STMT_CREATE:
@@ -2244,7 +2263,7 @@ static int ng_stmt(NC *c, Stmt *s, char *err, int errsz) {
             if (ng_foreign_run(c, s, err, errsz)) return 1;
             break;
         default:
-            snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
+            MAZ_SEM_BUG(err, errsz, "语句生成 switch 未覆盖的语句类型");
             return 1;
         }
     }
@@ -3448,7 +3467,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
     case EXPR_INDEX: {
         VarType bt = e->u.index.base->value_type;
         if (bt == TYPE_BUF) {
-            if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+            if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM buf 构造未进入 frame_mode"); return 1; }
             Expr *base = e->u.index.base;
             if (base->type != EXPR_IDENT) { snprintf(err, errsz, "buf 下标只支持直接变量引用"); return 1; }
             int bi = nw_find_ex(w, base->u.ident.name, nw_ident_type(base));
@@ -3489,7 +3508,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         return 0;
     }
     case EXPR_FIELD: {
-        if (!w->frame_mode) { snprintf(err, errsz, "WASM 结构体需要内存帧 (内部错误)"); return 1; }
+        if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM struct 构造未进入 frame_mode"); return 1; }
         if (e->u.field.base->type != EXPR_IDENT) {
             snprintf(err, errsz, "字段访问只支持 p.x 形式 (编译器小姐还没学会套娃)");
             return 1;
@@ -3504,7 +3523,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         return 0;
     }
     case EXPR_ADDRESSOF: {
-        if (!w->frame_mode) { snprintf(err, errsz, "WASM 指针需要内存帧 (内部错误)"); return 1; }
+        if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM pointer 构造未进入 frame_mode"); return 1; }
         int idx = -1;
         for (int i = 0; i < w->nlocals; i++)
             if (strcmp(w->locals[i].name, e->u.addr.name) == 0) { idx = i; break; }
@@ -3668,7 +3687,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             return 0;
         }
         int fi = nw_find_func(w, e->u.call.name);
-        if (fi < 0) { snprintf(err, errsz, "函数 '%s' 未登记 (内部错误)", e->u.call.name); return 1; }
+        if (fi < 0) { MAZ_SEM_BUG(err, errsz, "EXPR_CALL 查函数落空: %s", e->u.call.name); return 1; }
         Stmt *fs = w->funcs[fi].stmt;
         for (int i = 0; i < e->u.call.argc; i++) {
             VarType pt = (i < fs->u.func.param_count) ? fs->u.func.params[i].ts.type : TYPE_UNKNOWN;
@@ -3710,7 +3729,7 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
     } else {
         /* buf 整体输出: 扫描到 NUL 或容量, print_str(base+off, len) */
         if (ex && ex->value_type == TYPE_BUF) {
-            if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+            if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM buf 构造未进入 frame_mode"); return 1; }
             if (ex->type != EXPR_IDENT) { snprintf(err, errsz, "buf 整体输出只支持直接变量引用"); return 1; }
             int bi = nw_find_ex(w, ex->u.ident.name, nw_ident_type(ex));
             if (bi < 0 || w->locals[bi].type != TYPE_BUF) { snprintf(err, errsz, "buf 变量未登记"); return 1; }
@@ -3757,6 +3776,8 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
 
 static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
     for (; s; s = s->next) {
+        g_sem_diag_line = s->line > 0 ? s->line : 1;
+        g_sem_diag_col  = s->col  > 0 ? s->col  : 1;
         if (!s) break;
         switch (s->type) {
         case STMT_CREATE:
@@ -3767,7 +3788,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                     : nw_local(w, s->u.create.vars[i].name, vt);
                 if (idx < 0) { snprintf(err, errsz, "局部变量塞太多了, 栈帧表示已经爆仓"); return 1; }
                 if (vt == TYPE_BUF) {
-                    if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+                    if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM buf 构造未进入 frame_mode"); return 1; }
                     int nsl = (w->locals[idx].buf_len + 7) / 8;
                     for (int k = 0; k < nsl; k++) {
                         wi_i64c(&w->w, 0);
@@ -3845,7 +3866,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 if (strcmp(w->locals[i].name, s->u.index_assign.name) == 0) { idx = i; break; }
             if (idx < 0) { snprintf(err, errsz, "变量 '%s' 未登记 (索引赋值找不到人)", s->u.index_assign.name); return 1; }
             if (w->locals[idx].type == TYPE_BUF) {
-                if (!w->frame_mode) { snprintf(err, errsz, "WASM buf 需要内存帧 (内部错误)"); return 1; }
+                if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM buf 构造未进入 frame_mode"); return 1; }
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
                 nw_buf_store8(w, (uint32_t)w->locals[idx].idx);
@@ -4016,7 +4037,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             break;
         }
         case STMT_FIELD_ASSIGN: {
-            if (!w->frame_mode) { snprintf(err, errsz, "WASM 结构体需要内存帧 (内部错误)"); return 1; }
+            if (!w->frame_mode) { MAZ_SEM_BUG(err, errsz, "WASM struct 构造未进入 frame_mode"); return 1; }
             uint32_t foff; VarType fty;
             if (nw_field_offset(w, s->u.field_assign.base, s->u.field_assign.field, &foff, &fty) < 0) {
                 snprintf(err, errsz, "结构体里找不到字段 '%s'", s->u.field_assign.field); return 1;
@@ -4138,7 +4159,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             snprintf(err, errsz, "外部运行时编排要 spawn 进程, WASM 沙箱装不下 (不在讨论范围内)");
             return 1;
         default:
-            snprintf(err, errsz, "这条语句绕过了安检 (内部错误)");
+            MAZ_SEM_BUG(err, errsz, "语句生成 switch 未覆盖的语句类型");
             return 1;
         }
     }

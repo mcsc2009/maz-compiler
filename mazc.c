@@ -4112,6 +4112,81 @@ static int scope_is_cpu_builtin(const char *n) {
 static FuncTable g_ft; /* 作用域检查用函数表 (collect_functions 填充) */
 static void collect_functions(Stmt *prog, FuncTable *ft);
 
+
+/* ========== M1S1: 后端无关的语义分析 pass 基础设施 ==========
+ * 三类诊断:K 用户代码错误 (E1042/E1043/E1090-E1092)、
+ *          I 内部编译器错误 (E1099, 由 maz_native.h 断言点发射)、
+ *          B 后端不支持 (E2001, 只允许"合法但直译后端尚未实现的构造")。
+ * 语义错误一律在生成任何产物之前经 err_at 报出, 不触发 C 回退。 */
+static const char *maz_type_name(VarType t) {
+    switch (t) {
+    case TYPE_INT: return "int";
+    case TYPE_LONG_LONG: return "long long";
+    case TYPE_DOUBLE: return "double";
+    case TYPE_CHAR: return "char";
+    case TYPE_TXT: return "txt";
+    case TYPE_BUF: return "buf(N)";
+    case TYPE_BOX: return "box";
+    case TYPE_POINTER: return "指针";
+    case TYPE_STRUCT: return "struct";
+    case TYPE_U8: return "u8";  case TYPE_U16: return "u16";
+    case TYPE_U32: return "u32"; case TYPE_U64: return "u64";
+    case TYPE_S8: return "s8";  case TYPE_S16: return "s16";
+    case TYPE_S32: return "s32"; case TYPE_S64: return "s64";
+    default: return "未知类型";
+    }
+}
+
+/* 赋值兼容: 数值组之间隐式转换; 字符串组 (txt/buf) 互通; 其余要求同类。
+ * TYPE_UNKNOWN 一律视为 int (与 infer_stmt 的归一化一致)。 */
+static int sem_is_num(VarType t) {
+    return t == TYPE_INT || t == TYPE_LONG_LONG || t == TYPE_DOUBLE || t == TYPE_CHAR
+        || t == TYPE_U8 || t == TYPE_U16 || t == TYPE_U32 || t == TYPE_U64
+        || t == TYPE_S8 || t == TYPE_S16 || t == TYPE_S32 || t == TYPE_S64;
+}
+static int sem_is_str(VarType t) { return t == TYPE_TXT || t == TYPE_BUF; }
+static VarType sem_norm(VarType t) { return (t == TYPE_UNKNOWN || t == 0) ? TYPE_INT : t; }
+static int sem_assignable(VarType want, VarType got) {
+    want = sem_norm(want); got = sem_norm(got);
+    if (want == got) return 1;
+    if (sem_is_num(want) && sem_is_num(got)) return 1;
+    if (sem_is_str(want) && sem_is_str(got)) return 1;
+    return 0;
+}
+
+/* 声明表: (name, type) 复合键, 跨语句可见; 同名多类型声明合法 (P5 目标样例)。 */
+typedef struct { const char *name; VarType type; } SemDecl;
+#define SEM_MAX_DECLS (SCOPE_MAX_VARS * 2)
+static SemDecl g_sem_decls[SEM_MAX_DECLS];
+static int g_sem_ndecls;
+static void sem_decl_reset(void) { g_sem_ndecls = 0; }
+static int sem_decl_find(const char *nm, VarType t) {
+    for (int i = 0; i < g_sem_ndecls; i++)
+        if (strcmp(g_sem_decls[i].name, nm) == 0 && g_sem_decls[i].type == sem_norm(t)) return i;
+    return -1;
+}
+static int sem_decl_find_name(const char *nm) {
+    for (int i = 0; i < g_sem_ndecls; i++)
+        if (strcmp(g_sem_decls[i].name, nm) == 0) return i;
+    return -1;
+}
+static void sem_decl_add(const char *nm, VarType t) {
+    if (g_sem_ndecls < SEM_MAX_DECLS) {
+        g_sem_decls[g_sem_ndecls].name = nm;
+        g_sem_decls[g_sem_ndecls].type = sem_norm(t);
+        g_sem_ndecls++;
+    }
+}
+/* 无类型后缀的赋值: 优先选与右值兼容的那个同名声明 */
+static VarType sem_decl_pick(const char *nm, VarType got) {
+    int first = sem_decl_find_name(nm);
+    if (first < 0) return TYPE_UNKNOWN;
+    for (int i = first; i < g_sem_ndecls; i++)
+        if (strcmp(g_sem_decls[i].name, nm) == 0 && sem_assignable(g_sem_decls[i].type, got))
+            return g_sem_decls[i].type;
+    return g_sem_decls[first].type;
+}
+
 static void scope_check_expr(Expr *e, char **vars, int *nvars);
 static void scope_check_body(Stmt *body, char **vars, int *nvars);
 
@@ -4167,26 +4242,52 @@ static void scope_check_body(Stmt *body, char **vars, int *nvars) {
              * vars 只按名字查存在性, 所以同名只登记一次即可。 */
             for (int i = 0; i < s->u.create.count; i++) {
                 const char *nm = s->u.create.vars[i].name;
-                VarType tp = s->u.create.vars[i].ts.type;
+                VarType tp = sem_norm(s->u.create.vars[i].ts.type);
+                /* 同一条 create 列表 + 跨语句, 统一按 (name,type) 复合键查重 */
                 int dup = 0;
                 for (int j = 0; j < i; j++)
                     if (strcmp(s->u.create.vars[j].name, nm) == 0 &&
-                        s->u.create.vars[j].ts.type == tp) { dup = 1; break; }
+                        sem_norm(s->u.create.vars[j].ts.type) == tp) { dup = 1; break; }
+                if (!dup && sem_decl_find(nm, tp) >= 0) dup = 1;
                 if (dup) {
                     err_at(s->line, s->col, 1043,
-                        "变量 '%s' 已经登记在案, 重复建档编译器小姐会脸盲的", nm);
+                        "变量 '%s(%s)' 已经登记在案, 重复建档编译器小姐会脸盲的",
+                        nm, maz_type_name(tp));
                     continue;
                 }
+                sem_decl_add(nm, tp);
                 int seen = 0;
                 for (int j = 0; j < *nvars; j++)
                     if (strcmp(vars[j], nm) == 0) { seen = 1; break; }
                 if (!seen && *nvars < SCOPE_MAX_VARS) vars[(*nvars)++] = (char *)nm;
             }
             break;
-        case STMT_ASSIGN:
+        case STMT_ASSIGN: {
+            /* 赋值左值必须先 create; 类型不兼容给 E1090 + 期望/实际类型,
+             * 绝不让"内部错误"文案露面, 更不触发 C 回退。 */
+            const char *nm = s->u.assign.name;
+            VarType at = s->u.assign.explicit_type.type;
+            VarType got = s->u.assign.value ? s->u.assign.value->value_type : TYPE_INT;
+            got = sem_norm(got);
+            int found = (at == TYPE_UNKNOWN) ? sem_decl_find_name(nm) : sem_decl_find(nm, at);
+            if (found < 0) {
+                err_at(s->line, s->col, 1042,
+                    "变量 '%s' 查无此人, 赋值左值得先 create 登记", nm);
+            } else {
+                VarType want = (at == TYPE_UNKNOWN) ? sem_decl_pick(nm, got) : sem_norm(at);
+                if (s->u.assign.value->coerce_type == TYPE_UNKNOWN && !sem_assignable(want, got))
+                    err_at(s->line, s->col, 1090,
+                        "类型不匹配: '%s' 期望 %s, 实际 %s", nm,
+                        maz_type_name(want), maz_type_name(got));
+                if (want == TYPE_UNKNOWN) want = TYPE_INT;
+            }
             scope_check_expr(s->u.assign.value, vars, nvars);
             break;
+        }
         case STMT_INDEX_ASSIGN:
+            if (sem_decl_find_name(s->u.index_assign.name) < 0)
+                err_at(s->line, s->col, 1042,
+                    "变量 '%s' 查无此人, 下标赋值找不着容器", s->u.index_assign.name);
             scope_check_expr(s->u.index_assign.index, vars, nvars);
             scope_check_expr(s->u.index_assign.value, vars, nvars);
             break;
@@ -4254,12 +4355,14 @@ static int scope_check_program(Stmt *prog) {
     collect_functions(prog, &g_ft);
     for (Stmt *s = prog; s; s = s->next) {
         if (s->type == STMT_FUNCTION) {
-            nvars = 0;
-            for (int i = 0; i < s->u.func.param_count && i < SCOPE_MAX_VARS; i++)
+            nvars = 0; sem_decl_reset();
+            for (int i = 0; i < s->u.func.param_count && i < SCOPE_MAX_VARS; i++) {
                 vars[nvars++] = s->u.func.params[i].name;
+                sem_decl_add(s->u.func.params[i].name, s->u.func.params[i].ts.type);
+            }
             scope_check_body(s->u.func.body, vars, &nvars);
         } else if (s->type == STMT_MAIN) {
-            nvars = 0;
+            nvars = 0; sem_decl_reset();
             scope_check_body(s->u.mainn.body, vars, &nvars);
         }
     }
@@ -4387,6 +4490,10 @@ static VarType infer_expr(Expr *e, Scope *sc, FuncTable *ft) {
             for (int i = 0; i < e->u.call.argc; i++)
                 infer_expr(e->u.call.args[i], sc, ft);
         }
+        if (!g_maz_trust_programmer && f->defined && e->u.call.argc != f->param_count)
+            err_at(e->line, e->col, 1091,
+                "函数 '%s' 实参个数不对: 期望 %d 个, 实际 %d 个",
+                e->u.call.name, f->param_count, e->u.call.argc);
         e->value_type = f->ret_type;
         break;
     }
@@ -4565,6 +4672,10 @@ static void infer_stmt(Stmt *s, Scope *sc, FuncTable *ft) {
                 /* 目标类型只作生成层提示, 不改 value_type (P5 复合键) */
                 s->u.field_assign.value->coerce_type = vt;
             } else {
+                if (!g_maz_trust_programmer)
+                    err_at(s->line, s->col, 1092,
+                        "结构体 '%s' 没有字段 '%s'", v->struct_name,
+                        s->u.field_assign.field ? s->u.field_assign.field : "?");
                 infer_expr(s->u.field_assign.value, sc, ft);
             }
         } else {
@@ -4752,6 +4863,18 @@ static void infer_program(Stmt *prog, FuncTable *ft) {
     Scope *global_sc = scope_new(NULL);
     for (Stmt *s = prog; s; s = s->next)
         infer_stmt(s, global_sc, ft);
+}
+
+/* M1S1: 独立、完整、后端无关的语义分析 pass。
+ * 顺序固定: 类型推断 (填 AST 的 value_type/ptr_base) → 作用域/声明/左值/类型兼容。
+ * 所有编译入口 (直译 / C / IR / OBJ / GUI) 都走这里, 语义错误在生成产物之前
+ * 以固定 E 码 + [行:列] 报出并置 g_error_count, 因此 --force-c 也绕不过去,
+ * 且 compile_c_mode 的"真报错不回退"分支会挡住自动回退。 */
+static int semantic_check_program(Stmt *prog) {
+    infer_program(prog, &g_ft);        /* 幂等: 后端重复调用不改变 AST 语义 */
+    if (g_error_count > 0) return 1;
+    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) return 1;
+    return (g_error_count > 0) ? 1 : 0;
 }
 
 
@@ -9278,15 +9401,9 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
         free(src);
         return 1;
     }
-    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
-        free(src);
-        return 1;
-    }
-    /* 直译后端依赖 AST 上的 value_type / ptr_base 做浮点与指针分派 */
-    infer_program(prog, &g_ft);
-    if (g_error_count > 0) {
-        fprintf(stderr, "编译器小姐[E1045]: 类型/语义检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
+    /* M1S1: 语义分析 pass (后端无关, 生成前统一执行) */
+    if (semantic_check_program(prog) != 0) {
+        fprintf(stderr, "编译器小姐[E1045]: 语义检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
     }
@@ -9349,7 +9466,7 @@ static int compile_c_mode(const char *input, const char *output, int debug, int 
     struct_collect(prog);
 
     /* 生成 C 代码 */
-    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
+    if (semantic_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
@@ -9476,7 +9593,7 @@ static int compile_c_to_object(const char *input, const char *obj_path,
     g_atomic_sem_checked = 0;
     Stmt *prog = parse_program();
     struct_collect(prog);
-    if (g_error_count > 0 || (!g_maz_trust_programmer && scope_check_program(prog) != 0)) {
+    if (g_error_count > 0 || semantic_check_program(prog) != 0) {
         free(src);
         return 1;
     }
@@ -9539,7 +9656,7 @@ static int compile_file(const char *input, const char *output, int emit_ir, int 
         free(src);
         return 1;
     }
-    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
+    if (semantic_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         return 1;
@@ -10092,7 +10209,7 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     Stmt *prog = parse_program();
     struct_collect(prog);
 
-    if (!g_maz_trust_programmer && scope_check_program(prog) != 0) {
+    if (semantic_check_program(prog) != 0) {
         fprintf(stderr, "编译器小姐[E1045]: 作用域检查翻车 (%d 个错误), 详见上面的案发现场\n", g_error_count);
         free(src);
         gui_capture_stop();
