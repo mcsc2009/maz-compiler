@@ -152,8 +152,8 @@ def main():
                   all(('tools/' + n + '.py') in names for n in
                       ('test_foreign_pe', 'test_foreign_elf', 'test_same_name_multitype')), '')
             cli = zget('maz-cli-linux.zip', 'mazc')
-            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.0.4',
-                  cli[:4] == b'\x7fELF' and b'v1.0.4' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
+            check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.1.0',
+                  cli[:4] == b'\x7fELF' and b'v1.1.0' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
             # CLI 包的 mazc 必须是当前 mazc.c 编出的版本, 防止发布包悄悄降级
             fresh = os.path.join(tmp, 'mazc_fresh')
             cr = run([HOST_CC, '-o', fresh, os.path.join(ROOT, 'mazc.c'),
@@ -163,8 +163,8 @@ def main():
                   and cli == open(fresh, 'rb').read(),
                   cr.stderr[-160:] if cr.returncode else '')
             notes = os.path.join(assets, 'release_notes.md')
-            check('P6g release_notes.md 已更新为 v1.0.4',
-                  os.path.exists(notes) and 'v1.0.4' in open(notes, encoding='utf-8').read(), '')
+            check('P6g release_notes.md 已更新为 v1.1.0',
+                  os.path.exists(notes) and 'v1.1.0' in open(notes, encoding='utf-8').read(), '')
             # ---------- 图标素材在发布包内 ----------
             icon_files = ('assets/maz-icon.svg', 'assets/maz-icon-light.svg',
                           'assets/maz.ico', 'assets/maz-icon.rc',

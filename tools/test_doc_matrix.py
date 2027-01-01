@@ -89,10 +89,10 @@ def main():
                'c4e9f12', '621973c', 'b437e37')
     check('D01 版本历史中英双文补齐 M1 七个提交',
           all(c in rz for c in commits) and all(c in re_ for c in commits))
-    check('D02 状态口径段存在且 v1.0.4 仍是最新 GitHub Release',
-          '主线提交即视为已发布' in rz and 'v1.0.4 仍是最新' in rz
+    check('D02 状态口径段存在且 v1.1.0 是最新 GitHub Release',
+          '主线提交即视为已发布' in rz and 'v1.1.0 是最新' in rz
           and 'a mainline commit is considered released' in re_
-          and 'v1.0.4 is still the latest GitHub Release' in re_)
+          and 'v1.1.0 is the latest GitHub Release' in re_)
     check('D03 不出现「未发布 / unreleased / not yet released」字样',
           not re.search(r'未发布|unreleased|not yet released', '\n'.join([rz, re_, lz, le])))
     check('D04 不编造不存在的 v1.1.0 / v2.0.0 Release',

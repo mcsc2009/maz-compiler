@@ -145,7 +145,7 @@ def main():
               all(('E%s' % c) in rl.stdout for c in ('1090', '1091', '1092', '1099', '2001'))
               and 'docs/DIAGNOSTICS.md#e1090' in rl.stdout, '')
         check('D03 --version 输出版本号',
-              run([mazc, '--version']).stdout.strip() == 'mazc 1.1.0-dev', '')
+              run([mazc, '--version']).stdout.strip() == 'mazc 1.1.0', '')
         h = run([mazc, '--help']).stderr
         check('D04 --help 完整覆盖新选项与格式说明',
               all(x in h for x in ('--error-format', '--version',

@@ -4,7 +4,7 @@
 
 This project is **cross-platform**: on Windows you can build the graphical IDE `mazc_gui.exe` with **g++ (MinGW-w64) only** — no clang / CMake / vcpkg. GLFW and Dear ImGui sources are vendored under `deps/`, so no network access is needed. **Linux is the primary platform**; Windows is a secondary compatibility target.
 
-> Written against the current mainline source. **v1.0.4** is the latest GitHub Release; `buf(N)`, `let` transforms, the bilingual docs and icon integration are merged into `master` and shipped with the source; the M1 "trustworthy" baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) is merged into mainline and shipped with the source.
+> Written against the current mainline source. **v1.1.0** is the latest GitHub Release (the M1 "trustworthy" edition); `buf(N)`, `let` transforms, bilingual docs, icon integration and the M1 baseline (S1–S4) are merged into `master` and shipped with this release.
 
 ## Contents
 

@@ -11,7 +11,7 @@
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current mainline source. **v1.0.4** is the latest GitHub Release; the `buf(N)` type, `let` variable transforms, the bilingual docs and icon integration are all merged into `master` and shipped with the source; the M1 "trustworthy" baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) is merged into mainline and shipped with the source. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **v1.1.0** is the latest GitHub Release (the M1 "trustworthy" edition); the `buf(N)` type, `let` variable transforms, bilingual docs, icon integration and the M1 baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) are all merged into `master` and shipped with this release. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -525,6 +525,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.2 | `42a4e47` | P0.5 unified I/O, P1 front end, P2 runtime core, P3 PE IAT extension, P4 ELF syscalls, P5 same-name multi-type, P6 docs/regression/release |
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
 | v1.0.4 | `master` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
+| **v1.1.0** | `master` | M1 "trustworthy": independent semantic pass, stable diagnostics contract, exact `--target` dispatch with header verification, CI + prebuilt smoke, bilingual docs three-state matrix, 20-suite regression review |
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
@@ -536,7 +537,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
 | **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
 
-**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.0.4 is still the latest GitHub Release.** Pushing the M1 commits and the next Release assets happen at a milestone; the docs do not invent a Release that does not exist yet.
+**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (the M1 "trustworthy" edition with three archives and both rebuilt GUIs). The docs do not invent a Release that does not exist yet.
 
 
 ---
