@@ -5,7 +5,7 @@
 自包含: 临时目录内编译 mazc, 生成直译 ELF/PE 后真跑。
 
 PE 侧没有 wine, 但可以用 **IAT 桩** 在 Linux 上原样执行 PE 直译机器码:
-把 .text/.data 原样 mmap 到固定地址, 把 15 个 IAT 槽填成 ms_abi 桩
+把 PE 各节原样 mmap 到固定地址, 把 17 个 IAT 槽填成 ms_abi 桩
 (GetStdHandle/WriteFile/ExitProcess), 再从 PE 头的入口 RVA 跳进去。
 这比静态反汇编证据强: 直接验证 create a(int),a(long),a(double). 三个
 同名不同类型在 PE 生成代码里各占独立栈槽且值互不覆盖。
@@ -96,9 +96,9 @@ int main(int argc, char **argv) {
         fread((void*)(BASE + secs[i].vaddr), 1, nread, f);
     }
     fclose(f);
-    /* IAT 15 槽 @ 0x401280; 只桩输出三件套, 其余返回 0 */
-    volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;
-    for (int i = 0; i < 15; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
+    /* IAT 17 槽 @ 0x401300; 只桩输出三件套, 其余返回 0 */
+    volatile uint64_t *iat = (volatile uint64_t *)0x401300ull;
+    for (int i = 0; i < 17; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
     iat[0] = (uint64_t)(uintptr_t)&stub_GetStdHandle;
     iat[1] = (uint64_t)(uintptr_t)&stub_WriteFile;
     iat[2] = (uint64_t)(uintptr_t)&stub_ExitProcess;
@@ -460,6 +460,7 @@ main {
         hobj, hhdr = os.path.join(tmp, 'h.o'), os.path.join(tmp, 'h.h')
         g1 = run([HOST_CC, '-c', '-O2', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
                   '-mno-red-zone', '-ffunction-sections', '-fdata-sections',
+                  '-fno-reorder-blocks-and-partition',
                   os.path.join(ROOT, 'maz_native_helpers.c'), '-o', hobj])
         if g1.returncode == 0:
             g1 = run([PY, os.path.join(ROOT, 'gen_helpers.py'), hobj, hhdr])

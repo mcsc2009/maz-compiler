@@ -3,17 +3,18 @@
 """P3 原生 PE 外部运行时编排回归: R3 重布局 / IAT 扩项 / helper 机器码实跑。
 
 自包含: 临时目录内编译 mazc, 生成直译 PE, 然后
-  (1) 静态核对 PE 头、导入表 15 项、ILT/IAT 分离且不重叠、代码段 0x1400;
+  (1) 静态核对 PE 头、导入表 17 项、ILT/IAT 分离且不重叠、代码段 0x1400;
   (2) 把 PE 里嵌入的 Win32 helper 机器码原样 mmap 到固定地址, 在 Linux 上
       **真实执行** mh_foreign_next_line / atoi / atod / char (换值解析路径),
       这些 helper 不调 Win32 API, 只走 mh_alloc 的固定数据段;
   (3) 核对 ELF/WASM 目标仍按 P4/沙箱边界明确拒绝, 不假装能跑;
-  (4) 全 IAT 桩 (15 项 Win32 API 用 Linux 原语实现) 在 Linux 上**全程动态执行**
+  (4) 全 IAT 桩 (17 项 Win32 API 用 Linux 原语实现) 在 Linux 上**全程动态执行**
       PE 生成代码 + mh_foreign_exec: 正常值往返 / E1071 / E1072 / E1073 /
       E1074 / §9 运行期路径变量, 不再记 SKIP。无 wine 也能覆盖 spawn 全链路。
       S7 扩展档 (代码搬到堆之后 RVA 0x2014000) 同样由本桩动态加载 3 个节并
-      真跑 spawn 全链路 —— 这是对 helper blob 内 29 项 IAT REL32 patch 的
-      动态验证, 不只是静态核对。
+      真跑 spawn 全链路 —— 这是对 helper blob 内 31 项 IAT REL32 patch 的
+      动态验证, 不只是静态核对。S8+ 的 VirtualAlloc/VirtualFree 桩让 PE
+      helper 的堆增长路径也能在 Linux 上真跑。
 """
 import os, re, sys, shutil, struct, subprocess, tempfile
 
@@ -22,16 +23,17 @@ HOST_CC = 'gcc'
 CODE_RVA = 0x1400
 IMP_SIZE = 0x400
 ILT_RVA = 0x1200
-IAT_RVA = 0x1280
+IAT_RVA = 0x1300
 IMP_NAMES = [
     'GetStdHandle', 'WriteFile', 'ExitProcess', 'ReadFile', 'CreateFileA',
     'GetFileSize', 'CloseHandle', 'CreatePipe', 'SetHandleInformation',
     'CreateProcessA', 'PeekNamedPipe', 'WaitForSingleObject',
     'GetExitCodeProcess', 'TerminateProcess', 'GetTickCount',
+    'VirtualAlloc', 'VirtualFree',
 ]
 
 # 全 IAT 桩: 按 PE 节头把每个节原样 mmap 到 0x400000 + RVA (S7 扩展档会多
-# 一个 .text2 节, span 由节头动态算出), 15 个 IAT 槽填成 ms_abi 桩
+# 一个 .text2 节, span 由节头动态算出), 17 个 IAT 槽填成 ms_abi 桩
 # (用 pipe/fork/execv/ioctl/waitpid 等 Linux 原语模拟 Win32 API),
 # 然后从 PE 入口跳进去真跑。这样 PE 生成代码 + 内嵌 helper blob +
 # mh_foreign_exec 的 spawn 全链路都在 Linux 上动态验证, 无需 wine。
@@ -184,6 +186,23 @@ static uint32_t __attribute__((ms_abi)) stub_GetTickCount(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull);
 }
+/* S8+: VirtualAlloc/VirtualFree 用 Linux 匿名映射模拟。helper 在映射基址
+ * (mbase) 写了 total 供归还, 桩读同一个字段拿长度 (真实 Windows 的
+ * MEM_RELEASE 要求 dwSize=0, 故 helper 侧不传长度)。 */
+static uint64_t __attribute__((ms_abi)) stub_VirtualAlloc(uint64_t addr,
+        uint64_t size, uint32_t type, uint32_t prot) {
+    (void)addr; (void)type; (void)prot;
+    void *p = mmap(NULL, (size_t)size, PROT_READ|PROT_WRITE|PROT_EXEC,
+                   MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? 0 : (uint64_t)(uintptr_t)p;
+}
+static int __attribute__((ms_abi)) stub_VirtualFree(uint64_t addr,
+        uint64_t size, uint32_t type) {
+    (void)size; (void)type;
+    uint64_t total = *(volatile uint64_t *)addr;
+    if (total < 4096 || total > (1ull << 40)) return 0;
+    return munmap((void *)(uintptr_t)addr, (size_t)total) == 0;
+}
 static uint64_t __attribute__((ms_abi)) stub_zero(void) { return 0; }
 
 #include <ucontext.h>
@@ -244,8 +263,8 @@ int main(int argc, char **argv) {
         fread((void*)(BASE + secs[i].vaddr), 1, nread, f);
     }
     fclose(f);
-    volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;
-    for (int i = 0; i < 15; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
+    volatile uint64_t *iat = (volatile uint64_t *)0x401300ull;
+    for (int i = 0; i < 17; i++) iat[i] = (uint64_t)(uintptr_t)&stub_zero;
     iat[0]  = (uint64_t)(uintptr_t)&stub_GetStdHandle;
     iat[1]  = (uint64_t)(uintptr_t)&stub_WriteFile;
     iat[2]  = (uint64_t)(uintptr_t)&stub_ExitProcess;
@@ -261,6 +280,8 @@ int main(int argc, char **argv) {
     iat[12] = (uint64_t)(uintptr_t)&stub_GetExitCodeProcess;
     iat[13] = (uint64_t)(uintptr_t)&stub_TerminateProcess;
     iat[14] = (uint64_t)(uintptr_t)&stub_GetTickCount;
+    iat[15] = (uint64_t)(uintptr_t)&stub_VirtualAlloc;
+    iat[16] = (uint64_t)(uintptr_t)&stub_VirtualFree;
     void (*entry)(void) = (void (*)(void))(BASE + ep_rva);
     if (setjmp(jb) == 0) entry();
     fprintf(stderr, "[spawn-stub] exit=%d\n", exit_code);
@@ -342,7 +363,7 @@ main {
         imp_off = roff + (imp_rva - vaddr)
         oft, _, _, n_rva, ft = struct.unpack_from('<IIIII', d, imp_off)
         dll = d[roff + (n_rva - vaddr):].split(b'\0')[0].decode()
-        check('R3 ILT/IAT 分离 (0x1200 / 0x1280)',
+        check('R3 ILT/IAT 分离 (0x1200 / 0x1300)',
               oft == ILT_RVA and ft == IAT_RVA and dll == 'kernel32.dll',
               'ILT=0x%x IAT=0x%x dll=%s' % (oft, ft, dll))
         ilt_off = roff + (oft - vaddr)
@@ -351,7 +372,7 @@ main {
         iat = [struct.unpack_from('<I', d, iat_off + i * 8)[0] for i in range(64)]
         ilt = ilt[:ilt.index(0)] if 0 in ilt else ilt
         iat = iat[:iat.index(0)] if 0 in iat else iat
-        check('P3 导入项数 15 且 ILT/IAT 逐项相同',
+        check('P3 导入项数 17 且 ILT/IAT 逐项相同',
               len(ilt) == len(IMP_NAMES) and len(iat) == len(IMP_NAMES) and ilt == iat,
               'ILT=%d IAT=%d' % (len(ilt), len(iat)))
         names, hn_end = [], 0
@@ -377,8 +398,8 @@ main {
         arr = re.search(r'maz_helper_win_offs\[MAZ_HELPER_WIN_COUNT\] = \{(.*?)\};',
                         win_h, re.S).group(1)
         offs = [int(x) for x in re.findall(r'\d+', arr)]
-        check('P3 helper blob 32 个入口且尺寸可信 (S8 末尾追加 5 项)',
-              len(offs) == 32 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
+        check('P3 helper blob 34 个入口且尺寸可信 (S8+ 末尾追加 7 项)',
+              len(offs) == 34 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
         blob = d[code_off:code_off + blob_size]
         # ff 15 <rel32> → call qword [rip+rel32]; 目标必须落在 IAT 槽位
         iat_targets = []
@@ -389,7 +410,7 @@ main {
                 tgt = 0x400000 + CODE_RVA + i + 6 + rel
                 iat_targets.append(tgt)
         check('P3 blob 的 __imp_* 重定位全部落在 IAT 槽',
-              len(iat_targets) >= 15
+              len(iat_targets) >= 17
               and all((IAT_RVA + 0x400000) <= t < (IAT_RVA + 0x400000) + len(IMP_NAMES) * 8
                       for t in iat_targets),
               'n=%d uniq=%d' % (len(iat_targets), len(set(iat_targets))))
@@ -515,7 +536,7 @@ int main(int argc, char **argv) {
         if hs.returncode == 0:
             # ---- S7 扩展档: 代码超过紧凑档间距 (PE 0x2C00), 自动搬到堆之后,
             #      用同一副全 IAT 桩动态加载 3 节并真跑 spawn 全链路。
-            #      成功往返即证明 helper blob 内 29 项 IAT REL32 patch 生效。 ----
+            #      成功往返即证明 helper blob 内 31 项 IAT REL32 patch 生效。 ----
             big_lines = ['set Python <== ("/usr/bin/python3").',
                          'main {', '  create a(int),b(long),c(double).']
             big_lines += ['  a(int) <== %d.' % (i % 100) for i in range(1600)]
@@ -543,14 +564,14 @@ int main(int argc, char **argv) {
                 check('S7 扩展档 PE 大程序生成', False, ce.stderr.strip()[:200])
             if ext_ok:
                 ee = spawn('ext.exe')
-                check('S7 扩展档 PE spawn 全程动态执行 (29 项 IAT REL32 patch 生效)',
+                check('S7 扩展档 PE spawn 全程动态执行 (31 项 IAT REL32 patch 生效)',
                       ee.returncode == 0 and ee.stdout == '7,8,3.5\n'
                       and '[spawn-stub] exit=0' in ee.stderr
                       and 'SEGV' not in ee.stderr
                       and '[spawn-stub] nsec=3' in ee.stderr,
                       'out=%r err=%r' % (ee.stdout.strip()[:120], ee.stderr.strip()[-260:]))
 
-                # 负向夹具: 把 .text2 内 29 个 IAT REL32 改回紧凑档按 0x1400
+                # 负向夹具: 把 .text2 内 31 个 IAT REL32 改回紧凑档按 0x1400
                 # 静态算好的值 (即"忘 patch"), 桩必须崩/错。证明上面的成功
                 # 不是空转: 它真的在动态验证 S7 的重定位修正。
                 win_h = open(os.path.join(ROOT, 'maz_native_helpers_win.h'),
@@ -564,17 +585,36 @@ int main(int argc, char **argv) {
                 t2_off, = struct.unpack_from('<I', d, opt + optsz + 2 * 40 + 20)
                 bad = bytearray(d)
                 for p, idx in zip(poffs, pidx):
-                    tgt = 0x400000 + 0x1280 + idx * 8
+                    tgt = 0x400000 + 0x1300 + idx * 8
                     rel_bad = tgt - (0x401400 + p + 4)
                     struct.pack_into('<i', bad, t2_off + p, rel_bad)
                 w('ext_bad.exe', '')  # 占位, 用二进制写覆盖
                 open(os.path.join(tmp, 'ext_bad.exe'), 'wb').write(bad)
                 eb = spawn('ext_bad.exe')
-                check('S7 负向夹具: 撤销 29 项 IAT patch 后动态执行必崩/错',
+                check('S7 负向夹具: 撤销 31 项 IAT patch 后动态执行必崩/错',
                       'SEGV' in eb.stderr or eb.returncode != 0
                       or eb.stdout != '7,8,3.5\n',
                       'rc=%d out=%r err=%r' % (eb.returncode, eb.stdout.strip()[:80],
                                                eb.stderr.strip()[-160:]))
+
+            # ---- S8+: 大下标 box 扩容触发 VirtualAlloc 映射段, 全 IAT 桩真跑 ----
+            w('bigbox.txt', '''main {
+  create arr(box).
+  arr[4194304] <== 7.
+  out ==> arr[4194304] ==> next.
+}
+''')
+            cb = run([mazc, '--allow-runtime', '--target', 'windows-x86_64',
+                      'bigbox.txt', '-o', 'bigbox.exe'])
+            if cb.returncode == 0:
+                eb = spawn('bigbox.exe')
+                check('S8+ PE 大 box (32MB+ 映射段) 全 IAT 桩真跑输出 7',
+                      eb.returncode == 0 and eb.stdout == '7\n'
+                      and 'SEGV' not in eb.stderr
+                      and '[spawn-stub] exit=0' in eb.stderr,
+                      'out=%r err=%r' % (eb.stdout.strip()[:80], eb.stderr.strip()[-180:]))
+            else:
+                check('S8+ PE 大 box 编译', False, cb.stderr.strip()[:200])
 
             # 正常值往返 (目标样例, 已有 native.exe)
             e = spawn('native.exe')

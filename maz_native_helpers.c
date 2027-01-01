@@ -22,7 +22,10 @@
  *   0x414100 .. 0x2414000 : 堆空间 (32MB, BSS 零填充, 不撑大输出文件)
  * S8: 堆不再是单调 bump —— 每个块带 8B 头 [size|USED], 释放后进入
  * 单向 freelist, mh_alloc 先 first-fit + 切分复用, 未命中才推进 bump 顶。
- * 越界或溢出时 mh_alloc 返回 0, 各 helper 安全退化而不写空指针。
+ * S8+: 32MB BSS 降级为「初始预留」, 预留不足时由 mh_heap_map 向宿主申请
+ * 独立映射段 (ELF 裸 SYS_mmap / PE VirtualAlloc IAT), 块头标 BLK_MAPPED,
+ * mh_free 走 mh_heap_unmap 归还。越界或映射失败时 mh_alloc 返回 0,
+ * 各 helper 安全退化而不写空指针。
  * ============================================================ */
 #include <stdint.h>
 
@@ -59,8 +62,16 @@ static inline int fr_bad_char(char ch) {
 #define HM_USED        (*(volatile uint64_t *)(HEAP_META + 8))   /* bump 累计字节 */
 #define HM_REUSED      (*(volatile uint64_t *)(HEAP_META + 16))  /* freelist 复用字节 */
 #define HM_PEAK        (*(volatile uint64_t *)(HEAP_META + 24))  /* bump 顶峰值(绝对地址) */
+#define HM_MAP_BYTES   (*(volatile uint64_t *)(HEAP_META + 32))  /* S8+: 当前映射字节 */
+#define HM_MAP_BLOCKS  (*(volatile uint64_t *)(HEAP_META + 40))  /* S8+: 当前活跃映射块 */
 #define BLK_USED       1ull                                      /* 块头 size 低位 */
+#define BLK_MAPPED     2ull                                      /* S8+: 独立映射段 */
 #define BLK_SIZE(h)    ((h) & ~7ull)
+#define SYS_MMAP       9
+#define SYS_MUNMAP     11
+/* 平台相关: ELF 侧裸 syscall / PE 侧 kernel32 IAT, 定义见文件后部 */
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_heap_map(uint64_t bytes);
+__attribute__((used, noinline)) MAZ_ABI void mh_heap_unmap(uint64_t addr, uint64_t bytes);
 
 typedef struct { uint64_t ptr, len; } MazStr;
 typedef struct { int64_t *items; int64_t size; int64_t cap; } MazBox;
@@ -100,7 +111,20 @@ __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
     uint64_t p = HEAP_PTR_ADDR;
     if (p < HEAP_BASE) p = HEAP_BASE;
     uint64_t n = p + need;
-    if (n < p || n > HEAP_LIMIT) return 0;
+    if (n < p || (HEAP_CHECK && n > HEAP_LIMIT)) {
+        /* S8+: 初始预留耗尽 → 向宿主申请独立映射段。
+         * 布局: [mbase]=total(供归还), [mbase+8]=块头, 数据从 mbase+16 起,
+         * 于是数据指针的 blk=ptr-8 仍指向块头, 与 BSS 块完全同构。 */
+        uint64_t total = (need + 8ull + 4095ull) & ~4095ull;
+        if (total < need) return 0;
+        uint64_t mb = mh_heap_map(total);
+        if (!mb) return 0;
+        *(volatile uint64_t *)mb = total;
+        *(volatile uint64_t *)(mb + 8ull) = need | BLK_USED | BLK_MAPPED;
+        HM_MAP_BYTES += total;
+        HM_MAP_BLOCKS += 1;
+        return mb + 16ull;
+    }
     if (HEAP_CHECK && p < HEAP_BASE) return 0;
     *(volatile uint64_t *)p = need | BLK_USED;
     HEAP_PTR_ADDR = n;
@@ -114,9 +138,21 @@ __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
 __attribute__((used, noinline)) MAZ_ABI void mh_free(uint64_t ptr) {
     if (!ptr) return;
     uint64_t blk = ptr - 8ull;
-    if (blk < HEAP_BASE || blk + 8ull > HEAP_LIMIT) return;
     uint64_t hdr = *(volatile uint64_t *)blk;
     if (!(hdr & BLK_USED)) return;               /* 重复释放, 直接忽略 */
+    if (hdr & BLK_MAPPED) {
+        /* S8+: 独立映射段整段归还, 不进 freelist */
+        uint64_t mb = ptr - 16ull;
+        uint64_t total = *(volatile uint64_t *)mb;
+        if (total >= 4096ull && total < (1ull << 40)) {
+            mh_heap_unmap(mb, total);
+            if (HM_MAP_BYTES >= total) HM_MAP_BYTES -= total;
+            else HM_MAP_BYTES = 0;
+            if (HM_MAP_BLOCKS) HM_MAP_BLOCKS -= 1;
+        }
+        return;
+    }
+    if (blk < HEAP_BASE || blk + 8ull > HEAP_LIMIT) return;
     uint64_t sz = BLK_SIZE(hdr);
     if (sz < 16ull || blk + sz > HEAP_LIMIT) return;
     *(volatile uint64_t *)blk = sz;
@@ -134,6 +170,8 @@ __attribute__((used, noinline)) MAZ_ABI uint64_t mh_heap_stat(uint64_t which) {
         while (cur && n < 0x100000ull) { n++; cur = *(volatile uint64_t *)cur; }
         return n;
     }
+    if (which == 4) return HM_MAP_BYTES;        /* S8+: 当前映射字节 */
+    if (which == 5) return HM_MAP_BLOCKS;       /* S8+: 活跃映射块数 */
     return 0;
 }
 
@@ -375,6 +413,18 @@ static inline long mh_sys6(long n, long a, long b, long c, long d, long e, long 
                       : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
                       : "rcx", "r11", "memory");
     return ret;
+}
+
+/* S8+: ELF 侧堆增长走裸 syscall (零 libc, 六参 mmap / 二参 munmap) */
+#define MAP_PROT       7                       /* PROT_READ|WRITE|EXEC */
+#define MAP_PRIV_ANON  0x22                    /* MAP_PRIVATE|MAP_ANONYMOUS */
+uint64_t mh_heap_map(uint64_t bytes) {
+    long r = mh_sys6(SYS_MMAP, 0, (long)bytes, MAP_PROT, MAP_PRIV_ANON, -1, 0);
+    if (r < 0 && r > -4096) return 0;          /* -errno */
+    return (uint64_t)r;
+}
+void mh_heap_unmap(uint64_t addr, uint64_t bytes) {
+    mh_sys3(SYS_MUNMAP, (long)addr, (long)bytes, 0);
 }
 
 /* 从 stdin 读一行 (去掉 \r\n), 堆分配, 返回 [ptr,len] */

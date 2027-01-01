@@ -64,6 +64,8 @@ ORDER = [
     'mh_https',
     # S8: 堆复用 / 统计 / 字符串 builder (两侧 ORDER 必须一致, 末尾追加)
     'mh_free', 'mh_heap_stat', 'mh_sb_new', 'mh_sb_append', 'mh_sb_finish',
+    # S8+: 堆增长平台钩子 (两侧 ORDER 必须一致, 末尾追加)
+    'mh_heap_map', 'mh_heap_unmap',
 ]
 text_secs = {s['name'][6:]: s for s in secs if s['name'].startswith('.text$mh_')}
 rdata_secs = [s for s in secs if s['name'].startswith('.rdata')]
@@ -87,8 +89,9 @@ IMPORTS = [
     'CreatePipe', 'SetHandleInformation', 'CreateProcessA',
     'PeekNamedPipe', 'WaitForSingleObject', 'GetExitCodeProcess',
     'TerminateProcess', 'GetTickCount',
+    'VirtualAlloc', 'VirtualFree',
 ]
-IAT_RVA = 0x1280    # 与 maz_native.h 的 NC_PE_IAT_RVA 一致 (P3 重布局)
+IAT_RVA = 0x1300    # 与 maz_native.h 的 NC_PE_IAT_RVA 一致 (P3 重布局)
 CODE_RVA = 0x1400   # 与 NC_PE_CODE_RVA 一致; helper blob 从此处发射
 
 reloc_count = 0

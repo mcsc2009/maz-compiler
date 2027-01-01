@@ -51,7 +51,11 @@ ORDER = [
     'mh_https',
     # S8: 堆复用 / 统计 / 字符串 builder (两侧 ORDER 必须一致, 末尾追加)
     'mh_free', 'mh_heap_stat', 'mh_sb_new', 'mh_sb_append', 'mh_sb_finish',
+    # S8+: 堆增长平台钩子 (两侧 ORDER 必须一致, 末尾追加)
+    'mh_heap_map', 'mh_heap_unmap',
 ]
+assert not [s for s in secs if '.text.unlikely' in s['sname']], \
+    'gcc 冷分区 (.text.unlikely.*) 会破坏 blob 内偏移; 请用 -fno-reorder-blocks-and-partition'
 text_secs = {s['sname'][6:]: s for s in secs if s['sname'].startswith('.text.mh_')}
 rodata_secs = [s for s in secs if s['sname'].startswith('.rodata')]
 
@@ -101,6 +105,23 @@ for s in secs:
             struct.pack_into('<I', blob, P, (BLOB_VMA + S) & 0xFFFFFFFF)
         else:
             struct.pack_into('<I', blob, P, (S - P) & 0xFFFFFFFF)
+        reloc_count += 1
+
+# gcc 对多路分支会生成 64 位绝对地址跳转表 (.rodata.mh_xxx),
+# 其重定位为 R_X86_64_64, 位于 .rela.rodata.* 而非 .rela.text.*;
+# 表项必须写成 blob 运行时的绝对地址 (BLOB_VMA + 目标 blob 内偏移),
+# 否则 jmp *table 会跳到 0。
+for s in secs:
+    if not s['sname'].startswith('.rela.rodata'): continue
+    target = s['sname'].replace('.rela.', '.', 1)
+    assert target in rodata_off, f'unknown rodata {target}'
+    base = rodata_off[target]
+    for off in range(s['offset'], s['offset'] + s['size'], 24):
+        r_offset, r_info, r_addend = struct.unpack_from('<QQq', data, off)
+        rtype = r_info & 0xFFFFFFFF
+        assert rtype == 1, f'bad rodata rtype {rtype}'
+        S = sym_addr(r_info >> 32, r_addend)
+        struct.pack_into('<Q', blob, base + r_offset, (BLOB_VMA + S) & 0xFFFFFFFFFFFFFFFF)
         reloc_count += 1
 
 lines = ['/* 由 maz_native_helpers.c 自动生成, 请勿手改 */',

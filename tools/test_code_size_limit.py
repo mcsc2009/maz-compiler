@@ -49,8 +49,8 @@ def main():
         pidx = [int(x) for x in re.findall(r'\d+', re.search(
             r'maz_helper_win_iat_patch_idx\[MAZ_HELPER_WIN_IAT_PATCH_COUNT\] = \{(.*?)\};',
             win_h, re.S).group(1))]
-        check('A02 PE helper 导出 IAT patch 表 (29 项且一一对应)',
-              len(poffs) == len(pidx) and len(poffs) >= 15, 'n=%d' % len(poffs))
+        check('A02 PE helper 导出 IAT patch 表 (31 项且一一对应)',
+              len(poffs) == len(pidx) and len(poffs) == 31, 'n=%d' % len(poffs))
 
         # ---------- B. 紧凑档不回归 ----------
         s_elf = os.path.join(tmp, 'small.elf')
@@ -155,7 +155,7 @@ def main():
               hex(sizeofimage))
         check('D07 IAT / 导入目录 RVA 不随扩展档改变',
               struct.unpack_from('<I', e, opt + 120)[0] == 0x1000
-              and struct.unpack_from('<I', e, opt + 112 + 12 * 8)[0] == 0x1280)
+              and struct.unpack_from('<I', e, opt + 112 + 12 * 8)[0] == 0x1300)
 
         # ---------- E. PE helper blob 的 IAT REL32 patch ----------
         blob = e[t2['ro']:t2['ro'] + min(t2['rs'], len(e) - t2['ro'])]
@@ -163,7 +163,7 @@ def main():
         for p, idx in zip(poffs, pidx):
             rel, = struct.unpack_from('<i', blob, p)
             tgt = t2['va'] + 0x400000 + p + 4 + rel
-            want = 0x400000 + 0x1280 + idx * 8
+            want = 0x400000 + 0x1300 + idx * 8
             if tgt != want:
                 tgt_ok = False
                 detail.append('p=%d idx=%d got=%s want=%s' % (p, idx, hex(tgt), hex(want)))
@@ -175,7 +175,7 @@ def main():
         for p, idx in zip(poffs, pidx):
             rel, = struct.unpack_from('<i', cblob, p)
             tgt = 0x401400 + p + 4 + rel
-            if tgt != 0x400000 + 0x1280 + idx * 8:
+            if tgt != 0x400000 + 0x1300 + idx * 8:
                 c_ok = False
         check('E02 紧凑档 helper blob 的 IAT REL32 未被误改 (按 0x1400 静态值)', c_ok)
 

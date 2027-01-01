@@ -343,7 +343,7 @@ out ==> s[0] ==> "," ==> len(s) ==> next.   // 65,16
 
 `txt` 为字符串类型，支持拼接、比较、索引、长度等。运行时提供丰富的字符串函数（见 [§16 运行时库](#16-运行时库)），例如 `maz_str_concat`、`maz_str_find`、`maz_str_split`、`maz_sprintf` 等。
 
-`txt` 变量在直译后端占两个槽（`ptr` 与 `len`）；通用 `+` 表达式拼接仍逐次复制、累计 O(n²) 字节。S8 起 ELF/PE 的 32MB BSS 堆带 freelist 复用与切分（`mh_free` / `mh_heap_stat`），外部运行时 `out` 链构造改用 `mh_sb_*` builder 摊销线性；WASM 仍是 8MB bump 堆。单次运行堆上限 32MB（ELF/PE）/ 8MB（WASM），越界时 `mh_alloc` 返回 0、安全退化为空串而非崩溃。需要超长拼接请用 `box` 或走 C 回退。
+`txt` 变量在直译后端占两个槽（`ptr` 与 `len`）；通用 `+` 表达式拼接仍逐次复制、累计 O(n²) 字节。S8 起 ELF/PE 的 32MB BSS 堆带 freelist 复用与切分（`mh_free` / `mh_heap_stat`），S8+ 起它是**初始预留**：耗尽时由 `mh_heap_map` 按需映射独立段（ELF 裸 `mmap` / PE `VirtualAlloc`），`mh_free` 归还；外部运行时 `out` 链构造改用 `mh_sb_*` builder 摊销线性；WASM 仍是 8MB bump 堆（初始预留 32MB/8MB，后者为硬上限）。溢出或映射失败时 `mh_alloc` 返回 0、安全退化为空串而非崩溃。需要超长拼接请用 `box` 或走 C 回退。
 
 文件读写见 [§4 输入输出](#4-输入输出六类统一规定) 的 `readfile` / `writefile`。
 
@@ -431,7 +431,7 @@ let Python run (code(txt)) { ... }
 | 路径 | 实现 |
 |------|------|
 | C 工具链回退 | `maz_foreign_exec`（`fork`/`execv`/`pipe`/`poll`/`waitpid` 或 `CreateProcessA`/`CreatePipe`）；`--force-c` 可强制 |
-| 原生 Windows PE 直译 | 扩 IAT 到 15 项 kernel32 导入、内嵌 spawn helper blob、代码段重排到 `0x1400`，零 CRT；spawn 全链路由全 IAT 桩在 Linux 上动态验证 |
+| 原生 Windows PE 直译 | 扩 IAT 到 17 项 kernel32 导入、内嵌 spawn helper blob、代码段重排到 `0x1400`，零 CRT；spawn 全链路由全 IAT 桩在 Linux 上动态验证 |
 | 原生 Linux ELF 直译 | 裸 syscall `pipe2`×3 + `fork` + `dup2` + `execve` + `poll` + `wait4`，零 libc；默认目标即产出原生 ELF，`ldd` 不出现 libc |
 
 两侧 helper blob 共用同一组 `MH_IDX_FOREIGN_*` 索引。诊断与退出码归一化、值格式化与解析回填、换行协议、30 秒超时、stderr 回显、大输入临时文件中转都已覆盖。直译后端按代码规模分档：紧凑档间距按目标区分（ELF `0x3F00`、PE `0x2C00`），超过就自动切扩展档（代码搬到堆之后），不再因长链回退 C；见 README「代码规模分档」。
@@ -654,7 +654,7 @@ maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数
 
 - `int` 为 32 位有符号，`long` / `u64` / `s64` 为 64 位；
 - `double` 输出为定点最多 6 位小数、去尾零（`|v|>1e18` 输出 `inf`，NaN 输出 `nan`）；C 回退字面量用 `%.17g` 发射以保 IEEE754 round-trip；
-- 直译后端堆上限为 32MB（ELF/PE，BSS 不占文件空间）/ 8MB（WASM），越界时安全退化为空串而不崩溃；ELF/PE 侧自 S8 起支持 freelist 复用与基本释放、`out` 链构造走 builder 摊销线性，但通用 `txt` 的 `+` 表达式链仍逐次复制累计 O(n²) 字节，超长拼接建议使用 `box` 或 C 回退；
+- 直译后端 ELF/PE 初始预留 32MB（BSS 不占文件空间），S8+ 起可按需 `mmap`/`VirtualAlloc` 增长；WASM 仍是 8MB bump 堆硬上限；溢出或映射失败时安全退化为空串而不崩溃；ELF/PE 侧自 S8 起支持 freelist 复用与基本释放、`out` 链构造走 builder 摊销线性，但通用 `txt` 的 `+` 表达式链仍逐次复制累计 O(n²) 字节，超长拼接建议使用 `box` 或 C 回退；
 - 优化档位 `-O0` / `-O1`（默认）/ `-O2` / `-O3` / `-Ofast` 严格等价、不放宽浮点。
 
 ---
@@ -688,7 +688,7 @@ maz **不规定文件后缀，也不要求魔数**：内容优于后缀与魔数
 | `create a(int),a(long),a(double)` 复合键 | ✅ | ✅ | ✅ | ✅ |
 | `buf(N)` | ✅ | ✅ | ✅ | ✅（线性内存帧） |
 | `let` 变换与自定义进位 | ✅ | ✅（`mh_round`） | ✅（`mh_round`） | ✅（`WH_ROUND`） |
-| 外部运行时编排 spawn | ✅ | ✅（裸 syscall） | ✅（15 项 IAT） | ❌ 明确排除 |
+| 外部运行时编排 spawn | ✅ | ✅（裸 syscall） | ✅（17 项 IAT） | ❌ 明确排除 |
 | `try` / `?` / `extern` / `arena` / 内核语句 | ✅ | E2001 回退 | E2001 回退 | E2001 回退 |
 
 代码超出紧凑档间距（ELF `0x3F00` / PE `0x2C00`）时自动切到扩展档，由 ELF 第 2 个 `PT_LOAD` / PE 第 3 个 `.text2` 节承载，数据段与堆地址不变，5k 行级程序零依赖直译通过（口径见 README「代码规模分档」与 `test_code_size_limit.py`）。LLVM IR 模式不支持 `buf(N)` 与 `let` 变换。

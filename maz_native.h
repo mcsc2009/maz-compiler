@@ -56,9 +56,9 @@ typedef enum { MAZ_NATIVE_ELF, MAZ_NATIVE_PE, MAZ_NATIVE_WASM } MazNativeKind;
 #define NC_PE_IMP_SIZE   0x400u        /* 导入区总尺寸 (0x1000..0x1400) */
 #define NC_DATA_ADDR     0x404000ull
 /* PE kernel32.dll 导入表: 导入描述符/名称/hint-name 在 0x1000..0x1200,
- * ILT @ 0x1200, IAT @ 0x1280 (分离, 符合 PE 规范), 代码从 0x1400 起。 */
+ * ILT @ 0x1200, IAT @ 0x1300 (间距 0x100 = 32 项容量, 分离符合 PE 规范), 代码从 0x1400 起。 */
 #define NC_PE_ILT_RVA    0x1200u
-#define NC_PE_IAT_RVA    0x1280u
+#define NC_PE_IAT_RVA    0x1300u
 enum {
     PE_GetStdHandle = 0, PE_WriteFile, PE_ExitProcess,
     PE_ReadFile, PE_CreateFileA, PE_GetFileSize, PE_CloseHandle,
@@ -66,10 +66,12 @@ enum {
     PE_CreatePipe, PE_SetHandleInformation, PE_CreateProcessA,
     PE_PeekNamedPipe, PE_WaitForSingleObject, PE_GetExitCodeProcess,
     PE_TerminateProcess, PE_GetTickCount,
+    /* S8+: 堆增长 (BSS 初始预留耗尽时申请独立映射段) */
+    PE_VirtualAlloc, PE_VirtualFree,
     PE_IMPORT_COUNT
 };
 #define NC_PE_IAT(n) (NC_IMAGE_BASE + NC_PE_IAT_RVA + (uint64_t)(n) * 8)
-/* P3/P4: ELF 与 Win32 两份 helper blob 的 ORDER 完全一致 (25 项),
+/* P3/P4: ELF 与 Win32 两份 helper blob 的 ORDER 完全一致 (34 项),
  * 因此共用 maz_native_helpers.h 的 MH_IDX_FOREIGN_* 索引即可:
  * ng_call_h 会按 c->is_pe 选对应的 maz_helper_offs[] / maz_helper_win_offs[]。 */
 /* 档 0 (紧凑档): 代码紧接文件头, 数据段固定在 RVA 0x4000, 二者间距即上限
@@ -167,7 +169,7 @@ typedef struct {
 
     NCFunc *funcs; int nfuncs;
     int helper_pi, helper_ps, helper_base;
-    int h_fn[32]; /* 各 maz_helper_code 函数入口标签, 索引为 MH_* 枚举 */
+    int h_fn[MH_COUNT]; /* 各 maz_helper_code 函数入口标签, 索引为 MH_IDX_* 枚举 */
 
     NCLocal *locals; int nlocals;
     int next_slot;   /* 下一个可用栈槽号(从1起); 字符串变量占2槽 */
@@ -2314,6 +2316,9 @@ static void nc_emit_helpers(NC *c) {
             ncb_fix32(&c->code, p, (uint32_t)rel);
         }
     }
+    /* 两侧 ORDER 必须严格等长, 否则 h_fn 索引契约会错位 (C99 编译期断言) */
+    typedef char maz_helper_order_len_check[(MAZ_HELPER_WIN_COUNT == MH_COUNT) ? 1 : -1];
+    (void)sizeof(maz_helper_order_len_check);
     int nh = c->is_pe ? MAZ_HELPER_WIN_COUNT : MH_COUNT;
     for (int i = 0; i < nh; i++) {
         c->h_fn[i] = nc_new_label(c);
@@ -2713,7 +2718,8 @@ static int nc_write_pe(const NCBuf *code, const NCBuf *data, size_t entry_pos,
         "ReadFile", "CreateFileA", "GetFileSize", "CloseHandle",
         "CreatePipe", "SetHandleInformation", "CreateProcessA",
         "PeekNamedPipe", "WaitForSingleObject", "GetExitCodeProcess",
-        "TerminateProcess", "GetTickCount"
+        "TerminateProcess", "GetTickCount",
+        "VirtualAlloc", "VirtualFree"
     };
     int hoff = 0x40;
     for (int i = 0; i < PE_IMPORT_COUNT; i++) {

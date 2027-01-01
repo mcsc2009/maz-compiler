@@ -209,9 +209,9 @@ function other() -> int {
         check('B11 NW_IMPORTS 13 且宿主实现 https_get/post',
               '#define NW_IMPORTS 13' in native and 'wasmHttps' in js
               and '"https_get"' in native and '"https_post"' in native)
-        check('B12 两份 blob 头 32 入口且 MH_IDX_HTTPS=26 (S8 末尾追加 5 项)',
-              'MH_IDX_HTTPS = 26' in hh and 'MH_COUNT = 32' in hh
-              and 'MAZ_HELPER_WIN_COUNT 32' in wh)
+        check('B12 两份 blob 头 34 入口且 MH_IDX_HTTPS=26 (S8+ 末尾追加 7 项)',
+              'MH_IDX_HTTPS = 26' in hh and 'MH_COUNT = 34' in hh
+              and 'MAZ_HELPER_WIN_COUNT 34' in wh)
         check('B13 helper 源码含 mh_https (ELF 裸 syscall / PE 复用 IAT)',
               'mh_https' in open(os.path.join(ROOT, 'maz_native_helpers.c'), encoding='utf-8').read()
               and 'mh_https' in open(os.path.join(ROOT, 'maz_native_helpers_win.c'), encoding='utf-8').read())
@@ -225,6 +225,7 @@ function other() -> int {
         hobj = os.path.join(tmp, 'h.o'); hhdr = os.path.join(tmp, 'h.h')
         g1 = run([HOST_CC, '-c', '-O2', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
                   '-mno-red-zone', '-ffunction-sections', '-fdata-sections',
+                  '-fno-reorder-blocks-and-partition',
                   os.path.join(ROOT, 'maz_native_helpers.c'), '-o', hobj])
         if g1.returncode == 0:
             g1 = run([PY, os.path.join(ROOT, 'gen_helpers.py'), hobj, hhdr])
@@ -235,6 +236,7 @@ function other() -> int {
         wobj = os.path.join(tmp, 'hw.o'); whdr = os.path.join(tmp, 'hw.h')
         gw = run(['x86_64-w64-mingw32-gcc', '-c', '-O2', '-fno-builtin', '-fno-stack-protector',
                   '-ffunction-sections', '-fdata-sections',
+                  '-fno-reorder-blocks-and-partition',
                   os.path.join(ROOT, 'maz_native_helpers_win.c'), '-o', wobj])
         if gw.returncode == 0:
             gw = run([PY, os.path.join(ROOT, 'gen_helpers_win.py'), wobj, whdr])

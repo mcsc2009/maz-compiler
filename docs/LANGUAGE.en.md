@@ -341,7 +341,7 @@ out ==> s[0] ==> "," ==> len(s) ==> next.   // 65,16
 
 `txt` is the string type, supporting concatenation, comparison, indexing and length. The runtime offers a rich string API (see [§16](#16-runtime-library)) such as `maz_str_concat`, `maz_str_find`, `maz_str_split`, `maz_sprintf`.
 
-A `txt` variable occupies two slots (`ptr` and `len`) on direct back ends. Generic `+` expression concatenation still copies O(n²) bytes cumulatively. Since S8 the 32MB ELF/PE BSS heap has freelist reuse and splitting (`mh_free` / `mh_heap_stat`), and external-runtime `out` chain construction uses the `mh_sb_*` builder (amortized linear); WASM still uses an 8MB bump heap. The per-run ceiling is 32MB (ELF/PE) / 8MB (WASM); on overflow `mh_alloc` returns 0 and helpers degrade to an empty string rather than crashing. Use `box` or the C fallback for very long concatenations.
+A `txt` variable occupies two slots (`ptr` and `len`) on direct back ends. Generic `+` expression concatenation still copies O(n²) bytes cumulatively. Since S8 the 32MB ELF/PE BSS heap has freelist reuse and splitting (`mh_free` / `mh_heap_stat`), and since S8+ it is an **initial reserve**: on exhaustion `mh_heap_map` maps a separate segment on demand (ELF raw `mmap` / PE `VirtualAlloc`), returned by `mh_free`. External-runtime `out` chain construction uses the `mh_sb_*` builder (amortized linear); WASM still uses an 8MB bump heap (32MB/8MB initial reserves, the latter being a hard ceiling). On overflow or mapping failure `mh_alloc` returns 0 and helpers degrade to an empty string rather than crashing. Use `box` or the C fallback for very long concatenations.
 
 File I/O is in [§4](#4-inputoutput-six-unified-statement-kinds) under `readfile` / `writefile`.
 
@@ -650,7 +650,7 @@ Direct back ends (ELF / PE / WASM) and the C fallback agree on:
 
 - `int` is 32-bit signed; `long` / `u64` / `s64` are 64-bit;
 - `double` output is fixed point with at most 6 decimals and trailing zeros trimmed (`|v|>1e18` prints `inf`, NaN prints `nan`); C fallback emits literals with `%.17g` to preserve IEEE754 round-trip;
-- Direct back ends cap the heap at 32MB (ELF/PE, BSS does not enlarge the file) / 8MB (WASM), degrading safely to an empty string on overflow instead of crashing; since S8 ELF/PE support freelist reuse and basic free and `out` chains use an amortized builder, but generic `txt` `+` expression chains still copy O(n²) bytes cumulatively, so use `box` or C fallback for very long concatenations;
+- Direct back ends start with a 32MB (ELF/PE, BSS does not enlarge the file) / 8MB (WASM) reserve; since S8+ ELF/PE grow on demand via `mmap`/`VirtualAlloc`, while WASM keeps an 8MB hard ceiling, degrading safely to an empty string on overflow or mapping failure instead of crashing; since S8 ELF/PE support freelist reuse and basic free and `out` chains use an amortized builder, but generic `txt` `+` expression chains still copy O(n²) bytes cumulatively, so use `box` or C fallback for very long concatenations;
 - Optimization levels `-O0` / `-O1` (default) / `-O2` / `-O3` / `-Ofast` are strictly equivalent with no floating-point relaxation.
 
 ---

@@ -78,7 +78,7 @@
    │    ├─ ng_* 发射 x86-64 机器码 / nw_* 发射 WASM 字节码
    │    └─ 内嵌 helper blob (mh_* 机器码, 26 个入口)
    │         ├─ ELF: 裸 Linux syscall
-   │         ├─ PE : kernel32 IAT (15 项), 零 CRT
+   │         ├─ PE : kernel32 IAT (17 项), 零 CRT
    │         └─ WASM: 字节码 helper + 13 个宿主 import
    │
    ├─ C 回退 (备选)  → 生成 C → gcc/MinGW 编译 → 链接 libmaz.a
@@ -105,7 +105,7 @@
 | 后端 | 触发方式 | 依赖 | 产物 | 说明 |
 |------|----------|------|------|------|
 | ELF 直译 | 默认（Linux 宿主） | 无 | Linux x86-64 ELF | 单 `PT_LOAD`、无 `PT_INTERP`、无动态段；`ldd` 显示 `not a dynamic executable` |
-| PE 直译 | `--target windows-x86_64` 或 `-o *.exe` | 无 | Windows PE32+ | 15 项 kernel32 导入、代码段 RVA `0x1400` 起、零 CRT |
+| PE 直译 | `--target windows-x86_64` 或 `-o *.exe` | 无 | Windows PE32+ | 17 项 kernel32 导入、代码段 RVA `0x1400` 起、零 CRT |
 | WASM 直译 | `--target wasm` 或 `-o *.wasm` | 无（运行需 WASM 宿主） | `.wasm` 二进制 | 13 个宿主 import（print / scan / readfile / writefile / itoa / ftoa / filesize / https_get / https_post 等） |
 | C 回退 | 自动（`E2001`）或 `--force-c` | gcc / MinGW + `libmaz.a` | 可执行文件 | 语言全集兜底；GUI 内编译走此路径 |
 | LLVM IR | `-S` | clang（汇编 `.ll` 时） | `.ll` / `.o` | 系统级/内核特性走此路径 |
@@ -122,18 +122,17 @@
 | `--target` 精确分派、产物头字段兜底（`E1094` / `E1095`） | 原生支持 | `test_target_dispatch.py` |
 | 六类 I/O、`buf(N)`、`let` 变换、同名多类型复合键 | 原生支持 | `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py` |
 | `https_*` 禁长链、`compile_cmd` 编译期挂点 | 原生支持 | `test_compile_cmd_https.py` |
-| 外部运行时 spawn（ELF 裸 syscall / PE 15 项 IAT） | 原生支持；**WASM 不支持**（沙箱排除） | `test_foreign_elf.py` / `test_foreign_pe.py` |
+| 外部运行时 spawn（ELF 裸 syscall / PE 17 项 IAT） | 原生支持；**WASM 不支持**（沙箱排除） | `test_foreign_elf.py` / `test_foreign_pe.py` |
 | 图标单源与派生一致性、`.rsrc` 接入 | 原生支持 | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / 内核语句 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
 | 代码规模分档（紧凑档 / 扩展档，5k 行级程序零依赖直译） | 原生支持 | `test_code_size_limit.py` / `test_foreign_pe.py`（扩展档 spawn 全 IAT 桩动态执行） |
-| 堆复用（freelist + 切分 + 基本释放）、字符串 builder 摊销增长 | 原生支持（ELF/PE helper，32MB BSS 内）；WASM 仍 bump | `test_heap_builder.py` |
+| 堆复用 + 增长（freelist / 切分 / mmap·VirtualAlloc 映射段）、字符串 builder 摊销增长 | 原生支持（ELF/PE helper，32MB BSS 为初始预留）；WASM 仍 bump | `test_heap_builder.py` / `test_foreign_pe.py` |
 | `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
 | CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
 
 三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。
 
-**堆复用与字符串 builder（S8）**：ELF/PE 的 32MB BSS 堆不再是单调 bump——每个块带 8B 头 `[size|USED]`，`mh_free` 校验后插回单向 freelist，`mh_alloc` 先 first-fit 命中、可切分剩余块，未命中才推进堆顶；`mh_heap_stat` 暴露 used/reused/peak/free_blocks 供基准断言。堆元数据占 `0x414000..0x414100`（BSS 零填充），实际块起点 `0x414100`。**不新增 IAT 导入项**，因此不能真"增长"出 32MB BSS 之外；增长语义以"堆内复用消除单调耗尽"落地。字符串 builder `mh_sb_new/append/finish` 按 2 倍摊销扩容、旧缓冲 `mh_free` 回收，外部运行时 `out` 链的 `acc = concat(acc, item)` 累加（最集中的 O(n²)）已改用它，摊销线性；**通用 `txt` 的 `+` 表达式链仍逐次复制**，WASM 侧仍是 8MB bump 堆。
-
+**堆增长与字符串 builder（S8 / S8+）**：ELF/PE 的 32MB BSS 不再是「单调 bump 的硬上限」，而是**初始预留**。每个块带 8B 头 `[size|USED]`（S8+ 起另有 `BLK_MAPPED` 位），`mh_free` 校验后插回单向 freelist，`mh_alloc` 先 first-fit 命中、可切分剩余块，未命中才推进 bump 顶；`mh_heap_stat` 暴露 used/reused/peak/free_blocks/mapped_bytes/mapped_blocks 供基准断言。堆元数据占 `0x414000..0x414100`（BSS 零填充），实际块起点 `0x414100`。**预留耗尽时由 `mh_heap_map` 向宿主申请独立映射段**：ELF 侧走裸 `SYS_mmap`/`SYS_MUNMAP` syscall（零 libc、零新增依赖），PE 侧走新增的 `VirtualAlloc`/`VirtualFree` 两项 kernel32 导入；映射块头标 `BLK_MAPPED`，`mh_free` 走 `mh_heap_unmap` 整段归还，不进 freelist。为此 PE 的 IAT 从 15 项扩到 **17 项**，并从 RVA `0x1280` 后移到 `0x1300`（ILT `0x1200` → 间距 `0x100` = 32 项容量，仍不侵入代码段 `0x1400`）；helper blob 入口 32 → **34**（末尾追加两个平台钩子），PE IAT REL32 patch 29 → **31** 项。字符串 builder `mh_sb_new/append/finish` 按 2 倍摊销扩容、旧缓冲 `mh_free` 回收，外部运行时 `out` 链的 `acc = concat(acc, item)` 累加（最集中的 O(n²)）已改用它，摊销线性；**通用 `txt` 的 `+` 表达式链仍逐次复制**，WASM 侧仍是 8MB bump 堆、无映射增长。
 
 **代码规模分档（S7）**：紧凑档代码紧接文件头，数据段固定在 RVA `0x4000`（ELF `0x3F00` / PE `0x2C00` 的间距）；超过该间距就切到**扩展档**——代码整体搬到堆之后 RVA `0x2014000`，数据段与堆的绝对地址保持不变，ELF 加第 2 个 `PT_LOAD`、PE 加第 3 个 `.text2` 节，文件里不写 32MB BSS 空洞。PE helper blob 内指向 IAT 槽位的 REL32 由生成层按新代码基址 patch（偏移表由 `gen_helpers_win.py` 导出），两份 blob 的机器码字节不变。因此 5k–10k 行程序不再回退 C；仅当代码超过 8MB 绝对保护上限才回退。
 
@@ -175,13 +174,13 @@
 | `atomic_add` / `atomic_xchg` / `spin_lock` / `mb` 等内核语句 | 不支持 | C 工具链；首参必须 `&变量`，否则解析期报 `E1050` |
 | 内联汇编、控制寄存器读写、`@entry` / freestanding 内核 | 不支持 | LLVM IR / C 路径（依赖 clang） |
 | 多文件编译链接、返回字符串的函数、含 `txt`/嵌套字段的 struct | 不支持 | 多文件走 IR→.o→链接；其余回退 C |
-| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（扩 IAT 到 15 项 kernel32、零 CRT，spawn 全程由全 IAT 桩动态验证）；**Linux ELF 原生支持**（裸 `pipe2`/`fork`/`execve`/`wait4`，零 libc）；C 回退保留（`--force-c`） | **WASM 明确排除**（沙箱无法 spawn 进程） |
+| `set` / `let ... run` 外部运行时编排 | **Windows PE 原生支持**（扩 IAT 到 17 项 kernel32、零 CRT，spawn 全程由全 IAT 桩动态验证）；**Linux ELF 原生支持**（裸 `pipe2`/`fork`/`execve`/`wait4`，零 libc）；C 回退保留（`--force-c`） | **WASM 明确排除**（沙箱无法 spawn 进程） |
 | `create a(int),a(long),a(double).` 同名多类型 | **原生支持**（局部变量表 `(name, type)` 复合键；WASM `nw_*` 同等复合键） | C 回退按符号表类型过滤消歧 |
 | `buf(N)` 字符缓冲区 | **原生支持**（四路径一致，内联 N 字节） | LLVM IR 模式不支持；整体赋值/拼接/函数参数/struct 字段请用 `txt` |
 | `let` 变量变换与舍入策略 | **原生支持**（四路径一致，`mh_round` / `WH_ROUND` helper） | LLVM IR 模式报 `E1079` |
 | 代码超过紧凑档间距（ELF `0x3F00` / PE `0x2C00`） | **自动切扩展档**（代码搬到堆之后，ELF 第 2 个 `PT_LOAD` / PE `.text2` 节；数据段与堆地址不变） | 无需回退；仅超过 8MB 绝对保护上限才回 C |
 
-**`https_*` 的两条路径要分清**：直译后端原生完成（禁长链后无需 C 回退），ELF 侧用裸 `socket`/`connect`/`read`/`write` 实现明文 `http://` + 点分 IPv4，PE 侧复用已有 15 项 kernel32 IAT 调系统 `curl.exe`（因此也支持 `https://`），WASM 侧由宿主 `https_get`/`https_post` import 发真实请求并写回线性内存。只有 **C 回退路径**仍走 `maz_https_get/post`：编译时若关闭 curl（`-DMAZ_ENABLE_CURL=0`，或 Windows MinGW 无 libcurl/OpenSSL 开发库），它们是桩实现，只返回空值/错误码；需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库（`libcurl4-openssl-dev`）。
+**`https_*` 的两条路径要分清**：直译后端原生完成（禁长链后无需 C 回退），ELF 侧用裸 `socket`/`connect`/`read`/`write` 实现明文 `http://` + 点分 IPv4，PE 侧复用 17 项 kernel32 IAT 调系统 `curl.exe`（因此也支持 `https://`），WASM 侧由宿主 `https_get`/`https_post` import 发真实请求并写回线性内存。只有 **C 回退路径**仍走 `maz_https_get/post`：编译时若关闭 curl（`-DMAZ_ENABLE_CURL=0`，或 Windows MinGW 无 libcurl/OpenSSL 开发库），它们是桩实现，只返回空值/错误码；需要真发请求请在 Linux 上带 curl/OpenSSL 开发库构建运行时库（`libcurl4-openssl-dev`）。
 
 ---
 
@@ -396,7 +395,7 @@ maz/
 | `test_target_dispatch.py` | M1S3 目标精确分派、产物头字段断言、假成功防线 |
 | `test_doc_matrix.py` | M1S5 中英双文文档断言（三态、诊断表、版本口径、旧数字） |
 | `test_code_size_limit.py` | M2S7 代码规模分档（5k 行 ELF 真跑、PE 三节与 IAT REL32 patch、紧凑档不回归） |
-| `test_heap_builder.py` | M2S8 堆复用（free/切分/double free/越界）与 builder 摊销、长 out 链三路径一致 |
+| `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
@@ -419,7 +418,7 @@ maz/
 
 1. 同一源码的直译 ELF 与 C 回退 ELF 在 Linux 上真实执行，比对退出码 / stdout / 写出文件；
 2. 直译 ELF 与直译 PE 的数据段逐字节一致（共用 `nc_layout_data`）；
-3. 直译 PE 的 Win32 I/O 导入齐备，且 15 项 IAT 重布局核对通过。
+3. 直译 PE 的 Win32 I/O 导入齐备，且 17 项 IAT 重布局（IAT RVA `0x1300`）核对通过。
 
 ```bash
 python3 tools/compare_win_io.py              # 零 Wine 等价确认（默认）
@@ -455,7 +454,7 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 |------|----------|
 | `int` 宽度 | **32 位有符号**（与 `s32` 一致）；直译 ELF/PE/WASM 对变量、算术结果、字面量输出、函数参数与返回值做 32 位符号截断，与 C 回退 `int`、LLVM IR `i32` 对齐。`long` / `u64` / `s64` 仍为 64 位 |
 | `double` 输出 | 定点最多 6 位小数、去尾零（`\|v\|>1e18` 输出 `inf`，NaN 输出 `nan`）；C 回退字面量改用 `%.17g` 发射以保 IEEE754 round-trip |
-| 堆边界 | ELF/PE 数据段之后 32MB BSS 堆（不撑大输出文件），S8 起带 freelist 复用/切分/基本释放；WASM 8MB 线性内存堆仍为 bump；`mh_alloc` 越界返回 0，helper 安全退化而不写空指针 |
+| 堆边界 | ELF/PE 数据段之后 32MB BSS **初始预留**（不撑大输出文件），S8 起带 freelist 复用/切分/基本释放，S8+ 起预留耗尽时按需映射独立段（ELF `mmap` / PE `VirtualAlloc`）；WASM 8MB 线性内存堆仍为 bump；`mh_alloc` 在溢出或映射失败时返回 0，helper 安全退化而不写空指针 |
 
 `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。外部运行时 `out` 链构造已改用 `mh_sb_*` builder（2 倍摊销 + 旧缓冲回收），摊销线性；通用 `txt` 的 `+` 表达式链仍逐次复制累计 O(n²) 字节，超长拼接建议用 `box` 或走 C 回退（详见「堆复用与字符串 builder」）。
 
@@ -477,7 +476,7 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 
 ## 15. Win64 调用栈对齐
 
-PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`callee` 入口 `rsp ≡ 8 mod 16`）。函数体起始 `rsp ≡ 8`，故 `ng_call_pad` 在 **`push_depth` 为偶数**时补 8 字节、`ng_call_unpad` 用同一判据恢复。早期实现按奇数补，基准反了：桩里一用 `movaps`（真实 Windows 的 `WriteFile` 等 API 内部常见）就会崩。全 IAT 桩动态回归（`tools/test_foreign_pe.py`）覆盖了该路径，正常值往返与 `E1071`/`E1072`/`E1073`/`E1074` 诊断均真跑通过；S7 扩展档（3 节、入口在堆之后）由同一副桩动态加载并真跑 spawn 全链路，是 29 项 IAT REL32 patch 的动态验证，另配「撤销 patch 必崩」负向夹具。
+PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`callee` 入口 `rsp ≡ 8 mod 16`）。函数体起始 `rsp ≡ 8`，故 `ng_call_pad` 在 **`push_depth` 为偶数**时补 8 字节、`ng_call_unpad` 用同一判据恢复。早期实现按奇数补，基准反了：桩里一用 `movaps`（真实 Windows 的 `WriteFile` 等 API 内部常见）就会崩。全 IAT 桩动态回归（`tools/test_foreign_pe.py`）覆盖了该路径，正常值往返与 `E1071`/`E1072`/`E1073`/`E1074` 诊断均真跑通过；S7 扩展档（3 节、入口在堆之后）由同一副桩动态加载并真跑 spawn 全链路，是 31 项 IAT REL32 patch 的动态验证，另配「撤销 patch 必崩」负向夹具。
 
 ---
 

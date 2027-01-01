@@ -17,6 +17,18 @@
 #include "maz_native_helpers.c"
 #include <windows.h>
 
+/* S8+: PE 侧堆增长走 kernel32 VirtualAlloc/VirtualFree (新增 2 项 IAT)。
+ * MEM_COMMIT|MEM_RESERVE=0x3000, PAGE_READWRITE=4; MEM_RELEASE=0x8000。
+ * 与 ELF 侧同构: 返回页对齐基址, 失败返回 0, helper 安全退化。 */
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_heap_map(uint64_t bytes) {
+    void *p = VirtualAlloc(NULL, (SIZE_T)bytes, 0x3000u, 4u);
+    return (uint64_t)(uintptr_t)p;
+}
+__attribute__((used, noinline)) MAZ_ABI void mh_heap_unmap(uint64_t addr, uint64_t bytes) {
+    (void)bytes;
+    VirtualFree((void *)(uintptr_t)addr, 0, 0x8000u);
+}
+
 #define FR_HTTPS_GET_MAGIC  0x4D415A4854545047ull  /* "MAZHTTPG" */
 #define FR_HTTPS_POST_MAGIC 0x4D415A4854545050ull  /* "MAZHTTPP" */
 

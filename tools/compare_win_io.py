@@ -84,7 +84,7 @@ FIXTURES = [
 ''', '42\nhello_win\n', ['io_out.txt']),
 ]
 
-# P3: 原生 PE 的 kernel32 导入表扩到 15 项 (新增 spawn/双管道/等待 9 项)
+# P3/S8+: 原生 PE 的 kernel32 导入表扩到 17 项 (P3 spawn 9 项 + S8+ 堆增长 2 项)
 IO_APIS = {'kernel32.dll!readfile', 'kernel32.dll!writefile',
            'kernel32.dll!createfilea', 'kernel32.dll!getfilesize',
            'kernel32.dll!closehandle', 'kernel32.dll!getstdhandle'}
@@ -92,7 +92,8 @@ FOREIGN_APIS = {'kernel32.dll!createpipe', 'kernel32.dll!sethandleinformation',
                 'kernel32.dll!createprocessa', 'kernel32.dll!peeknamedpipe',
                 'kernel32.dll!waitforsingleobject', 'kernel32.dll!getexitcodeprocess',
                 'kernel32.dll!terminateprocess', 'kernel32.dll!gettickcount'}
-PE_IMPORT_NAMES = IO_APIS | FOREIGN_APIS | {'kernel32.dll!exitprocess'}
+HEAP_APIS = {'kernel32.dll!virtualalloc', 'kernel32.dll!virtualfree'}
+PE_IMPORT_NAMES = IO_APIS | FOREIGN_APIS | HEAP_APIS | {'kernel32.dll!exitprocess'}
 
 def run(cmd, cwd=None, stdin=b'', env=None):
     p = subprocess.run(cmd, cwd=cwd, input=stdin, stdout=subprocess.PIPE,
@@ -187,7 +188,7 @@ def pe_import_layout(path):
             n_imp += 1
     checks = [
         (oft == 0x1200, 'ILT RVA=0x%x' % oft),
-        (ft == 0x1280, 'IAT RVA=0x%x' % ft),
+        (ft == 0x1300, 'IAT RVA=0x%x' % ft),
         (oft != ft, 'ILT/IAT 分离'),
         (hn_end < oft, 'hint-name 不侵入 ILT (end=0x%x)' % hn_end),
         (ft + (n_imp + 1) * 8 <= 0x1400, 'IAT 不越过导入区'),
@@ -403,7 +404,7 @@ def main():
             print('  证据 (2) 直译 ELF vs 直译 PE   : 数据段逐字节一致 (同一份 nc_layout_data)')
             print('  证据 (3) 直译 PE kernel32 导入: %d 项齐备 (含 P3 spawn/双管道/等待), 零 CRT' %
                   len(PE_IMPORT_NAMES))
-            print('  证据 (3b) P3/R3 重布局: ILT 0x1200 / IAT 0x1280 分离, hint-name 不侵入, 代码段 0x1400')
+            print('  证据 (3b) P3/R3 重布局: ILT 0x1200 / IAT 0x1300 分离, hint-name 不侵入, 代码段 0x1400')
             print('  => 直译 .exe 与 C回退 .exe 语义一致; Windows 用户直接用原生 PE 即可,')
             print('     Linux 用户不必安装 Wine 也能确认这件事。')
         else:
