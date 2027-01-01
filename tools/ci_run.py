@@ -23,6 +23,7 @@ TESTS = [
     'test_semantic_check.py', 'test_diagnostics.py', 'test_target_dispatch.py',
     'test_doc_matrix.py',
     'test_code_size_limit.py',  # M2S7 代码规模分档
+    'test_heap_builder.py',  # M2S8 堆复用与字符串 builder
 ]
 # 不允许 SKIP 的关键项: M1 的三条可信底线 (S1/S2/S3)
 CRITICAL = {'test_semantic_check.py', 'test_diagnostics.py', 'test_target_dispatch.py'}

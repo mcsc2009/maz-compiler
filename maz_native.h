@@ -77,7 +77,7 @@ enum {
 #define NC_MAX_CODE_SIZE_PE  (0x4000u - NC_PE_CODE_RVA)   /* 0x2C00 = 11264B */
 #define NC_MAX_CODE_SIZE_ELF (0x4000u - 0x100u)            /* 0x3F00 = 16128B */
 /* S7 档 1 (扩展档): 代码整体搬到堆之后 (RVA 0x2014000), 数据段与堆的绝对
- * 地址保持不变, helper blob 的 0x404000 / 0x414000 / 0x2414000 硬编码仍有效。
+ * 地址保持不变, helper blob 的 0x404000 / 0x414100 / 0x2414000 硬编码仍有效。
  * ELF 加第 2 个 PT_LOAD, PE 加第 3 个 .text2 节; PE helper blob 内指向 IAT
  * 槽位的 REL32 由 nc_emit_helpers 按新代码基址 patch (导出表见
  * maz_native_helpers_win.h 的 maz_helper_win_iat_patch_*)。 */
@@ -92,7 +92,8 @@ enum {
  *   +0x98           : 堆越界保护开关
  *   +0xA0..+0xC0    : P3 foreign 运行时 scratch (cursor/end/status/parse_err)
  *   +0xC0..+0x10000 : 字符串常量区 (~64KB)
- *   +0x10000        : 堆基址 0x414000, 堆上限 0x2414000 (32MB, BSS 零填充)
+ *   +0x10000        : S8 堆元数据 (0x414000, 256B, BSS 零填充)
+ *   +0x10100        : 堆块起点 0x414100, 堆上限 0x2414000 (32MB, BSS 零填充)
  * 堆放在文件数据之后, 由 ELF p_memsz / PE VirtualSize 声明为 BSS,
  * 因此 32MB 堆不会撑大输出文件; 越界时 mh_alloc 返回 0, 不会写空指针。 */
 #define NC_HEAP_PTR_ADDR NC_DATA_ADDR
@@ -104,9 +105,10 @@ enum {
 #define NC_FR_STATUS     (NC_DATA_ADDR + 0xB0ull)
 #define NC_FR_PERR       (NC_DATA_ADDR + 0xB8ull)
 #define NC_STR_BASE      (NC_DATA_ADDR + 0xC0ull)
-#define NC_HEAP_BASE     (NC_DATA_ADDR + 0x10000ull)
+#define NC_HEAP_META     (NC_DATA_ADDR + 0x10000ull)  /* 0x414000: S8 元数据保留区 */
+#define NC_HEAP_BASE     (NC_DATA_ADDR + 0x10100ull)  /* 0x414100: 实际块起点 */
 #define NC_HEAP_LIMIT    (NC_DATA_ADDR + 0x2010000ull)
-#define NC_DATA_FILE_END NC_HEAP_BASE
+#define NC_DATA_FILE_END NC_HEAP_META  /* 文件内数据到常量区末; 其余全 BSS */
 /* 以下为编译器内部表容量, 均堆分配 (见 NC), 提高上限不会撑爆栈 */
 #define NC_MAX_LOCALS    2048
 #define NC_MAX_FUNCS     256
@@ -161,7 +163,7 @@ typedef struct {
 
     NCStr *strs; int nstrs;
     uint64_t itoa_buf_addr, ftoa_buf_addr, written_addr, nl_addr;
-    uint64_t heap_ptr_addr, heap_base; /* bump 堆: [堆顶指针][堆空间] */
+    uint64_t heap_ptr_addr, heap_base; /* S8: [bump 堆顶][freelist+块堆] */
 
     NCFunc *funcs; int nfuncs;
     int helper_pi, helper_ps, helper_base;
@@ -1598,10 +1600,14 @@ static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
     Stmt *body = s->u.run_block.body;
     Stmt *inner = (body && body->type == STMT_BLOCK) ? body->u.block.body : body;
 
-    /* acc = "" 压在栈上: [rsp]=ptr, [rsp+8]=len */
+    /* S8: builder 取代 acc = concat(acc, item) 的逐次复制 (O(n^2) → 摊销线性)。
+     * 仍占 2 个栈槽以保持 push_depth 奇偶 (Win64 ng_call_pad 栈对齐契约):
+     * [rsp]=占位, [rsp+8]=sb handle。 */
+    ng_call_h(c, MH_IDX_SB_NEW);         /* rax = sb */
+    x_mov_r64_r64(c, X_R12, X_RAX);     /* callee-saved: helper 调用后仍持有 sb */
+    x_push(c, X_RAX); c->push_depth++;
     x_mov_r_imm32(c, X_RAX, 0);
-    x_push(c, X_RAX); c->push_depth++;   /* len */
-    x_push(c, X_RAX); c->push_depth++;   /* ptr */
+    x_push(c, X_RAX); c->push_depth++;   /* 占位 */
 
     /* ---- 写侧: out 链每个值 item 各占一行; next 为 no-op ---- */
     for (Stmt *p = inner; p; p = p->next) {
@@ -1636,31 +1642,28 @@ static int ng_foreign_run(NC *c, Stmt *s, char *err, int errsz) {
                 }
             } else continue;
 
-            /* acc = concat(acc, item) */
-            x_push(c, X_RDX); c->push_depth++;  /* ilen */
-            x_push(c, X_RAX); c->push_depth++;  /* iptr */
-            x_pop(c, X_R9); c->push_depth--;    /* r9 = iptr */
-            x_pop(c, X_R8); c->push_depth--;    /* r8 = ilen */
-            x_pop(c, X_RDI); c->push_depth--;   /* rdi = acc ptr */
-            x_pop(c, X_RSI); c->push_depth--;   /* rsi = acc len */
-            x_mov_r64_r64(c, X_RDX, X_R9);
-            x_mov_r64_r64(c, X_RCX, X_R8);
-            ng_call_h(c, MH_IDX_STR_CONCAT);     /* rax=newptr, rdx=newlen */
-            /* acc = concat(acc, "\n") */
-            x_push(c, X_RDX); c->push_depth++;
-            x_push(c, X_RAX); c->push_depth++;
-            x_pop(c, X_RDI); c->push_depth--;
-            x_pop(c, X_RSI); c->push_depth--;
+            /* S8: sb.append(item) —— rdi=sb, rsi=iptr, rdx=ilen */
+            x_mov_r64_r64(c, X_RCX, X_RDX);          /* 暂存 ilen */
+            x_mov_r64_r64(c, X_RSI, X_RAX);          /* iptr */
+            x_mov_r64_r64(c, X_RDI, X_R12);          /* sb (callee-saved r12) */
+            x_mov_r64_r64(c, X_RDX, X_RCX);
+            ng_call_h(c, MH_IDX_SB_APPEND);
+            /* sb.append("\n"): 每个值一行 */
+            x_mov_r64_r64(c, X_RDI, X_R12);
             int si = nc_add_string(c, "\n");
             x_mov_rax_imm64(c, c->strs[si].addr);
-            x_mov_r64_r64(c, X_RDX, X_RAX);
-            x_mov_r_imm32_se(c, X_RCX, 1);
-            ng_call_h(c, MH_IDX_STR_CONCAT);
-            /* 放回 acc: [rsp]=ptr, [rsp+8]=len */
-            x_push(c, X_RDX); c->push_depth++;
-            x_push(c, X_RAX); c->push_depth++;
+            x_mov_r64_r64(c, X_RSI, X_RAX);
+            x_mov_r_imm32_se(c, X_RDX, 1);
+            ng_call_h(c, MH_IDX_SB_APPEND);
         }
     }
+
+    /* S8: 冻结 builder → MazStr (rax=ptr, rdx=len), 放回原 acc 栈布局 */
+    x_pop(c, X_RAX); c->push_depth--;   /* 丢弃占位 */
+    x_pop(c, X_RDI); c->push_depth--;   /* sb */
+    ng_call_h(c, MH_IDX_SB_FINISH);
+    x_push(c, X_RDX); c->push_depth++;   /* len */
+    x_push(c, X_RAX); c->push_depth++;   /* ptr */
 
     /* ---- 六个参数: rdi=ip, rsi=ilen, rdx=sp, rcx=slen, r8=input, r9=inlen ---- */
     char alias_nm[256];

@@ -126,10 +126,14 @@ Key implementation files:
 | Icon single source / derivatives / `.rsrc` wiring | native | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / kernel statements | **C fallback** (`E2001`, only for legal but unimplemented constructs) | `test_foreign_elf.py` / `test_p6_release.py` |
 | Code-size tiers (compact / extended, 5k-line programs via the direct back end) | native | `test_code_size_limit.py` / `test_foreign_pe.py` (extended-tier spawn, full IAT stub dynamic run) |
+| Heap reuse (freelist + splitting + basic free), amortized string builder | native (ELF/PE helpers, within 32MB BSS); WASM still bump | `test_heap_builder.py` |
 | `generic` generics, WASM kernel privileged instructions | **unsupported** (`E1016` / `E3010`) | `test_trust_me.py` / `test_kernel.py` |
 | CI suite list, explicit SKIP reporting, prebuilt smoke | native | `test_p6_release.py` / `test_doc_matrix.py` |
 
 The states are not rhetoric: `native` vs `C fallback` is delimited by `E2001` and `E1099`, and `unsupported` must carry a dedicated E-code with non-zero exit and no artifact.
+
+**Heap reuse and string builder (S8)**: the 32MB BSS heap of ELF/PE is no longer a monotonic bump — each block carries an 8-byte `[size|USED]` header, `mh_free` validates it and pushes it onto a singly-linked freelist, and `mh_alloc` first tries first-fit with splitting before advancing the bump pointer; `mh_heap_stat` exposes used/reused/peak/free_blocks for benchmarks. Heap metadata occupies `0x414000..0x414100` (BSS zero-fill), with the actual block start at `0x414100`. **No new IAT imports**, so the heap cannot literally grow beyond the 32MB BSS; "growth" is delivered as in-heap reuse that removes monotonic exhaustion. The `mh_sb_new/append/finish` string builder grows geometrically and recycles old buffers via `mh_free`; the `acc = concat(acc, item)` accumulation in external-runtime `out` chains (the most concentrated O(n²) case) now uses it and is amortized linear. **Generic `txt` `+` expression chains still copy repeatedly**, and WASM still uses an 8MB bump heap.
+
 
 **Code-size tiers (S7)**: in the compact tier code follows the file header and data stays at RVA `0x4000` (a gap of ELF `0x3F00` / PE `0x2C00`); beyond that gap the **extended tier** moves the whole code block past the heap to RVA `0x2014000`. Data/heap absolute addresses are unchanged, ELF gains a second `PT_LOAD` and PE a third `.text2` section, and no 32MB BSS hole is written to the file. REL32 entries in the PE helper blob that point at IAT slots are patched by the codegen layer against the new code base (offset table exported by `gen_helpers_win.py`); neither blob's machine-code bytes change. So 5k–10k-line programs no longer fall back to C; only the 8MB absolute guard limit does.
 
@@ -353,7 +357,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **21 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **22 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -378,6 +382,7 @@ The repository ships **21 self-contained regression suites** (they build `mazc` 
 | `test_target_dispatch.py` | M1S3 exact target dispatch, artifact-header assertions, false-success guard |
 | `test_doc_matrix.py` | M1S5 bilingual doc assertions (three states, diagnostics table, version state, stale numbers) |
 | `test_code_size_limit.py` | M2S7 code-size tiers (5k-line ELF real run, PE 3 sections + IAT REL32 patch, compact tier non-regression) |
+| `test_heap_builder.py` | M2S8 heap reuse (free/split/double free/overflow) + builder amortization, long out chain on three paths |
 
 Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 
@@ -436,9 +441,9 @@ Three cracks once appeared between the direct back end and the C fallback; all a
 |------|------------------|
 | `int` width | **32-bit signed** (same as `s32`); direct ELF/PE/WASM apply 32-bit signed truncation to variables, arithmetic results, literal output, function arguments and returns, matching C fallback `int` and LLVM IR `i32`. `long` / `u64` / `s64` remain 64-bit |
 | `double` output | Fixed point with at most 6 decimals, trailing zeros trimmed (`\|v\|>1e18` prints `inf`, NaN prints `nan`); C fallback emits literals with `%.17g` to preserve IEEE754 round-trip |
-| Heap bounds | 32MB BSS heap after the ELF/PE data section (does not enlarge the output file), 8MB linear-memory heap on WASM; `mh_alloc` returns 0 on overflow and helpers degrade safely instead of writing to a null pointer |
+| Heap bounds | 32MB BSS heap after the ELF/PE data section (does not enlarge the output file), with freelist reuse/splitting/basic free since S8; WASM keeps an 8MB bump heap; `mh_alloc` returns 0 on overflow and helpers degrade safely instead of writing to a null pointer |
 
-Five workloads — `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` — produce byte-identical output on direct ELF, C fallback and WASM. String concatenation still uses bump allocation with O(n²) cumulative copying; use `box` or the C fallback for very long concatenations.
+Five workloads — `int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` — produce byte-identical output on direct ELF, C fallback and WASM. External-runtime `out` chain construction now uses the `mh_sb_*` builder (geometric growth + recycling old buffers) and is amortized linear; generic `txt` `+` expression chains still copy O(n²) bytes cumulatively, so use `box` or the C fallback for very long concatenations (see "Heap reuse and string builder").
 
 One implementation discipline: the "target type hint" at a use site is stored in `Expr.coerce_type` and **never overwrites** `value_type` (the real inferred type, also the fallback basis of the `(name, type)` composite key). Mixing the two makes `nl_find_ident()` look up a declared-type slot with a target type and fail with "variable not registered".
 

@@ -377,8 +377,8 @@ main {
         arr = re.search(r'maz_helper_win_offs\[MAZ_HELPER_WIN_COUNT\] = \{(.*?)\};',
                         win_h, re.S).group(1)
         offs = [int(x) for x in re.findall(r'\d+', arr)]
-        check('P3 helper blob 27 个入口且尺寸可信',
-              len(offs) == 27 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
+        check('P3 helper blob 32 个入口且尺寸可信 (S8 末尾追加 5 项)',
+              len(offs) == 32 and blob_size >= offs[-1], 'size=%d n=%d' % (blob_size, len(offs)))
         blob = d[code_off:code_off + blob_size]
         # ff 15 <rel32> → call qword [rip+rel32]; 目标必须落在 IAT 槽位
         iat_targets = []
@@ -422,7 +422,7 @@ int main(int argc, char **argv) {
     fseek(f, (long)strtoul(argv[2], 0, 0), SEEK_SET); /* .data 原始内容 */
     fread((void*)DATA, 1, 0x10000, f);
     fclose(f);
-    *(volatile uint64_t*)0x404000ull = 0x414000ull;   /* heap_ptr */
+    *(volatile uint64_t*)0x404000ull = 0x414100ull;   /* heap_ptr (S8 块起点) */
     *(volatile unsigned char*)0x404098ull = 1;        /* HEAP_CHECK */
     Fn0 next = (Fn0)(CODE + @NEXT@);
     Fn2 atoi_ = (Fn2)(CODE + @ATOI@);

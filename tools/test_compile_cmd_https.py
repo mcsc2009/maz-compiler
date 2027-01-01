@@ -209,9 +209,9 @@ function other() -> int {
         check('B11 NW_IMPORTS 13 且宿主实现 https_get/post',
               '#define NW_IMPORTS 13' in native and 'wasmHttps' in js
               and '"https_get"' in native and '"https_post"' in native)
-        check('B12 两份 blob 头 27 入口且 MH_IDX_HTTPS=26',
-              'MH_IDX_HTTPS = 26' in hh and 'MH_COUNT = 27' in hh
-              and 'MAZ_HELPER_WIN_COUNT 27' in wh)
+        check('B12 两份 blob 头 32 入口且 MH_IDX_HTTPS=26 (S8 末尾追加 5 项)',
+              'MH_IDX_HTTPS = 26' in hh and 'MH_COUNT = 32' in hh
+              and 'MAZ_HELPER_WIN_COUNT 32' in wh)
         check('B13 helper 源码含 mh_https (ELF 裸 syscall / PE 复用 IAT)',
               'mh_https' in open(os.path.join(ROOT, 'maz_native_helpers.c'), encoding='utf-8').read()
               and 'mh_https' in open(os.path.join(ROOT, 'maz_native_helpers_win.c'), encoding='utf-8').read())

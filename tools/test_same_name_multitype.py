@@ -56,24 +56,45 @@ static void segv(int s, siginfo_t *si, void *v) {
 int main(int argc, char **argv) {
     struct sigaction sa = {0};
     sa.sa_sigaction = segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, 0);
-    size_t span = 0x2414000ull - BASE;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { fprintf(stderr, "[stub] open pe fail\n"); return 2; }
+    uint32_t peh, ep_rva;
+    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
+    uint32_t coff = peh + 4;
+    uint16_t nsec, optsz;
+    fseek(f, coff + 2, SEEK_SET);  fread(&nsec, 2, 1, f);
+    fseek(f, coff + 16, SEEK_SET); fread(&optsz, 2, 1, f);
+    uint32_t opt = coff + 20, sh = opt + optsz;
+    fseek(f, opt + 16, SEEK_SET);  fread(&ep_rva, 4, 1, f);
+    /* S7/S8: 节数可为 2 (紧凑档) 或 3 (扩展档 .text2); 逐节读头,
+     * span 由最大 RVA+max(vsize,rsize) 动态算出, 覆盖堆之后的代码段。 */
+    typedef struct { uint32_t vsize, vaddr, rsize, roff; } SEC;
+    SEC secs[8];
+    if (nsec > 8) { fprintf(stderr, "[stub] too many sections\n"); return 2; }
+    uint64_t maxend = 0;
+    for (int i = 0; i < nsec; i++) {
+        unsigned char h[40];
+        fseek(f, sh + i * 40, SEEK_SET); fread(h, 1, 40, f);
+        secs[i].vsize = *(uint32_t*)(h + 8);
+        secs[i].vaddr = *(uint32_t*)(h + 12);
+        secs[i].rsize = *(uint32_t*)(h + 16);
+        secs[i].roff  = *(uint32_t*)(h + 20);
+        uint64_t end = (uint64_t)secs[i].vaddr +
+                       (secs[i].vsize > secs[i].rsize ? secs[i].vsize : secs[i].rsize);
+        if (end > maxend) maxend = end;
+    }
+    size_t span = (size_t)((maxend + 0xFFFull) & ~(uint64_t)0xFFF);
+    if (span < 0x2014000ull) span = 0x2014000ull; /* 至少覆盖 32MB 堆 BSS */
     void *m = mmap((void*)BASE, span, PROT_READ|PROT_WRITE|PROT_EXEC,
                    MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
     if (m != (void*)BASE) { fprintf(stderr, "[stub] mmap fail\n"); return 2; }
-    FILE *f = fopen(argv[1], "rb");
-    uint32_t peh, ep_rva;
-    fseek(f, 0x3c, SEEK_SET); fread(&peh, 4, 1, f);
-    fseek(f, peh + 24 + 16, SEEK_SET); fread(&ep_rva, 4, 1, f);
-    uint32_t sh = peh + 24 + 240;   /* opt_size=240, 2 个节头 */
-    uint32_t t_vsize, t_vaddr, t_rsize, t_roff, d_vsize, d_vaddr, d_rsize, d_roff;
-    fseek(f, sh + 8, SEEK_SET);
-    fread(&t_vsize,4,1,f); fread(&t_vaddr,4,1,f); fread(&t_rsize,4,1,f); fread(&t_roff,4,1,f);
-    fseek(f, sh + 40 + 8, SEEK_SET);
-    fread(&d_vsize,4,1,f); fread(&d_vaddr,4,1,f); fread(&d_rsize,4,1,f); fread(&d_roff,4,1,f);
-    fseek(f, t_roff, SEEK_SET);
-    fread((void*)(BASE + t_vaddr), 1, t_rsize, f);
-    fseek(f, d_roff, SEEK_SET);
-    fread((void*)(BASE + d_vaddr), 1, d_rsize < 0x10000 ? d_rsize : 0x10000, f);
+    for (int i = 0; i < nsec; i++) {
+        size_t nread = secs[i].rsize;
+        /* .data 的 VirtualSize 是 32MB BSS (零填充), 文件内只有 64KB 有效数据 */
+        if (secs[i].vaddr == 0x4000 && nread > 0x10000) nread = 0x10000;
+        fseek(f, secs[i].roff, SEEK_SET);
+        fread((void*)(BASE + secs[i].vaddr), 1, nread, f);
+    }
     fclose(f);
     /* IAT 15 槽 @ 0x401280; 只桩输出三件套, 其余返回 0 */
     volatile uint64_t *iat = (volatile uint64_t *)0x401280ull;

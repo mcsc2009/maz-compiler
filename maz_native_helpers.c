@@ -13,11 +13,16 @@
  *   - 编译后目标文件必须无重定位 (objdump -r 为空)
  *
  * 数据段布局 (ELF/PE 均为 NC_DATA_ADDR = 0x404000):
- *   0x404000              : heap_ptr (uint64, 当前堆顶)
+ *   0x404000              : heap_ptr (uint64, 当前 bump 堆顶)
  *   0x404008 .. 0x404098  : itoa/ftoa/written/nl 缓冲
- *   0x4040A0 .. 0x414000  : 字符串常量区 (~64KB, 写在文件里)
- *   0x414000 .. 0x2414000 : 堆空间 (32MB, BSS 零填充, 不撑大输出文件)
- * 堆从常量区之后开始, 越界时 mh_alloc 返回 0, 各 helper 安全退化而不写空指针。
+ *   0x404098              : HEAP_CHECK 开关
+ *   0x4040A0 .. 0x4040C0  : P3 foreign 运行时 scratch
+ *   0x4040C0 .. 0x414000  : 字符串常量区 (~64KB, 写在文件里)
+ *   0x414000 .. 0x414100  : S8 堆元数据 (BSS 零填充, 256B)
+ *   0x414100 .. 0x2414000 : 堆空间 (32MB, BSS 零填充, 不撑大输出文件)
+ * S8: 堆不再是单调 bump —— 每个块带 8B 头 [size|USED], 释放后进入
+ * 单向 freelist, mh_alloc 先 first-fit + 切分复用, 未命中才推进 bump 顶。
+ * 越界或溢出时 mh_alloc 返回 0, 各 helper 安全退化而不写空指针。
  * ============================================================ */
 #include <stdint.h>
 
@@ -45,19 +50,136 @@ static inline int fr_bad_char(char ch) {
 
 #define HEAP_PTR_ADDR  (*(uint64_t *)0x404000ull)
 #define HEAP_CHECK     (*(uint8_t *)0x404098ull) /* 1=启用堆越界保护, 0=信任程序员(不检查) */
-#define HEAP_BASE      0x414000ull
-#define HEAP_LIMIT     0x2414000ull  /* HEAP_BASE + 32MB */
+#define HEAP_META      0x414000ull              /* S8 元数据保留区 (BSS 零填充) */
+#define HEAP_BASE      0x414100ull              /* 实际块分配起点 */
+#define HEAP_LIMIT     0x2414000ull             /* 32MB 堆上限 (BSS) */
+
+/* S8 堆元数据: freelist 头 + 三个可观测计数器 (供基准/断言读) */
+#define HM_FREE_HEAD   (*(volatile uint64_t *)(HEAP_META + 0))
+#define HM_USED        (*(volatile uint64_t *)(HEAP_META + 8))   /* bump 累计字节 */
+#define HM_REUSED      (*(volatile uint64_t *)(HEAP_META + 16))  /* freelist 复用字节 */
+#define HM_PEAK        (*(volatile uint64_t *)(HEAP_META + 24))  /* bump 顶峰值(绝对地址) */
+#define BLK_USED       1ull                                      /* 块头 size 低位 */
+#define BLK_SIZE(h)    ((h) & ~7ull)
 
 typedef struct { uint64_t ptr, len; } MazStr;
 typedef struct { int64_t *items; int64_t size; int64_t cap; } MazBox;
+typedef struct { uint64_t ptr, len, cap; } MazSB;  /* S8 字符串 builder */
 
-/* 8 字节对齐的 bump 分配; 越界或溢出返回 0 (调用方必须检查) */
+/* S8: first-fit 复用 freelist, 未命中才推进 bump 顶。
+ * 块布局: [p-8]=size|USED, [p..p+size-8)=数据; 空闲块 [p]=next。
+ * 返回数据指针 p+8 (8 对齐); 越界/溢出返回 0 (调用方必须检查)。 */
 __attribute__((used, noinline)) MAZ_ABI uint64_t mh_alloc(uint64_t size) {
+    uint64_t payload = (size + 7ull) & ~7ull;
+    if (payload < size) return 0;                 /* 加法溢出 */
+    uint64_t need = payload + 8ull;              /* 块头 8B */
+    uint64_t prev = 0, cur = HM_FREE_HEAD;
+    while (cur) {
+        uint64_t blk = cur - 8ull;
+        uint64_t csz = BLK_SIZE(*(volatile uint64_t *)blk);
+        uint64_t nxt = *(volatile uint64_t *)cur;
+        if (csz >= need) {
+            if (csz - need >= 16ull) {            /* 切分: 剩余块仍可容纳头+8B */
+                uint64_t rest = cur + need;
+                *(volatile uint64_t *)(rest - 8ull) = csz - need;
+                *(volatile uint64_t *)rest = nxt;
+                if (prev) *(volatile uint64_t *)prev = rest;
+                else HM_FREE_HEAD = rest;
+                *(volatile uint64_t *)blk = need | BLK_USED;
+            } else {
+                if (prev) *(volatile uint64_t *)prev = nxt;
+                else HM_FREE_HEAD = nxt;
+                *(volatile uint64_t *)blk = csz | BLK_USED;
+            }
+            HM_REUSED += csz;
+            return cur;
+        }
+        prev = cur;
+        cur = nxt;
+    }
     uint64_t p = HEAP_PTR_ADDR;
-    uint64_t n = (p + size + 7ull) & ~7ull;
-    if (HEAP_CHECK && (p < HEAP_BASE || n < p || n > HEAP_LIMIT)) return 0;
+    if (p < HEAP_BASE) p = HEAP_BASE;
+    uint64_t n = p + need;
+    if (n < p || n > HEAP_LIMIT) return 0;
+    if (HEAP_CHECK && p < HEAP_BASE) return 0;
+    *(volatile uint64_t *)p = need | BLK_USED;
     HEAP_PTR_ADDR = n;
+    HM_USED += need;
+    if (n > HM_PEAK) HM_PEAK = n;
+    return p + 8ull;
+}
+
+/* S8: 基本释放 —— 校验块头与范围后插回 freelist 头 (double free 安全)。
+ * 不合并相邻块 (first-fit + 切分已能覆盖拼接/box 扩容的复用场景)。 */
+__attribute__((used, noinline)) MAZ_ABI void mh_free(uint64_t ptr) {
+    if (!ptr) return;
+    uint64_t blk = ptr - 8ull;
+    if (blk < HEAP_BASE || blk + 8ull > HEAP_LIMIT) return;
+    uint64_t hdr = *(volatile uint64_t *)blk;
+    if (!(hdr & BLK_USED)) return;               /* 重复释放, 直接忽略 */
+    uint64_t sz = BLK_SIZE(hdr);
+    if (sz < 16ull || blk + sz > HEAP_LIMIT) return;
+    *(volatile uint64_t *)blk = sz;
+    *(volatile uint64_t *)ptr = HM_FREE_HEAD;
+    HM_FREE_HEAD = ptr;
+}
+
+/* S8: 堆统计 (供基准/回归断言): 0=used 1=reused 2=peak 3=free_blocks */
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_heap_stat(uint64_t which) {
+    if (which == 0) return HM_USED;
+    if (which == 1) return HM_REUSED;
+    if (which == 2) return (HM_PEAK > HEAP_BASE) ? (HM_PEAK - HEAP_BASE) : 0;
+    if (which == 3) {
+        uint64_t n = 0, cur = HM_FREE_HEAD;
+        while (cur && n < 0x100000ull) { n++; cur = *(volatile uint64_t *)cur; }
+        return n;
+    }
+    return 0;
+}
+
+/* ---- S8 字符串 builder: 2 倍摊销增长, 旧缓冲 mh_free 回收 ---- */
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_sb_new(void) {
+    uint64_t p = mh_alloc(24);
+    if (!p) return 0;
+    MazSB *b = (MazSB *)p;
+    b->ptr = 0; b->len = 0; b->cap = 0;
     return p;
+}
+
+__attribute__((used, noinline)) MAZ_ABI uint64_t mh_sb_append(uint64_t sb, uint64_t data, uint64_t len) {
+    if (!sb || !len || !data) return sb;
+    MazSB *b = (MazSB *)sb;
+    uint64_t need = b->len + len + 1ull;
+    if (need < b->len) return sb;
+    if (need > b->cap) {
+        uint64_t ncap = b->cap ? b->cap : 64ull;
+        while (ncap < need) {
+            uint64_t t = ncap * 2ull;
+            if (t < ncap) { ncap = need; break; }
+            ncap = t;
+        }
+        if (ncap > HEAP_LIMIT - HEAP_BASE) ncap = need;
+        uint64_t np = mh_alloc(ncap);
+        if (!np) return sb;
+        for (uint64_t i = 0; i < b->len; i++) ((char *)np)[i] = ((const char *)b->ptr)[i];
+        ((char *)np)[b->len] = 0;
+        if (b->ptr) mh_free(b->ptr);
+        b->ptr = np; b->cap = ncap;
+    }
+    const char *src = (const char *)data;
+    for (uint64_t i = 0; i < len; i++) ((char *)b->ptr)[b->len + i] = src[i];
+    b->len += len;
+    ((char *)b->ptr)[b->len] = 0;
+    return sb;
+}
+
+/* 冻结 builder: 返回 MazStr (rax=ptr, rdx=len), 与 mh_str_concat ABI 一致 */
+__attribute__((used, noinline)) MAZ_ABI MazStr mh_sb_finish(uint64_t sb) {
+    MazStr r; r.ptr = 0; r.len = 0;
+    if (!sb) return r;
+    MazSB *b = (MazSB *)sb;
+    r.ptr = b->ptr; r.len = b->len;
+    return r;
 }
 
 /* ---- 字符串 ---- */

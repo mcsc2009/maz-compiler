@@ -126,10 +126,14 @@
 | 图标单源与派生一致性、`.rsrc` 接入 | 原生支持 | `test_icon_assets.py` |
 | `try` / `?` / `extern` / `arena` / 内核语句 | **回退 C**（`E2001`，只对合法但未实现的构造） | `test_foreign_elf.py` / `test_p6_release.py` |
 | 代码规模分档（紧凑档 / 扩展档，5k 行级程序零依赖直译） | 原生支持 | `test_code_size_limit.py` / `test_foreign_pe.py`（扩展档 spawn 全 IAT 桩动态执行） |
+| 堆复用（freelist + 切分 + 基本释放）、字符串 builder 摊销增长 | 原生支持（ELF/PE helper，32MB BSS 内）；WASM 仍 bump | `test_heap_builder.py` |
 | `generic` 泛型、WASM 内核特权指令 | **不支持**（`E1016` / `E3010`） | `test_trust_me.py` / `test_kernel.py` |
 | CI 清单、SKIP 显式汇总、预编译冒烟 | 原生支持 | `test_p6_release.py` / `test_doc_matrix.py` |
 
 三态不是修辞：`原生支持` 与 `回退 C` 的分界由 `E2001` 与 `E1099` 划定，`不支持` 必须给专属 E 码且非 0 退出、不产产物。
+
+**堆复用与字符串 builder（S8）**：ELF/PE 的 32MB BSS 堆不再是单调 bump——每个块带 8B 头 `[size|USED]`，`mh_free` 校验后插回单向 freelist，`mh_alloc` 先 first-fit 命中、可切分剩余块，未命中才推进堆顶；`mh_heap_stat` 暴露 used/reused/peak/free_blocks 供基准断言。堆元数据占 `0x414000..0x414100`（BSS 零填充），实际块起点 `0x414100`。**不新增 IAT 导入项**，因此不能真"增长"出 32MB BSS 之外；增长语义以"堆内复用消除单调耗尽"落地。字符串 builder `mh_sb_new/append/finish` 按 2 倍摊销扩容、旧缓冲 `mh_free` 回收，外部运行时 `out` 链的 `acc = concat(acc, item)` 累加（最集中的 O(n²)）已改用它，摊销线性；**通用 `txt` 的 `+` 表达式链仍逐次复制**，WASM 侧仍是 8MB bump 堆。
+
 
 **代码规模分档（S7）**：紧凑档代码紧接文件头，数据段固定在 RVA `0x4000`（ELF `0x3F00` / PE `0x2C00` 的间距）；超过该间距就切到**扩展档**——代码整体搬到堆之后 RVA `0x2014000`，数据段与堆的绝对地址保持不变，ELF 加第 2 个 `PT_LOAD`、PE 加第 3 个 `.text2` 节，文件里不写 32MB BSS 空洞。PE helper blob 内指向 IAT 槽位的 REL32 由生成层按新代码基址 patch（偏移表由 `gen_helpers_win.py` 导出），两份 blob 的机器码字节不变。因此 5k–10k 行程序不再回退 C；仅当代码超过 8MB 绝对保护上限才回退。
 
@@ -367,7 +371,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **21 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **22 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -392,6 +396,7 @@ maz/
 | `test_target_dispatch.py` | M1S3 目标精确分派、产物头字段断言、假成功防线 |
 | `test_doc_matrix.py` | M1S5 中英双文文档断言（三态、诊断表、版本口径、旧数字） |
 | `test_code_size_limit.py` | M2S7 代码规模分档（5k 行 ELF 真跑、PE 三节与 IAT REL32 patch、紧凑档不回归） |
+| `test_heap_builder.py` | M2S8 堆复用（free/切分/double free/越界）与 builder 摊销、长 out 链三路径一致 |
 
 辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
@@ -450,9 +455,9 @@ python3 gen_helpers_win.py /tmp/hw.o maz_native_helpers_win.h
 |------|----------|
 | `int` 宽度 | **32 位有符号**（与 `s32` 一致）；直译 ELF/PE/WASM 对变量、算术结果、字面量输出、函数参数与返回值做 32 位符号截断，与 C 回退 `int`、LLVM IR `i32` 对齐。`long` / `u64` / `s64` 仍为 64 位 |
 | `double` 输出 | 定点最多 6 位小数、去尾零（`\|v\|>1e18` 输出 `inf`，NaN 输出 `nan`）；C 回退字面量改用 `%.17g` 发射以保 IEEE754 round-trip |
-| 堆边界 | ELF/PE 数据段之后 32MB BSS 堆（不撑大输出文件）、WASM 8MB 线性内存堆；`mh_alloc` 越界返回 0，helper 安全退化而不写空指针 |
+| 堆边界 | ELF/PE 数据段之后 32MB BSS 堆（不撑大输出文件），S8 起带 freelist 复用/切分/基本释放；WASM 8MB 线性内存堆仍为 bump；`mh_alloc` 越界返回 0，helper 安全退化而不写空指针 |
 
-`int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。字符串拼接仍为 bump 分配、逐次复制累计 O(n²) 字节；超长拼接建议用 `box` 或走 C 回退。
+`int_loop` / `f64_loop` / `str_concat` / `ptr_scan` / `struct_rw` 五个 workload 在直译 ELF、C 回退、WASM 三路径输出逐字一致。外部运行时 `out` 链构造已改用 `mh_sb_*` builder（2 倍摊销 + 旧缓冲回收），摊销线性；通用 `txt` 的 `+` 表达式链仍逐次复制累计 O(n²) 字节，超长拼接建议用 `box` 或走 C 回退（详见「堆复用与字符串 builder」）。
 
 另有一条实现纪律：使用点的「目标类型提示」记录在 `Expr.coerce_type`，**不覆盖** `value_type`（真实推断类型，也是 `(name, type)` 复合键的退化依据）。混用两者会让 `nl_find_ident()` 拿目标类型去查声明类型的槽，落空报「变量未登记」。
 

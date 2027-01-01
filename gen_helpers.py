@@ -49,6 +49,8 @@ ORDER = [
     'mh_round',
     # https_* 直译 (禁长链后交给直译后端); 两侧 ORDER 必须一致
     'mh_https',
+    # S8: 堆复用 / 统计 / 字符串 builder (两侧 ORDER 必须一致, 末尾追加)
+    'mh_free', 'mh_heap_stat', 'mh_sb_new', 'mh_sb_append', 'mh_sb_finish',
 ]
 text_secs = {s['sname'][6:]: s for s in secs if s['sname'].startswith('.text.mh_')}
 rodata_secs = [s for s in secs if s['sname'].startswith('.rodata')]
