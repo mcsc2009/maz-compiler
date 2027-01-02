@@ -11,7 +11,7 @@
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current mainline source. **v1.1.0** is the latest GitHub Release (the M1 "trustworthy" edition); the `buf(N)` type, `let` variable transforms, bilingual docs, icon integration and the M1 baseline (S1 semantic checks, S2 diagnostics contract, S3 target dispatch, S4 CI) are all merged into `master` and shipped with this release. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **v1.2.0** is the latest GitHub Release (the M2 "zero-dependency usability" edition); the M1 baseline and all M2 steps (code-size tiers, heap reuse and growth, the stdlib three-state matrix, `wasm32-wasi`, the shared GUI/CLI driver, `maz.toml` and the `mazc build` offline lock) are merged into `master` and shipped with this release. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -205,7 +205,7 @@ The Releases page provides three archives (Linux is the primary platform):
 >
 > Do not copy the exe out on its own; keep the whole `build/` or `build-linux/` directory.
 >
-> **Asset commit**: the three archives currently on the v1.1.0 Release page were rebuilt at `5ebc4b5` (M2S13); the Release tag still points to `b6c31cc` (M1 "trustworthy").
+> **Asset commit**: the three archives on the v1.2.0 Release were rebuilt from this delivery commit; the v1.1.0 tag still points to `b6c31cc` (M1 "trustworthy"), and its older assets were once replaced by `5ebc4b5` (M2S13).
 
 ### 6.2 Building from source
 
@@ -551,6 +551,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
 | v1.0.4 | `5a185ea` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
 | **v1.1.0** | `b6c31cc` | M1 "trustworthy": independent semantic pass, stable diagnostics contract, exact `--target` dispatch with header verification, CI + prebuilt smoke, bilingual docs three-state matrix, 20-suite regression review |
+| **v1.2.0** | `master` | M2 "zero-dependency usability": code-size tiers with PE extended-tier full-IAT-stub dynamic execution, heap freelist reuse and mmap/VirtualAlloc growth, string builder, stdlib three-state matrix and core layer, the `wasm32-wasi` standard WASI target, shared GUI/CLI driver, `maz.toml` manifest with `mazc build` + `maz.lock` offline lock, a 4-module example project, 28-suite regression review |
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
@@ -562,7 +563,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
 | **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
 
-**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (M1 "trustworthy") and its tag points to `b6c31cc`. **Asset commit**: the three archives on the v1.1.0 Release page were rebuilt and replaced from the current source at **`5ebc4b5` (M2S13)**, so the assets correspond to `5ebc4b5` while the tag corresponds to `b6c31cc`; neither is a new Release, and the mainline source catches up with the assets once the code is pushed. M2 "zero-dependency usability" steps S7-S13 have landed on `master` (code-size tiers, heap reuse and growth, the stdlib three-state matrix, the `wasm32-wasi` standard WASI target, the shared GUI/CLI driver). S13 rebuilt both GUI binaries and all three archives from the current source as **source-shipped artifacts**. The docs do not invent a Release that does not exist yet.
+**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.2.0 is the latest GitHub Release** (M2 "zero-dependency usability") and its tag points to this delivery commit; the v1.1.0 tag still points to `b6c31cc`. **Asset commit**: the three v1.2.0 archives were rebuilt from this delivery commit and share its source with the tag; the older assets on the v1.1.0 page were once replaced at **`5ebc4b5` (M2S13)** (assets `5ebc4b5`, tag `b6c31cc`), a historical convention kept for traceability. M2 "zero-dependency usability" steps S7-S16 have all landed on `master`, with the S16 review of 28 suites (0 FAIL, explicit SKIP list). The docs do not invent a Release that does not exist yet.
 
 
 ---

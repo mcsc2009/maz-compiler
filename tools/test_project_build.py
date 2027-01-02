@@ -82,7 +82,7 @@ def main():
         lockp = os.path.join(proj, 'maz.lock')
         lock = open(lockp, encoding='utf-8').read() if os.path.exists(lockp) else ''
         check('C01 锁文件生成且头信息完整',
-              all(x in lock for x in ('maz-lock 1', 'compiler 1.1.0', 'manifest maz.toml',
+              all(x in lock for x in ('maz-lock 1', 'compiler 1.2.0', 'manifest maz.toml',
                                      'entry src/main.mz', 'target linux-x86_64', 'opt 2')),
               lock.splitlines()[:6])
         rows = re.findall(r'^file (\S+) (\d+) ([0-9a-f]{16})$', lock, re.M)
@@ -195,7 +195,7 @@ def main():
         r = run(['--target', 'linux-aarch64', 'src/main.mz'], cwd=proj)
         check('G02 --target 仍精确拒绝 (E1094)', r.returncode != 0 and 'E1094' in r.stderr, '')
         r = run(['--version'])
-        check('G03 --version 不回归', r.stdout.strip() == 'mazc 1.1.0', r.stdout.strip())
+        check('G03 --version 不回归', r.stdout.strip() == 'mazc 1.2.0', r.stdout.strip())
         r = run(['--help'])
         check('G04 --help 列出 build 子命令', 'build [--locked]' in r.stderr, '')
         bad_toml = os.path.join(proj, 'bad.toml')

@@ -91,21 +91,21 @@ def main():
                'c4e9f12', '621973c', 'b437e37')
     check('D01 版本历史中英双文补齐 M1 七个提交',
           all(c in rz for c in commits) and all(c in re_ for c in commits))
-    check('D02 状态口径段存在且 v1.1.0 是最新 GitHub Release',
-          '主线提交即视为已发布' in rz and 'v1.1.0 是最新' in rz
+    check('D02 状态口径段存在且 v1.2.0 是最新 GitHub Release',
+          '主线提交即视为已发布' in rz and 'v1.2.0 是最新' in rz
           and 'a mainline commit is considered released' in re_
-          and 'v1.1.0 is the latest GitHub Release' in re_)
+          and 'v1.2.0 is the latest GitHub Release' in re_)
     check('D03 不出现「未发布 / unreleased / not yet released」字样',
           not re.search(r'未发布|unreleased|not yet released', '\n'.join([rz, re_, lz, le])))
-    # v1.1.0 已由 R1 真实发布, 不再是「不存在的 Release」;
-    # 防线收敛为: 双文版本历史必须记 v1.1.0, 且不把后续里程碑 (v1.2.0 / v2.0.0)
-    # 写成已发布/本次发布/最新 Release。规划性提及 (分步计划稿) 不在本断言范围内。
-    check('D04 v1.1.0 已发布口径成立; 不编造后续 v1.2.0 / v2.0.0 Release',
-          '| **v1.1.0** | `b6c31cc` |' in rz and '| **v1.1.0** | `b6c31cc` |' in re_
-          and '`5ebc4b5`' in rz and '`5ebc4b5`' in re_  # 资产提交栏 (S13)
-          and not re.search(r'v1\.2\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
+    # v1.2.0 已由本次交付真实发布; 防线收敛为: 双文版本历史必须记 v1.2.0,
+    # 且不把后续里程碑 (v1.3.0 / v2.0.0) 写成已发布/本次发布/最新 Release。
+    # 规划性提及 (分步计划稿) 不在本断言范围内。
+    check('D04 v1.2.0 已发布口径成立; 不编造后续 v1.3.0 / v2.0.0 Release',
+          '| **v1.2.0** | `master` |' in rz and '| **v1.2.0** | `master` |' in re_
+          and '`5ebc4b5`' in rz and '`5ebc4b5`' in re_  # 历史资产提交栏 (S13)
+          and not re.search(r'v1\.3\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
           and not re.search(r'v2\.0\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
-          and not re.search(r'v1\.2\.0.{0,48}(is released|this release|the latest GitHub Release)', re_)
+          and not re.search(r'v1\.3\.0.{0,48}(is released|this release|the latest GitHub Release)', re_)
           and not re.search(r'v2\.0\.0.{0,48}(is released|this release|the latest GitHub Release)', re_))
 
     # ---------- E. 旧数字与 CI 清单一致性 ----------

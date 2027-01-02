@@ -157,7 +157,7 @@ def main():
         r = run(['--target', 'linux-aarch64', 'src/main.mz'], cwd=proj)
         check('E03 有清单时 --target 仍精确拒绝 (E1094)', r.returncode != 0 and 'E1094' in r.stderr, '')
         r = run(['--version'])
-        check('E04 --version 不回归', r.stdout.strip() == 'mazc 1.1.0', r.stdout.strip())
+        check('E04 --version 不回归', r.stdout.strip() == 'mazc 1.2.0', r.stdout.strip())
         r = run(['--help'])
         check('E05 --help 列出清单三个开关',
               all(x in r.stderr for x in ('--manifest', '--no-manifest', '--show-manifest')), '')

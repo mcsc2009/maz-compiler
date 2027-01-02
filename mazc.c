@@ -224,7 +224,7 @@ static int g_last_tok_col = 1; /* 最近消费 token 的 1-based 起始列 */
  * E 码表 g_ecodes[] 是稳定契约的一部分: --list-error-codes / JSON 的
  * title / doc 字段都取自它, 便于凭 E 码定位文档条目。
  * ==================================================== */
-#define MAZC_VERSION "1.1.0"
+#define MAZC_VERSION "1.2.0"
 typedef enum { DIAG_ERROR = 0, DIAG_WARNING = 1, DIAG_NOTE = 2 } DiagSeverity;
 static const char *diag_sev_name(DiagSeverity s) {
     return s == DIAG_WARNING ? "warning" : s == DIAG_NOTE ? "note" : "error";
