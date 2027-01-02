@@ -556,7 +556,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
 | **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
 
-**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (the M1 "trustworthy" edition with three archives and both rebuilt GUIs). The docs do not invent a Release that does not exist yet.
+**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (M1 "trustworthy"). M2 "zero-dependency usability" steps S7-S13 have landed on `master` (code-size tiers, heap reuse and growth, the stdlib three-state matrix, the `wasm32-wasi` standard WASI target, the shared GUI/CLI driver); S13 rebuilt both GUI binaries and all three archives from the current source as **source-shipped artifacts**, not a new Release. The docs do not invent a Release that does not exist yet.
 
 
 ---
