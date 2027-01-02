@@ -10408,10 +10408,12 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -c             编译为目标文件 (.o)，不链接\n");
     fprintf(stderr, "  -S             仅生成 LLVM IR (.ll)\n");
     fprintf(stderr, "  -C             生成 C 代码作为后备 (使用 cc/gcc 编译)\n");
+    fprintf(stderr, "  --emit-c-only  仅生成 C 源码 (.c), 不编译; GUI C 代码模式同源\n");
     fprintf(stderr, "  -g             生成调试信息\n");
     fprintf(stderr, "  -O<级别>       优化级别 (0-3, 默认 1 保守; -O2/-O3 激进但严格等价)\n");
     fprintf(stderr, "  --target <目标> 指定目标架构 (linux-x86_64 / windows-x86_64 / wasm32;\n");
-    fprintf(stderr, "                   别名 linux / windows / wasm; 不支持的架构明确报 E1094)\n");
+    fprintf(stderr, "                   wasm32-wasi; 别名 linux / windows / wasm / wasi;\n");
+    fprintf(stderr, "                   不支持的架构明确报 E1094)\n");
     fprintf(stderr, "  --force-c       强制走 C 工具链回退 (默认优先直译后端)\n");
     fprintf(stderr, "  --trust-me      信任程序员模式: 关闭全部编译期检查 (默认关闭)\n");
     fprintf(stderr, "  --allow-runtime 允许 set / let...run 调外部运行时 (默认关闭, 不复用 --trust-me)\n");
@@ -10444,12 +10446,15 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s --freestanding -e _start examples/kernel.txt -o kernel.elf  # 编译迷你内核\n", prog);
 }
 
-#ifndef MAZC_AS_LIBRARY
-int main(int argc, char **argv) {
+/* M2S12: CLI 与 GUI 共用的唯一驱动。GUI 编 mazc.c 时带 -DMAZC_AS_LIBRARY
+ * 去掉入口 main, 但保留本函数, 由 mazc_gui_run_cli 原样调用同一套选项解析、
+ * 语义检查、目标分派、后端选择与诊断输出 —— 不再有两套能力边界。 */
+static int maz_cli_main(int argc, char **argv) {
     const char *output = NULL;
     int compile_only = 0;
     int emit_ir = 0;
     int emit_c = 0;
+    int emit_c_only = 0;   /* M2S12: 仅生成 C 源码, 不编译 (GUI "C 代码(.c)" 模式同源) */
     int debug = 0;
     int opt_level = 1;  /* 默认开启基本优化 */
     const char *target_str = NULL;
@@ -10483,6 +10488,8 @@ int main(int argc, char **argv) {
                     g_target_wasm = 1;
                     target_str = NULL; /* WASM 不是 C 工具链宿主平台, 不向下传 --target */
                 }
+            } else if (strcmp(argv[i], "--emit-c-only") == 0) {
+                emit_c_only = 1;
             } else if (strcmp(argv[i], "--force-c") == 0) {
                 g_maz_force_c_backend = 1;
             } else if (strcmp(argv[i], "--trust-me") == 0 || strcmp(argv[i], "--unchecked") == 0) {
@@ -10578,6 +10585,26 @@ int main(int argc, char **argv) {
         else has_src = 1;
     }
 
+    if (emit_c_only) {
+        /* M2S12: 与 GUI 的 "C 代码(.c)" 模式共用同一导出函数 */
+        if (n_inputs != 1) {
+            diag_summary(3006, "--emit-c-only 模式一次只能吃一个文件");
+            return 1;
+        }
+        char *out = (char*)output;
+        if (!out) {
+            size_t len = strlen(input_files[0]);
+            out = (char*)malloc(len + 4);
+            strcpy(out, input_files[0]);
+            char *base = out;
+            for (char *q = out; *q; q++)
+                if (*q == '/' || *q == MAZ_PATH_SEP) base = q + 1;
+            char *dot = strrchr(base, '.');
+            if (dot) strcpy(dot, ".c"); else strcat(out, ".c");
+        }
+        return maz_emit_c_source(input_files[0], out, opt_level);
+    }
+
     if (emit_ir) {
         /* -S: 生成 LLVM IR */
         if (n_inputs != 1) {
@@ -10663,9 +10690,13 @@ int main(int argc, char **argv) {
     diag_summary(3005, "这个输入文件类型编译器小姐没见过");
     return 1;
 }
+#ifndef MAZC_AS_LIBRARY
+int main(int argc, char **argv) { return maz_cli_main(argc, argv); }
 #endif /* MAZC_AS_LIBRARY */
 
 /* ========== GUI 公开接口 ========== */
+static void gui_capture_start(void);
+static char* gui_capture_stop(void);
 /* 以下函数为非 static，供 mazc_gui 调用 */
 
 static char *g_gui_output = NULL;
@@ -10676,6 +10707,46 @@ static int g_gui_out_pipe[2] = {-1, -1};
 static int g_gui_err_pipe[2] = {-1, -1};
 static int g_gui_saved_stdout = -1;
 static int g_gui_saved_stderr = -1;
+
+/* M2S12: 每次 GUI 编译前把跨调用残留的全局状态清干净。
+ * CLI 每次都是新进程, 天然干净; GUI 是长驻进程, 不重置就会出现
+ * "上次勾了 --allow-runtime, 这次没勾却仍生效" 这类隐性差异。 */
+static void maz_cli_reset_state(void) {
+    g_error_count = 0;
+    g_last_tok_col = 1;
+    g_diag_json = 0; g_diag_warnings = 0;
+    g_maz_trust_programmer = 0;
+    g_freestanding = 0;
+    g_entry_name[0] = '\0';
+    g_linker_script[0] = '\0';
+    g_target_arch = 0;
+    g_multiboot = 0; g_uefi = 0; g_with_kmalloc = 0;
+    g_last_module_size = 0;
+    g_export_count = 0; g_module_count = 0; g_alias_count = 0;
+    g_allow_runtime = 0; g_runtime_alias_count = 0;
+    g_parse_cur_func = NULL; g_c_cur_func = NULL;
+    g_import_chain_depth = 0;
+    g_borrow_count = 0;
+    g_sem_ndecls = 0;
+    g_atomic_sem_checked = 0;
+    g_maz_force_c_backend = 0;
+    g_target_wasm = 0; g_target_wasi = 0;
+    g_nw_wasi_mode = 0;
+    g_nw_hbase = NW_IMPORTS;
+    g_structs = NULL;
+    arena_init(&g_arena);
+    runtime_alias_reset();
+}
+
+/* M2S12 统一入口: GUI 构造与 CLI 完全同形的 argv, 走同一个 maz_cli_main。
+ * 返回 CLI 的退出码; 捕获的 stdout+stderr 由 mazc_gui_get_output 取。 */
+int mazc_gui_run_cli(int argc, const char *const *argv) {
+    gui_capture_start();
+    maz_cli_reset_state();
+    int rc = maz_cli_main(argc, (char **)argv);
+    gui_capture_stop();
+    return rc;
+}
 
 /* 开始捕获编译输出 */
 static void gui_capture_start(void) {
@@ -10763,48 +10834,49 @@ void mazc_gui_free_output(void) {
     g_gui_output_len = 0;
 }
 
-/* 编译源码到 LLVM IR (.ll)，返回退出码 */
+/* 以下四个旧接口保留作兼容, 但一律委托到 mazc_gui_run_cli,
+ * 不再各自调 compile_file / compile_c_mode 绕过 CLI 的选项与目标校验。 */
+static int gui_run_argv(const char *flag, const char *input_path,
+                        const char *output_path, int debug, int opt_level,
+                        const char *target_str) {
+    char obuf[32];
+    snprintf(obuf, sizeof(obuf), "-O%d", opt_level);
+    const char *av[16]; int n = 0;
+    av[n++] = "mazc";
+    if (flag) av[n++] = flag;
+    if (debug) av[n++] = "-g";
+    av[n++] = obuf;
+    if (target_str && *target_str && strcmp(target_str, "c") != 0) {
+        av[n++] = "--target"; av[n++] = target_str;
+    }
+    if (target_str && strcmp(target_str, "c") == 0) av[n++] = "--force-c";
+    av[n++] = input_path;
+    av[n++] = "-o"; av[n++] = output_path;
+    return mazc_gui_run_cli(n, av);
+}
+
 int mazc_gui_compile_to_ir(const char *input_path, const char *output_path,
                            int debug, int opt_level, const char *target_str) {
-    gui_capture_start();
-    Platform target = parse_target(target_str);
-    int rc = compile_file(input_path, output_path, 1, debug, opt_level, target);
-    gui_capture_stop();
-    return rc;
+    return gui_run_argv("-S", input_path, output_path, debug, opt_level, target_str);
 }
 
-/* 编译源码到目标文件 (.o)，返回退出码 */
 int mazc_gui_compile_to_obj(const char *input_path, const char *output_path,
                              int debug, int opt_level, const char *target_str) {
-    gui_capture_start();
-    Platform target = parse_target(target_str);
-    int rc = compile_file(input_path, output_path, 0, debug, opt_level, target);
-    gui_capture_stop();
-    return rc;
+    return gui_run_argv("-c", input_path, output_path, debug, opt_level, target_str);
 }
 
-/* 编译源码到 C 代码并编译为可执行文件，返回退出码 */
 int mazc_gui_compile_to_exe(const char *input_path, const char *output_path,
                              int debug, int opt_level, const char *target_str) {
-    gui_capture_start();
-    g_maz_force_c_backend = (target_str && strcmp(target_str, "c") == 0);
-    Platform target = parse_target(target_str);
-    int rc = compile_c_mode(input_path, output_path, debug, opt_level, target);
-    g_maz_force_c_backend = 0;
-    gui_capture_stop();
-    return rc;
+    return gui_run_argv(NULL, input_path, output_path, debug, opt_level, target_str);
 }
 
-/* 仅生成 C 代码（不编译），返回退出码 */
-int mazc_gui_emit_c(const char *input_path, const char *output_path,
-                     int debug, int opt_level, const char *target_str) {
-    (void)debug; (void)target_str;
-    gui_capture_start();
+/* M2S12: 仅生成 C 源码 (不编译)。CLI --emit-c-only 与 GUI 兼容接口共用,
+ * 语义检查 / 诊断 / struct 重置全部走与 CLI 同一份代码。 */
+int maz_emit_c_source(const char *input_path, const char *output_path, int opt_level) {
     long size;
     char *src = read_file(input_path, &size);
     if (!src) {
         diag_summary(3001, "源文件 %s 打不开 (翻遍了抽屉也没有)", input_path);
-        gui_capture_stop();
         return 1;
     }
 
@@ -10821,24 +10893,39 @@ int mazc_gui_emit_c(const char *input_path, const char *output_path,
     struct_collect(prog);
 
     if (semantic_check_program(prog) != 0) {
-        diag_summary(1045, "作用域检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
+        diag_summary(1045, "语义检查翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
         free(src);
-        gui_capture_stop();
         return 1;
     }
     FILE *c_file = fopen(output_path, "w");
     if (!c_file) {
         diag_summary(3003, "输出文件 %s 创建失败 (磁盘: 你礼貌吗)", output_path);
         free(src);
-        gui_capture_stop();
         return 1;
     }
 
     c_gen_program(c_file, prog, input_path, opt_level);
     fclose(c_file);
     free(src);
-    gui_capture_stop();
+    if (g_error_count > 0) {
+        diag_summary(1045, "代码生成阶段翻车 (%d 个错误), 详见上面的案发现场", g_error_count);
+        remove(output_path);
+        return 1;
+    }
     return 0;
+}
+
+/* 兼容接口: 委托到统一驱动, 不再自己解析一遍 */
+int mazc_gui_emit_c(const char *input_path, const char *output_path,
+                     int debug, int opt_level, const char *target_str) {
+    char obuf[32]; snprintf(obuf, sizeof(obuf), "-O%d", opt_level);
+    const char *av[16]; int n = 0;
+    av[n++] = "mazc"; av[n++] = "--emit-c-only";
+    if (debug) av[n++] = "-g";
+    av[n++] = obuf;
+    if (target_str && *target_str) { av[n++] = "--target"; av[n++] = target_str; }
+    av[n++] = input_path; av[n++] = "-o"; av[n++] = output_path;
+    return mazc_gui_run_cli(n, av);
 }
 
 /* 读取源文件内容 */

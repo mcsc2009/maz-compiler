@@ -15,6 +15,11 @@ extern "C" {
 #define MAZC_MODE_EXE 2   /* 可执行文件 */
 #define MAZC_MODE_C   3   /* C 代码 (.c) */
 
+/* M2S12 统一入口: 传与 CLI 完全同形的 argv, 走同一个选项解析/语义检查/
+ * 目标分派/后端选择/诊断输出; 返回 CLI 退出码, 输出由 get_output 取。
+ * GUI 不再各自调 compile_file / compile_c_mode, 能力边界与 CLI 一致。 */
+int mazc_gui_run_cli(int argc, const char *const *argv);
+
 /* 获取上次编译的 stdout+stderr 输出 */
 const char* mazc_gui_get_output(void);
 

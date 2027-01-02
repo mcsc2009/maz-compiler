@@ -73,7 +73,7 @@ Or double-click `build\mazc_gui.exe`.
 
 > **Companion files (important)**: use the whole `build/` directory; do not copy the exe out alone. Keep these beside the exe:
 > - `maz_cn.ttf` — Chinese UI font (missing it renders Chinese as `?`)
-> - `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` — runtime library/headers used when compiling maz programs inside the IDE (missing them makes "compile" fail)
+> - `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` — needed only by the C-toolchain / IR / OBJ alternate modes (default modes are zero-dependency)
 >
 > The program looks for these files in the exe's directory automatically.
 
@@ -105,7 +105,7 @@ Windows artifacts have two paths — different mechanisms, identical semantics:
 | Path | Dependencies | Notes |
 |------|--------------|-------|
 | **PE direct (primary)** | none | `maz_native.h` emits x86-64 machine code directly to construct PE32+; code section from RVA `0x1400`; IAT extended to 15 kernel32 imports (`CreatePipe` / `CreateProcessA` / `PeekNamedPipe` / `WaitForSingleObject` / `GetExitCodeProcess` / `TerminateProcess` / `GetTickCount`, etc.); no CRT |
-| **C fallback (alternate)** | MinGW gcc + `libmaz.a` | Generates C, then compiles and links; GUI compilation uses this path; unsupported constructs automatically fall back with `E2001` |
+| **C fallback (alternate)** | MinGW gcc + `libmaz.a` | Generates C, then compiles and links; explicitly selected by the GUI "C toolchain" mode; unsupported constructs automatically fall back with `E2001` |
 
 PE direct natively supports: basic arithmetic and control flow, six unified I/O kinds (including `writefile` chains via "truncate on first item + append each remaining item"), `buf(N)`, `let` transforms and custom carry, same-name multi-type composite keys, pointers and structs, and the **full external runtime spawn chain** (`mh_foreign_exec` using `CreatePipe`×3 + `CreateProcessA` + `PeekNamedPipe`/`ReadFile`, a 30-second timeout and exit-code normalization).
 
@@ -154,7 +154,7 @@ The window title-bar icon is set separately by `glfwSetWindowIcon` in `mazc_gui.
 
 - **HTTPS / TLS on Windows**: MinGW-w64 usually lacks libcurl / OpenSSL dev packages, so the Windows runtime stubs `https_get` / `https_post` / TLS (returning empty values or errors); strings, lists, I/O, sockets and threads are fully functional. Linking automatically includes `ws2_32`. Linux keeps complete HTTPS / TLS support.
 - **IR / OBJ modes** depend on `clang` to assemble LLVM IR; without clang on Windows these modes are unavailable — use the primary direct mode or the C fallback. IR mode also supports neither `buf(N)` nor `let` transforms (handled by boundaries / `E1079`).
-- **GUI compilation** uses the C fallback and offers no `--allow-runtime` switch: run external-runtime examples with the CLI compiler and an explicit `--allow-runtime`.
+- **The GUI and CLI share one driver**: UI options become a CLI-shaped `argv`, with identical semantic checks, diagnostics and backend selection. The toolbar exposes `--allow-runtime` / `--trust-me` / JSON diagnostics. Default modes are zero-dependency; only the C-toolchain / IR / OBJ alternates need `libmaz.a` beside the exe.
 - **Paths are interpreted on the target machine**: interpreter paths in `set` and script paths in `let ... run` refer to the Windows filesystem; the compiler performs no cross-platform rewriting. For cross-machine deployment, use the `name(txt)` variable form so users supply their own at runtime.
 - **WASM explicitly excludes external runtime orchestration**: a sandbox cannot spawn processes, so `--target wasm` rejects it; all other capabilities are implemented equally on WASM.
 - Cross-compilation verification environment: Ubuntu 22.04 + `x86_64-w64-mingw32-*` 13.2, successfully producing a PE32+ `mazc_gui.exe`.

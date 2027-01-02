@@ -26,6 +26,7 @@ TESTS = [
     'test_heap_builder.py',  # M2S8 堆复用与字符串 builder
     'test_stdlib_matrix.py',  # M2S9 标准库三态标注与跨后端一致性
     'test_wasi_target.py',  # M2S11 标准 WASI 目标 / ABI 版本 / 运行器
+    'test_gui_cli_parity.py',  # M2S12 GUI/CLI 同一驱动、同选项同结果
 ]
 # 不允许 SKIP 的关键项: M1 的三条可信底线 (S1/S2/S3)
 CRITICAL = {'test_semantic_check.py', 'test_diagnostics.py', 'test_target_dispatch.py'}

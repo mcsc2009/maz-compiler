@@ -115,6 +115,10 @@ struct AppState {
     bool debug_enabled = false;
     int opt_level = 1;
     char target[64] = {};
+    /* M2S12: 与 CLI 同源的信任/诊断选项, GUI 不再是"只能回退 C"的旁路 */
+    bool allow_runtime = false;
+    bool trust_me = false;
+    bool diag_json = false;
     char output_path[MAX_PATH_LEN] = {};
 
     /* 编译输出 */
@@ -301,31 +305,34 @@ static void do_build() {
     mazc_gui_free_output();
     g_app.build_output[0] = '\0';
 
-    int rc = -1;
-    const char *target_arg = g_app.target[0] ? g_app.target : nullptr;
+    /* M2S12: GUI 与 CLI 走同一个 maz_cli_main —— 这里只负责把界面选项
+     * 翻译成与命令行完全同形的 argv, 不再各自调 compile_file/compile_c_mode。
+     * 于是语义检查 (S1)、诊断契约 (S2)、目标分派/产物头兜底 (S3)、
+     * 标准库三态 (S9)、WASI 目标 (S11) 在两边逐字一致。 */
+    char obuf[32];
+    snprintf(obuf, sizeof(obuf), "-O%d", g_app.opt_level);
+    const char *av[24];
+    int n = 0;
+    av[n++] = "mazc";
     switch (g_app.compile_mode) {
-        case 0: /* 原生机器码: 主力直译后端 (ELF/PE) */
-        case 1: /* WebAssembly: 主力直译后端 */
-            rc = mazc_gui_compile_to_exe(g_app.file_path, out_path,
-                                         g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
-        case 2:
-            rc = mazc_gui_compile_to_ir(g_app.file_path, out_path,
-                                        g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
-        case 3:
-            rc = mazc_gui_compile_to_obj(g_app.file_path, out_path,
-                                         g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
-        case 4: /* C 工具链模式 (备选): 强制绕过直译后端 */
-            rc = mazc_gui_compile_to_exe(g_app.file_path, out_path,
-                                         g_app.debug_enabled, g_app.opt_level, "c");
-            break;
-        case 5:
-            rc = mazc_gui_emit_c(g_app.file_path, out_path,
-                                 g_app.debug_enabled, g_app.opt_level, target_arg);
-            break;
+        case 2: av[n++] = "-S"; break;              /* LLVM IR (.ll) */
+        case 3: av[n++] = "-c"; break;              /* 目标文件 (.o) */
+        case 4: av[n++] = "--force-c"; break;       /* C 工具链备选 */
+        case 5: av[n++] = "--emit-c-only"; break;   /* 仅导出 C 源码 */
+        default: break;                             /* 0/1: 主力直译后端 */
     }
+    if (g_app.debug_enabled) av[n++] = "-g";
+    av[n++] = obuf;
+    /* 模式 1 未显式填 target 时给出 wasm32; 显式 target 一律以用户输入为准 */
+    if (g_app.target[0]) { av[n++] = "--target"; av[n++] = g_app.target; }
+    else if (g_app.compile_mode == 1) { av[n++] = "--target"; av[n++] = "wasm32"; }
+    if (g_app.allow_runtime) av[n++] = "--allow-runtime";
+    if (g_app.trust_me)      av[n++] = "--trust-me";
+    if (g_app.diag_json)     av[n++] = "--error-format=json";
+    av[n++] = g_app.file_path;
+    av[n++] = "-o"; av[n++] = out_path;
+
+    int rc = mazc_gui_run_cli(n, av);
 
     const char *output = mazc_gui_get_output();
     if (output) {
@@ -425,10 +432,11 @@ static void show_toolbar() {
             char *dot = strrchr(g_app.output_path, '.');
             if (dot) {
                 switch (g_app.compile_mode) {
-                    case 0: strcpy(dot, ".ll"); break;
-                    case 1: strcpy(dot, ".o"); break;
-                    case 3: strcpy(dot, ".c"); break;
-                    default: *dot = '\0'; break;
+                    case 1: strcpy(dot, ".wasm"); break;
+                    case 2: strcpy(dot, ".ll");   break;
+                    case 3: strcpy(dot, ".o");    break;
+                    case 5: strcpy(dot, ".c");    break;
+                    default: *dot = '\0';        break;
                 }
             }
         }
@@ -443,12 +451,23 @@ static void show_toolbar() {
                      ImGuiSliderFlags_AlwaysClamp);
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(100);
-    ImGui::InputTextWithHint("##target", "目标平台", g_app.target, sizeof(g_app.target));
+    ImGui::SetNextItemWidth(130);
+    ImGui::InputTextWithHint("##target", "目标 (--target)", g_app.target, sizeof(g_app.target));
 
     ImGui::SameLine();
     ImGui::SetNextItemWidth(180);
-    ImGui::InputTextWithHint("##output", "输出路径", g_app.output_path, sizeof(g_app.output_path));
+    ImGui::InputTextWithHint("##output", "输出路径 (-o)", g_app.output_path, sizeof(g_app.output_path));
+
+    /* 第二行: 信任与诊断选项, 与 CLI 标志一一对应 */
+    ImGui::Checkbox("--allow-runtime", &g_app.allow_runtime);
+    ImGui::SameLine();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("允许 set / let...run 调外部运行时; 默认关闭, 不复用 --trust-me");
+    ImGui::Checkbox("--trust-me", &g_app.trust_me);
+    ImGui::SameLine();
+    ImGui::Checkbox("JSON 诊断", &g_app.diag_json);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(同一源码 + 同一选项, GUI 与 CLI 产出与报错一致)");
 
     ImGui::End();
 }

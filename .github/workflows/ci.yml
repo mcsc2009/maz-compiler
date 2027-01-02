@@ -88,7 +88,7 @@ jobs:
           node-version: '20'
       - name: WASM-related regression subset
         run: |
-          python3 tools/ci_run.py --only test_io_unified.py,test_foreign_elf.py,test_same_name_multitype.py,test_buf_type.py,test_let_transform.py,test_compile_cmd_https.py,test_wasi_target.py \
+          python3 tools/ci_run.py --only test_io_unified.py,test_foreign_elf.py,test_same_name_multitype.py,test_buf_type.py,test_let_transform.py,test_compile_cmd_https.py,test_wasi_target.py,test_gui_cli_parity.py \
             --summary "$GITHUB_STEP_SUMMARY"
 
   # ---- Windows 矩阵: CI 自身的元断言 (纯 Python, 不依赖 gcc) ----

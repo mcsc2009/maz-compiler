@@ -107,7 +107,7 @@ Key implementation files:
 | ELF direct | default (Linux host) | none | Linux x86-64 ELF | Single `PT_LOAD`, no `PT_INTERP`, no dynamic segment; `ldd` reports `not a dynamic executable` |
 | PE direct | `--target windows-x86_64` or `-o *.exe` | none | Windows PE32+ | 15 kernel32 imports, code section from RVA `0x1400`, no CRT |
 | WASM direct | `--target wasm` or `-o *.wasm` | none (a WASM host to run it) | `.wasm` binary | 13 host imports (print / scan / readfile / writefile / itoa / ftoa / filesize / https_get / https_post, etc.) |
-| C fallback | automatic (`E2001`) or `--force-c` | gcc / MinGW + `libmaz.a` | executable | Full-language fallback; GUI compilation uses this path |
+| C fallback | automatic (`E2001`) or `--force-c` | gcc / MinGW + `libmaz.a` | executable | Full-language fallback; explicitly selected by the GUI "C toolchain" mode |
 | LLVM IR | `-S` | clang (to assemble `.ll`) | `.ll` / `.o` | Used by system-level / kernel features |
 | Object file | `-c` | host C compiler | `.o` | Multi-file compilation and linking |
 
@@ -200,7 +200,7 @@ The Releases page provides three archives (Linux is the primary platform):
 
 > **Keep the companion files next to the executable**:
 > - `maz_cn.ttf` — Chinese UI font; missing it renders Chinese as `?`
-> - `libmaz.a`, `maz_runtime.h`, `maz_runtime.c` — runtime library/headers used when compiling maz programs inside the IDE; the IDE looks for them beside the exe first
+> - `libmaz.a`, `maz_runtime.h`, `maz_runtime.c` — needed **only by the C-toolchain / IR / OBJ alternate modes**; the IDE looks for them beside the exe first. The default "native / WebAssembly" modes are zero-dependency
 >
 > Do not copy the exe out on its own; keep the whole `build/` or `build-linux/` directory.
 
@@ -357,7 +357,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **24 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **25 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -385,6 +385,7 @@ The repository ships **24 self-contained regression suites** (they build `mazc` 
 | `test_stdlib_matrix.py` | M2S9 three-state per-API assertions, E1096 rejection; S10 sum/reverse/find four-path equivalence |
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
 | `test_wasi_target.py` | M2S11 standard WASI target (pure preview1 imports / ABI version / Node WASI runner / four-path equivalence / rejection stubs) |
+| `test_gui_cli_parity.py` | M2S12 one shared driver: 13 option sets compared on exit code / diagnostics / artifact bytes, no state leakage in the long-lived process |
 
 Helpers: `tools/maz_wasi_run.js` (minimal Node WASI runner, see "Standard WASI target" below), `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
 
@@ -479,7 +480,7 @@ PE-generated code must 16-byte-align `rsp` before calling Win32 APIs / helpers (
 
 After launching `mazc_gui`, pick a source file in the left file browser (it lists all files in the directory), choose a compile mode (EXE / IR / OBJ), debug and optimization options on the right, and click compile to see results in the output panel.
 
-Compiling maz programs inside the GUI uses the **C fallback** and offers no `--allow-runtime` switch: run external-runtime examples with the CLI compiler and an explicit `--allow-runtime`. The GUI's "native machine code / WebAssembly" modes are unaffected.
+**The GUI and CLI share one driver** (M2S12): the UI translates its options into an `argv` shaped exactly like the command line and calls `mazc_gui_run_cli`. Semantic checks, the diagnostics contract, `--target` dispatch and artifact-header verification, the stdlib capability matrix and the WASI target are therefore identical on both sides. The toolbar exposes `-O` / `-g` / `--target` (including `wasm32-wasi`) / `--force-c` / `--emit-c-only` / `-S` / `-c`, plus `--allow-runtime`, `--trust-me` and JSON-diagnostics checkboxes. **Same source + same options ⇒ same artifact and same diagnostics**, enforced by `tools/test_gui_cli_parity.py`; the long-lived process resets all global state before each build, so a trust flag never leaks into the next one. The default modes are zero-dependency; only the C-toolchain / IR / OBJ alternates need the files beside the exe and an external toolchain.
 
 ---
 
@@ -564,7 +565,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 
 - **IR / OBJ modes** depend on `clang`; use the default "native machine code" or "WebAssembly" modes for everyday compilation. Direct ELF outputs are given executable permission automatically.
 - **HTTPS / TLS on Windows**: MinGW-w64 usually lacks libcurl / OpenSSL dev packages, so the Windows runtime stubs these features; strings, lists, I/O, sockets and threads remain fully functional. Linux keeps complete HTTPS / TLS support.
-- GUI compilation depends on `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` beside the exe; do not move the exe alone. GUI compilation uses the C fallback and has no `--allow-runtime`.
+- Only the C-toolchain / IR / OBJ alternate modes depend on `libmaz.a` / `maz_runtime.h` / `maz_runtime.c` beside the exe; do not move the exe alone. The default direct-codegen mode is zero-dependency.
 - Kernel development, SMP, Arena/borrow-check features use the freestanding + LLVM IR path (requires clang) and are experimental; the WASM sandbox cannot support kernel privileged instructions.
 - `import` cycle / missing module errors use `E1051` / `E1052` with `[line:col]`; `generic` reports `E1016` once and skips the statement.
 - Multi-file linking downgrades to "generate C → host C compiler → `.o` → link" when clang is missing; a freestanding kernel without clang reports `E4002` instead of failing silently.

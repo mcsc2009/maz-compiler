@@ -107,7 +107,7 @@
 | ELF 直译 | 默认（Linux 宿主） | 无 | Linux x86-64 ELF | 单 `PT_LOAD`、无 `PT_INTERP`、无动态段；`ldd` 显示 `not a dynamic executable` |
 | PE 直译 | `--target windows-x86_64` 或 `-o *.exe` | 无 | Windows PE32+ | 17 项 kernel32 导入、代码段 RVA `0x1400` 起、零 CRT |
 | WASM 直译 | `--target wasm` 或 `-o *.wasm` | 无（运行需 WASM 宿主） | `.wasm` 二进制 | 13 个宿主 import（print / scan / readfile / writefile / itoa / ftoa / filesize / https_get / https_post 等） |
-| C 回退 | 自动（`E2001`）或 `--force-c` | gcc / MinGW + `libmaz.a` | 可执行文件 | 语言全集兜底；GUI 内编译走此路径 |
+| C 回退 | 自动（`E2001`）或 `--force-c` | gcc / MinGW + `libmaz.a` | 可执行文件 | 语言全集兜底；GUI 里由「可执行文件 (C 工具链)」模式显式选择 |
 | LLVM IR | `-S` | clang（汇编 `.ll` 时） | `.ll` / `.o` | 系统级/内核特性走此路径 |
 | 目标文件 | `-c` | 宿主 C 编译器 | `.o` | 多文件编译链接 |
 
@@ -199,7 +199,7 @@ Release 页面提供三个压缩包，解压后直接使用（**Linux 为主力�
 
 > **请保持可执行文件同目录的配套文件完整**：
 > - `maz_cn.ttf`：中文界面字体，缺失则中文显示为 `?`
-> - `libmaz.a`、`maz_runtime.h`、`maz_runtime.c`：在 IDE 内编译 maz 程序时的运行时库/头文件，IDE 优先从 exe 同目录加载；缺失会导致「编译 maz 程序」失败
+> - `libmaz.a`、`maz_runtime.h`、`maz_runtime.c`：**仅在 C 工具链 / IR / OBJ 等备选模式**下需要的运行时库/头文件，IDE 优先从 exe 同目录加载；默认的「原生机器码 / WebAssembly」主力模式零依赖，不需要它们
 >
 > 不要把 exe 单独拷走使用；请整体保留 `build/` 或 `build-linux/` 目录。
 
@@ -371,7 +371,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **24 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **25 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -399,6 +399,7 @@ maz/
 | `test_stdlib_matrix.py` | M2S9 标准库三态逐项断言、E1096 编译期拒绝；S10 的 sum/reverse/find 方法四路径一致性 |
 | `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
 | `test_wasi_target.py` | M2S11 标准 WASI 目标（纯 preview1 import / ABI 版本 / Node WASI 运行器 / 四路径一致性 / 拒绝桩） |
+| `test_gui_cli_parity.py` | M2S12 GUI/CLI 同一驱动：13 组选项逐项比对退出码/诊断/产物字节，长驻进程状态不残留 |
 
 辅助工具：`tools/maz_wasi_run.js`（Node WASI 最小运行器，见下方「标准 WASI 目标」）、`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
 
@@ -493,7 +494,7 @@ PE 生成代码调用 Win32 API / helper 前必须让 `rsp` 16 字节对齐（`c
 
 运行 `mazc_gui` 后，左侧文件浏览器选择源码文件（显示目录下所有文件），右侧选择编译模式（EXE / IR / OBJ）、调试与优化选项，点击编译即可在输出面板查看结果。
 
-GUI 内编译 maz 程序走 **C 回退模式**且没有 `--allow-runtime` 开关：外部运行时编排样例请用命令行编译器显式加 `--allow-runtime`；GUI 的「原生机器码 / WebAssembly」模式不受影响。
+**GUI 与 CLI 共用同一个驱动**（M2S12）：界面只把选项翻译成与命令行完全同形的 `argv`，再调 `mazc_gui_run_cli`；语义检查、诊断契约、`--target` 分派与产物头兜底、标准库三态、WASI 目标在两边逐字一致。工具栏可直接选 `-O` / `-g` / `--target`（含 `wasm32-wasi`）/ `--force-c` / `--emit-c-only` / `-S` / `-c`，并暴露 `--allow-runtime`、`--trust-me` 与 JSON 诊断复选框。**同一源码 + 同一选项，GUI 与 CLI 的产出与报错一致**，由 `tools/test_gui_cli_parity.py` 回归保证；GUI 每次编译前重置长驻进程的全局状态，上一轮的信任开关不会残留。默认主力模式零依赖，不需要 `libmaz.a`；只有显式选择 C 工具链 / IR / OBJ 备选模式时才需要同目录配套文件与外部工具链。
 
 ---
 
@@ -578,7 +579,7 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 
 - **IR / OBJ 编译模式**依赖 `clang`；日常编译请使用默认的「原生机器码」或「WebAssembly」主力模式。直译 ELF 生成时自动加可执行权限，可直接运行。
 - **Windows 下的 HTTPS / TLS**：MinGW-w64 通常不带 libcurl / OpenSSL 开发库，Windows 版运行时库对这些功能采用桩实现；其余（字符串、列表、I/O、socket、线程）完整可用。Linux 版保留完整 HTTPS / TLS。
-- IDE 内编译 maz 程序依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`，请勿单独移动 exe；GUI 内编译走 C 回退且无 `--allow-runtime`。
+- 仅在 C 工具链 / IR / OBJ 备选模式下，IDE 内编译才依赖 exe 同目录的 `libmaz.a` / `maz_runtime.h` / `maz_runtime.c`；请勿单独移动 exe。默认主力直译模式零依赖。
 - 内核开发、SMP、Arena/借用检查等特性走 freestanding + LLVM IR 路径（依赖 clang），仍在实验阶段；WASM 沙箱不支持内核特权指令。
 - `import` 的循环依赖 / 模块缺失统一走 `E1051` / `E1052` + `[行:列]`；`generic` 只报一次 `E1016` 并跳过该语句。
 - 多文件链接在缺 `clang` 时自动降级为「生成 C → 宿主 C 编译器编 `.o` → 链接」；`freestanding` 内核缺 clang 时给 `E4002` 明确诊断。
