@@ -203,6 +203,8 @@ The Releases page provides three archives (Linux is the primary platform):
 > - `libmaz.a`, `maz_runtime.h`, `maz_runtime.c` — needed **only by the C-toolchain / IR / OBJ alternate modes**; the IDE looks for them beside the exe first. The default "native / WebAssembly" modes are zero-dependency
 >
 > Do not copy the exe out on its own; keep the whole `build/` or `build-linux/` directory.
+>
+> **Asset commit**: the three archives currently on the v1.1.0 Release page were rebuilt at `5ebc4b5` (M2S13); the Release tag still points to `b6c31cc` (M1 "trustworthy").
 
 ### 6.2 Building from source
 
@@ -543,8 +545,8 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.1 | `ab4eede` | A/B class checklist fixes, build artifacts |
 | v1.0.2 | `42a4e47` | P0.5 unified I/O, P1 front end, P2 runtime core, P3 PE IAT extension, P4 ELF syscalls, P5 same-name multi-type, P6 docs/regression/release |
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
-| v1.0.4 | `master` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
-| **v1.1.0** | `master` | M1 "trustworthy": independent semantic pass, stable diagnostics contract, exact `--target` dispatch with header verification, CI + prebuilt smoke, bilingual docs three-state matrix, 20-suite regression review |
+| v1.0.4 | `5a185ea` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
+| **v1.1.0** | `b6c31cc` | M1 "trustworthy": independent semantic pass, stable diagnostics contract, exact `--target` dispatch with header verification, CI + prebuilt smoke, bilingual docs three-state matrix, 20-suite regression review |
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
@@ -556,7 +558,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
 | **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
 
-**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (M1 "trustworthy"). M2 "zero-dependency usability" steps S7-S13 have landed on `master` (code-size tiers, heap reuse and growth, the stdlib three-state matrix, the `wasm32-wasi` standard WASI target, the shared GUI/CLI driver); S13 rebuilt both GUI binaries and all three archives from the current source as **source-shipped artifacts**, not a new Release. The docs do not invent a Release that does not exist yet.
+**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.1.0 is the latest GitHub Release** (M1 "trustworthy") and its tag points to `b6c31cc`. **Asset commit**: the three archives on the v1.1.0 Release page were rebuilt and replaced from the current source at **`5ebc4b5` (M2S13)**, so the assets correspond to `5ebc4b5` while the tag corresponds to `b6c31cc`; neither is a new Release, and the mainline source catches up with the assets once the code is pushed. M2 "zero-dependency usability" steps S7-S13 have landed on `master` (code-size tiers, heap reuse and growth, the stdlib three-state matrix, the `wasm32-wasi` standard WASI target, the shared GUI/CLI driver). S13 rebuilt both GUI binaries and all three archives from the current source as **source-shipped artifacts**. The docs do not invent a Release that does not exist yet.
 
 
 ---

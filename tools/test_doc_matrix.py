@@ -101,7 +101,8 @@ def main():
     # 防线收敛为: 双文版本历史必须记 v1.1.0, 且不把后续里程碑 (v1.2.0 / v2.0.0)
     # 写成已发布/本次发布/最新 Release。规划性提及 (分步计划稿) 不在本断言范围内。
     check('D04 v1.1.0 已发布口径成立; 不编造后续 v1.2.0 / v2.0.0 Release',
-          '| **v1.1.0** | `master` |' in rz and '| **v1.1.0** | `master` |' in re_
+          '| **v1.1.0** | `b6c31cc` |' in rz and '| **v1.1.0** | `b6c31cc` |' in re_
+          and '`5ebc4b5`' in rz and '`5ebc4b5`' in re_  # 资产提交栏 (S13)
           and not re.search(r'v1\.2\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
           and not re.search(r'v2\.0\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
           and not re.search(r'v1\.2\.0.{0,48}(is released|this release|the latest GitHub Release)', re_)
