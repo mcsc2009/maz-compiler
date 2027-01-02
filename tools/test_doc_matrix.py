@@ -120,6 +120,11 @@ def main():
           not any(x in '\n'.join([rz, re_, lz, le]) for x in stale))
     check('E04 WASM import 口径同步为 13',
           '13 个宿主 import' in rz and '13 host imports' in re_)
+    check('E06 项目清单章节与 E1097/E1098 锚点 (S14)',
+          '## 23. 项目清单与模块搜索路径' in rz and '## 23. Project Manifest' in re_
+          and 'E1097' in rz and 'E1098' in rz
+          and 'id="e1097"' in diag and 'id="e1098"' in diag
+          and 'test_manifest.py' in suite)
     check('E05 --target 支持清单口径中英一致 (E1094 / E1095)',
           'linux-x86_64` / `windows-x86_64` / `wasm32`' in rz
           and 'E1094' in rz and 'E1095' in rz

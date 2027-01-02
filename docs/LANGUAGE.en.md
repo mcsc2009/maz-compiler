@@ -30,6 +30,7 @@ maz is a statically typed compiled language with a distinctive syntax: **every s
 - [20. Trust-the-Programmer Mode](#20-trust-the-programmer-mode)
 - [21. Kernel Development (freestanding)](#21-kernel-development-freestanding)
 - [22. Four-Path Equivalence and Boundaries](#22-four-path-equivalence-and-boundaries)
+- [23. Project Manifest and Module Search Paths](#23-project-manifest-and-module-search-paths)
 
 ---
 
@@ -530,6 +531,7 @@ Compile-time and runtime errors uniformly use `E-code + [line:col]`, never a bar
 | `E1080`–`E1086` | `let` transforms (negative / digit overflow / undeclared slot / threshold format / illegal direction) and `buf(N)` capacity invalid / out of range |
 | `E1087`–`E1089` | `https_*` no-chain, illegal compile template, compile step failed |
 | `E1090`–`E1095` | Semantic analysis: type mismatch, argument count, missing field, unsupported IR type op; unsupported target (`E1094`), header mismatch (`E1095`) |
+| `E1097`–`E1098` | Project manifest syntax error / path and semantic error |
 | `E1099` | Internal compiler error (assertion site + minimal repro hint) |
 | `E2001` | Direct back end does not support this construct → automatic C toolchain fallback |
 | `E3001`–`E3010` | Path / toolchain / kernel and WASM privileged-instruction boundaries (`E3010`: freestanding cannot emit a disguised WASM) |
@@ -692,3 +694,13 @@ Notes:
 Beyond the compact-tier gap (ELF `0x3F00` / PE `0x2C00`) the extended tier takes over via a 2nd ELF `PT_LOAD` / 3rd PE `.text2` section, with data/heap addresses unchanged; 5k-line programs compile on the zero-dependency path (see the README "Code-size tiers" section and `test_code_size_limit.py`). LLVM IR mode does not support `buf(N)` or `let` transforms.
 
 Read the table as three states — **native / C fallback / unsupported**: ✅ is native, `E2001 fallback` is C fallback (only for legal but unimplemented constructs), ❌ is unsupported with a dedicated E-code. States are bound to regressions: semantics and diagnostics via `test_semantic_check.py` / `test_diagnostics.py` / `test_target_dispatch.py`, four-path capabilities via `test_io_unified.py` / `test_buf_type.py` / `test_let_transform.py` / `test_same_name_multitype.py`, and the doc three-state assertions via `test_doc_matrix.py`; stdlib per-API states and cross-backend equivalence are in [STDLIB.en.md](STDLIB.en.md) / `test_stdlib_matrix.py`.
+
+---
+
+## 23. Project Manifest and Module Search Paths
+
+`maz.toml` is the project manifest (minimal TOML subset) with two sections only: `[package]` (`name` / `version` / `entry`) and `[modules]` (`paths = ["lib/", "vendor"]` or `root = "src"`). `mazc` looks up to 8 levels up from the current directory, then retries upward from the first input file's directory; `--manifest <file>` selects one explicitly, `--no-manifest` ignores it, and `--show-manifest` prints the parsed result.
+
+Relative manifest paths resolve against the manifest's own directory, so running `mazc proj/src/main.mz` from elsewhere still hits the same search paths. Manifest entries precede the defaults `./`, `std/`, `modules/`, `/workspace/`, and a missing trailing `/` is added. Syntax errors report `E1097`; path/semantic errors (`..` escape, empty path, over 16 entries) report `E1098`; both carry `[line:col]` and produce no artifact. The manifest does not change language semantics: a type error still reports `E1090`, which `--force-c` cannot bypass.
+
+S14 delivers manifest parsing and module search paths only; manifest-driven single-command builds, dependencies/versions/lockfiles belong to S15.

@@ -39,6 +39,7 @@
 - [20. Version History](#20-version-history)
 - [21. Known Limitations](#21-known-limitations)
 - [22. Icon and Visual Identity](#22-icon-and-visual-identity)
+- [23. Project Manifest and Module Search Paths](#23-project-manifest-and-module-search-paths)
 - [License](#license)
 
 ---
@@ -359,7 +360,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **26 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **27 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -388,6 +389,7 @@ The repository ships **26 self-contained regression suites** (they build `mazc` 
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
 | `test_wasi_target.py` | M2S11 standard WASI target (pure preview1 imports / ABI version / Node WASI runner / four-path equivalence / rejection stubs) |
 | `test_clang_build.py` | clang build of the compiler itself, forward-declaration / no-implicit-declaration guard (strict gcc equivalent fallback) |
+| `test_manifest.py` | M2S14 manifest parsing, cwd independence, CLI switches, E1097/E1098 diagnostics, default-path compatibility |
 | `test_gui_cli_parity.py` | M2S12 one shared driver: 13 option sets compared on exit code / diagnostics / artifact bytes, no state leakage in the long-lived process |
 
 Helpers: `tools/maz_wasi_run.js` (minimal Node WASI runner, see "Standard WASI target" below), `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
@@ -622,6 +624,28 @@ After changing the master, run `python3 tools/gen_icon_assets.py`, then `python3
 Icon integration covers **only the maz compiler itself and the repository facade**. **Icons of artifacts produced by maz (native ELF / PE / WASM, and exe files compiled inside the GUI) are not maz's responsibility** — direct PE is hand-built by `maz_native.h` with no resource section, and none will be added for output artifacts. Those belong to the artifact's author or host environment.
 
 A single SVG master removes the whole "melts into a blob at small sizes" problem class: no 16/24/32 simplified variant, no letter-spacing worries, no separate drawing for the inverse. The `.ico` sizes are **export targets**, not another design.
+
+## 23. Project Manifest and Module Search Paths
+
+`mazc` searches for `maz.toml` **up to 8 levels up from the current directory**; if that chain misses, it retries upward from the first input file's directory. The manifest is a minimal TOML subset with no third-party parser:
+
+```toml
+[package]
+name = "demo"
+version = "0.2.0"
+entry = "src/main.mz"
+
+[modules]
+paths = ["lib/", "vendor"]    # root = "src" is also accepted
+```
+
+- `[package]` accepts `name` / `version` / `entry`; `[modules]` accepts `paths` (string array) and `root`.
+- Only those two sections exist; `#` full-line comments and blank lines are ignored. Syntax errors report **`E1097`**; path/semantic errors (including `..` escapes, empty paths, more than 16 entries) report **`E1098`**. Both carry `[line:col]`, exit non-zero and produce no artifact.
+- Manifest paths come **before** the defaults `./`, `std/`, `modules/`, `/workspace/`; with no manifest the behavior is byte-for-byte the old one.
+- Relative paths resolve against the **manifest's own directory**, independent of the working directory; a missing trailing `/` is added automatically. `--manifest maz.toml` and auto-discovery produce identical output.
+- Switches: `--manifest <file>`, `--no-manifest`, and `--show-manifest` (print the parsed result and search-path table, then exit). The GUI and CLI share this entry point, and the long-lived GUI state is reset before every compile.
+
+S14 covers **manifest parsing + module search paths** only; manifest-driven single-command builds, dependencies/versions/lockfiles and offline reproducibility belong to S15. See `tools/test_manifest.py` for the regression set.
 
 ---
 

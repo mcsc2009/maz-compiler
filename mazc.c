@@ -260,6 +260,8 @@ static const ECodeEntry g_ecodes[] = {
     {1094, "目标架构不支持或与输出格式冲突"},
     {1095, "产物文件头与目标格式不符"},
     {1096, "标准库/运行时能力目标不支持"},
+    {1097, "项目清单语法错误"},
+    {1098, "项目清单路径/语义错误"},
     {1099, "内部编译器错误"},
     {2001, "直译后端不支持该合法构造 (回退 C)"},
     {3001, "源文件打不开"}, {3002, "临时文件创建失败"}, {3003, "输出文件创建失败"},
@@ -1388,7 +1390,40 @@ static void runtime_alias_add(const char *alias, const char *path, const char *c
 static const char *g_import_chain[MAX_IMPORT_CHAIN];
 static int g_import_chain_depth = 0;
 
-static const char *g_module_search_paths[] = {"./", "std/", "modules/", "/workspace/", NULL};
+/* M2S14: 模块搜索路径 = 清单 [modules].paths (优先) + 默认兜底路径。
+ * 数组由 manifest_rebuild_paths() 填充; 清单解析/发现在文件后部 CLI 区。
+ * 清单里的相对路径一律相对清单所在目录, 与 cwd 无关 (S15 离线复现前提)。 */
+#define MAX_MANIFEST_PATHS 16
+#define MANIFEST_NAME "maz.toml"
+
+static const char *g_default_search_paths[] = {"./", "std/", "modules/", "/workspace/", NULL};
+static char g_manifest_paths[MAX_MANIFEST_PATHS][512];
+static int g_manifest_npaths = 0;
+static char g_manifest_dir[512];       /* 清单所在目录, 带尾部分隔符 */
+static char g_manifest_file[512];
+static char g_manifest_name[128];
+static char g_manifest_version[64];
+static char g_manifest_entry[512];
+static int g_manifest_loaded = 0;
+static const char *g_module_search_paths[MAX_MANIFEST_PATHS + 8];
+
+static void manifest_rebuild_paths(void) {
+    int n = 0;
+    for (int i = 0; i < g_manifest_npaths; i++)
+        g_module_search_paths[n++] = g_manifest_paths[i];
+    for (int i = 0; g_default_search_paths[i]; i++)
+        g_module_search_paths[n++] = g_default_search_paths[i];
+    g_module_search_paths[n] = NULL;
+}
+
+static void manifest_reset(void) {
+    g_manifest_npaths = 0;
+    g_manifest_dir[0] = '\0'; g_manifest_file[0] = '\0';
+    g_manifest_name[0] = '\0'; g_manifest_version[0] = '\0';
+    g_manifest_entry[0] = '\0';
+    g_manifest_loaded = 0;
+    manifest_rebuild_paths();
+}
 
 /* 借用检查器状态 */
 #define MAX_BORROWS 256
@@ -10427,12 +10462,17 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --list-error-codes  列出稳定 E 码表与文档条目\n");    fprintf(stderr, "  --list-stdlib       列出标准库能力矩阵 (core/std 三态与替代方案)\n");
     fprintf(stderr, "  --version      显示编译器版本\n");
     fprintf(stderr, "  -h, --help     显示本帮助\n");
+    fprintf(stderr, "  --manifest <file> / --no-manifest / --show-manifest  项目清单 (M2S14)\n");
     fprintf(stderr, "\n诊断格式 (默认 text, 保留 maz 特色文案):\n");
     fprintf(stderr, "  编译器小姐[error][E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
     fprintf(stderr, "  [severity] 三值: error / warning / note (严谨性底线, 恒定输出)\n");
     fprintf(stderr, "  --error-format=json 时每行一个 JSON 对象, 字段:\n");
     fprintf(stderr, "  severity, code, line, col, message, title, doc\n");
     fprintf(stderr, "  E 码表见 docs/DIAGNOSTICS.md (或 --list-error-codes)\n");
+    fprintf(stderr, "\n项目清单 (M2S14):\n");
+    fprintf(stderr, "  --manifest <file>   指定 maz.toml (默认从当前目录向上查找)\n");
+    fprintf(stderr, "  --no-manifest       忽略清单, 只用默认模块搜索路径\n");
+    fprintf(stderr, "  --show-manifest     打印清单解析结果后退出\n");
     fprintf(stderr, "\n示例:\n");
     fprintf(stderr, "  %s -c hello.txt -o hello.o      # 编译为目标文件\n", prog);
     fprintf(stderr, "  %s -S hello.txt -o hello.ll     # 生成 LLVM IR\n", prog);
@@ -10444,6 +10484,284 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s hello.anything -o hello      # 输入不限后缀与魔数, 只看 maz 语法\n", prog);
     fprintf(stderr, "  %s hello.txt --target wasm -o hello.bin  # 输出目标可显式指定, 不靠后缀\n", prog);
     fprintf(stderr, "  %s --freestanding -e _start examples/kernel.txt -o kernel.elf  # 编译迷你内核\n", prog);
+}
+
+/* ========== M2S14: 项目清单 maz.toml ==========
+ * 极简 TOML 子集, 不引第三方解析库 (零依赖哲学):
+ *   [package]  name = "demo" / version = "0.1.0" / entry = "main.mz"
+ *   [modules]  paths = ["lib/", "vendor/"]   (也接受 root = "src")
+ * 整行 # 注释、空行忽略; 语法错 E1097, 路径/语义错 E1098, 都带 [行:列]。
+ * 清单路径按清单所在目录解析, 并自动补目录分隔符 (module_resolve_path
+ * 用 "%s%s" 直接拼接, 缺尾部 '/' 会把目录名和模块名粘成一个文件名)。 */
+static char *manifest_trim(char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    char *e = p + strlen(p);
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = '\0';
+    return p;
+}
+
+static int manifest_quoted(const char *s, char *out, size_t cap) {
+    size_t n = strlen(s);
+    if (n < 2 || s[0] != '"' || s[n - 1] != '"') return 0;
+    if (n - 2 >= cap) return 0;
+    memcpy(out, s + 1, n - 2);
+    out[n - 2] = '\0';
+    return 1;
+}
+
+/* 拒绝 .. 段 (逃逸清单目录) / 控制字符 / 空串 / 过长路径 */
+static int manifest_path_ok(const char *p) {
+    size_t n = strlen(p);
+    if (!n || n >= 400) return 0;
+    const char *seg = p;
+    for (const char *q = p;; q++) {
+        if (*q == '/' || *q == MAZ_PATH_SEP || *q == '\0') {
+            if (q - seg == 2 && seg[0] == '.' && seg[1] == '.') return 0;
+            seg = q + 1;
+            if (*q == '\0') break;
+        }
+        if ((unsigned char)*q < 0x20) return 0;
+    }
+    return 1;
+}
+
+static int manifest_add_path(const char *raw, int line, int col) {
+    if (g_manifest_npaths >= MAX_MANIFEST_PATHS) {
+        err_at(line, col, 1098, "清单搜索路径超过 %d 项, 编译器小姐的抽屉塞不下了",
+               MAX_MANIFEST_PATHS);
+        return 1;
+    }
+    if (!manifest_path_ok(raw)) {
+        err_at(line, col, 1098, "清单搜索路径 '%s' 不安全或非法 (不许 .. 逃逸/控制字符/空路径)", raw);
+        return 1;
+    }
+    char full[512], tmp[512];
+    size_t n = strlen(raw);
+    int need_sep = (raw[n - 1] != '/' && raw[n - 1] != MAZ_PATH_SEP);
+    snprintf(tmp, sizeof(tmp), "%s%s", raw, need_sep ? "/" : "");
+    if (tmp[0] == '/' || g_manifest_dir[0] == '\0')
+        snprintf(full, sizeof(full), "%s", tmp);
+    else
+        snprintf(full, sizeof(full), "%s%s", g_manifest_dir, tmp);
+    strcpy(g_manifest_paths[g_manifest_npaths++], full);
+    return 0;
+}
+
+/* 解析 paths = ["a/", "b/"]: 返回 0 成功, 非 0 已发诊断 */
+static int manifest_parse_paths(const char *v, int line, int col) {
+    size_t n = strlen(v);
+    if (n < 2 || v[0] != '[' || v[n - 1] != ']') {
+        err_at(line, col, 1097, "paths 需要字符串数组, 如 paths = [\"lib/\"]");
+        return 1;
+    }
+    char inner[1024];
+    if (n - 2 >= sizeof(inner)) {
+        err_at(line, col, 1098, "paths 数组过长, 编译器小姐拒绝展开");
+        return 1;
+    }
+    memcpy(inner, v + 1, n - 2);
+    inner[n - 2] = '\0';
+    int bad = 0;
+    char *p = inner;
+    while (*p) {
+        char *comma = strchr(p, ',');
+        if (comma) *comma = '\0';
+        char *item = manifest_trim(p);
+        char val[512];
+        if (!manifest_quoted(item, val, sizeof(val))) {
+            err_at(line, col, 1097, "paths 数组元素必须是用双引号包住的字符串: '%s'", item);
+            bad = 1;
+        } else if (manifest_add_path(val, line, col)) {
+            bad = 1;
+        }
+        if (!comma) break;
+        p = comma + 1;
+        if (!*manifest_trim(p)) { /* 尾逗号 */
+            err_at(line, col, 1097, "paths 数组末尾多了个逗号, 编译器小姐强迫症犯了");
+            bad = 1;
+            break;
+        }
+    }
+    return bad;
+}
+
+static int manifest_parse_file(const char *path) {
+    long size;
+    char *text = read_file(path, &size);
+    if (!text) {
+        err_at(1, 1, 1098, "项目清单 '%s' 打不开, 翻遍了抽屉也没有", path);
+        return 1;
+    }
+    /* 清单所在目录 (带尾部分隔符), 供相对路径前缀使用 */
+    g_manifest_dir[0] = '\0';
+    const char *slash = NULL;
+    for (const char *q = path; *q; q++)
+        if (*q == '/' || *q == MAZ_PATH_SEP) slash = q;
+    if (slash) {
+        size_t d = (size_t)(slash - path) + 1;
+        if (d < sizeof(g_manifest_dir)) {
+            memcpy(g_manifest_dir, path, d);
+            g_manifest_dir[d] = '\0';
+        }
+    }
+    snprintf(g_manifest_file, sizeof(g_manifest_file), "%s", path);
+
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (!buf) { free(text); return 1; }
+    memcpy(buf, text, (size_t)size);
+    buf[size] = '\0';
+    free(text);
+
+    int section = 0;  /* 0=未定 1=package 2=modules */
+    int bad = 0, line = 0;
+    char *cur = buf;
+    while (*cur || line == 0) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        char *ln = manifest_trim(cur);
+        line++;
+        if (*ln && *ln != '#') {
+            int col = 1;
+            if (*ln == '[') {
+                char *end = strrchr(ln, ']');
+                if (!end || end[1] != '\0') {
+                    err_at(line, col, 1097, "清单节名格式不对, 要写成 [package] 或 [modules]");
+                    bad = 1;
+                } else if (strncmp(ln, "[package]", 9) == 0 && end == ln + 8) {
+                    section = 1;
+                } else if (strncmp(ln, "[modules]", 9) == 0 && end == ln + 8) {
+                    section = 2;
+                } else {
+                    err_at(line, col, 1097, "不认识的清单节 '%s', 只认 [package] 与 [modules]", ln);
+                    bad = 1;
+                    section = -1;  /* 无效节: 后续行不再连锁报「请先写节名」 */
+                }
+            } else if (section < 0) {
+                /* 无效节内的行: 节名已报 E1097, 静默跳过避免连锁误报 */
+            } else {
+                char *eq = strchr(ln, '=');
+                if (!eq || section == 0) {
+                    err_at(line, col, 1097, "清单这行看不懂: '%s' (需要 键 = 值, 且先写节名)", ln);
+                    bad = 1;
+                } else {
+                    *eq = '\0';
+                    char *key = manifest_trim(ln);
+                    char *val = manifest_trim(eq + 1);
+                    char qv[512];
+                    if (section == 1 && strcmp(key, "name") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)))
+                            snprintf(g_manifest_name, sizeof(g_manifest_name), "%s", qv);
+                        else { err_at(line, col, 1097, "package.name 需要双引号字符串"); bad = 1; }
+                    } else if (section == 1 && strcmp(key, "version") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)))
+                            snprintf(g_manifest_version, sizeof(g_manifest_version), "%s", qv);
+                        else { err_at(line, col, 1097, "package.version 需要双引号字符串"); bad = 1; }
+                    } else if (section == 1 && strcmp(key, "entry") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)) && manifest_path_ok(qv))
+                            snprintf(g_manifest_entry, sizeof(g_manifest_entry), "%s", qv);
+                        else { err_at(line, col, 1098, "package.entry 路径不安全或格式不对"); bad = 1; }
+                    } else if (section == 2 && strcmp(key, "paths") == 0) {
+                        bad |= manifest_parse_paths(val, line, col);
+                    } else if (section == 2 && strcmp(key, "root") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)))
+                            bad |= manifest_add_path(qv, line, col);
+                        else { err_at(line, col, 1097, "modules.root 需要双引号字符串"); bad = 1; }
+                    } else {
+                        err_at(line, col, 1097, "清单里不认识的键 '%s', 编译器小姐查无此条", key);
+                        bad = 1;
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+    free(buf);
+    return bad;
+}
+
+/* 从 start_dir (NULL = 当前目录) 向上最多 8 层找 maz.toml */
+static int manifest_find_up(const char *start_dir, char *out, size_t cap) {
+    char dir[512];
+    if (start_dir && *start_dir) {
+        size_t n = strlen(start_dir);
+        snprintf(dir, sizeof(dir), "%s%s", start_dir,
+                 (start_dir[n - 1] == '/' || start_dir[n - 1] == MAZ_PATH_SEP) ? "" : "/");
+    } else {
+        snprintf(dir, sizeof(dir), "./");
+    }
+    for (int up = 0; up < 8; up++) {
+        snprintf(out, cap, "%s%s", dir, MANIFEST_NAME);
+        long sz;
+        char *t = read_file(out, &sz);
+        if (t) { free(t); return 1; }
+        size_t d = strlen(dir);
+        if (d <= 1) break;
+        /* 去掉尾部 '/', 再截到上一级 '/' 之后 */
+        dir[d - 1] = '\0';
+        char *last = NULL;
+        for (char *q = dir; *q; q++)
+            if (*q == '/' || *q == MAZ_PATH_SEP) last = q;
+        if (!last) { dir[0] = '\0'; snprintf(out, cap, "%s", MANIFEST_NAME);
+                     long s2; char *t2 = read_file(out, &s2);
+                     if (t2) { free(t2); return 1; }
+                     break; }
+        last[1] = '\0';
+    }
+    return 0;
+}
+
+static int manifest_load_cli(const char *explicit_path, int no_manifest,
+                             const char *first_input) {
+    manifest_reset();
+    if (no_manifest) return 0;
+    char found[512];
+    if (explicit_path) {
+        /* 不带目录部分的路径按当前目录处理, 与自动发现的 "./maz.toml" 同形,
+         * 保证 --manifest maz.toml 与自动发现得到完全一致的搜索路径表。 */
+        const char *last_sep = NULL;
+        for (const char *q = explicit_path; *q; q++)
+            if (*q == '/' || *q == MAZ_PATH_SEP) last_sep = q;
+        if (!last_sep)
+            snprintf(found, sizeof(found), "./%s", explicit_path);
+        else
+            snprintf(found, sizeof(found), "%s", explicit_path);
+        long sz;
+        char *t = read_file(found, &sz);
+        if (!t) {
+            err_at(1, 1, 1098, "--manifest 指定的清单 '%s' 不存在, 编译器小姐找不到", found);
+            return 1;
+        }
+        free(t);
+    } else if (manifest_find_up(NULL, found, sizeof(found))) {
+        /* 当前目录向上命中 */
+    } else if (first_input) {
+        char idir[512];
+        const char *slash = NULL;
+        for (const char *q = first_input; *q; q++)
+            if (*q == '/' || *q == MAZ_PATH_SEP) slash = q;
+        if (slash) {
+            size_t d = (size_t)(slash - first_input) + 1;
+            memcpy(idir, first_input, d); idir[d] = '\0';
+            if (!manifest_find_up(idir, found, sizeof(found))) return 0;
+        } else return 0;
+    } else return 0;
+
+    if (manifest_parse_file(found)) return 1;
+    manifest_rebuild_paths();
+    g_manifest_loaded = 1;
+    return 0;
+}
+
+static void manifest_show(void) {
+    if (!g_manifest_loaded) { printf("manifest: (none)\n"); return; }
+    printf("manifest: file=%s name=%s version=%s entry=%s\n",
+           g_manifest_file, g_manifest_name, g_manifest_version, g_manifest_entry);
+    for (int i = 0; i < g_manifest_npaths; i++)
+        printf("  path[%d]=%s\n", i, g_manifest_paths[i]);
+    int n = 0;
+    while (g_module_search_paths[n]) n++;
+    printf("  search=%d paths (manifest first, then defaults)\n", n);
 }
 
 /* M2S12: maz_emit_c_source 定义在下方 (GUI 兼容接口区), 但 --emit-c-only
@@ -10465,6 +10783,8 @@ static int maz_cli_main(int argc, char **argv) {
     int opt_level = 1;  /* 默认开启基本优化 */
     const char *target_str = NULL;
     const char *target_raw = NULL;
+    const char *manifest_opt = NULL;   /* M2S14: 显式清单路径 */
+    int no_manifest = 0, show_manifest = 0;
 
     char *input_files[64];
     int n_inputs = 0;
@@ -10494,6 +10814,12 @@ static int maz_cli_main(int argc, char **argv) {
                     g_target_wasm = 1;
                     target_str = NULL; /* WASM 不是 C 工具链宿主平台, 不向下传 --target */
                 }
+            } else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) {
+                manifest_opt = argv[++i];
+            } else if (strcmp(argv[i], "--no-manifest") == 0) {
+                no_manifest = 1;
+            } else if (strcmp(argv[i], "--show-manifest") == 0) {
+                show_manifest = 1;
             } else if (strcmp(argv[i], "--emit-c-only") == 0) {
                 emit_c_only = 1;
             } else if (strcmp(argv[i], "--force-c") == 0) {
@@ -10554,6 +10880,12 @@ static int maz_cli_main(int argc, char **argv) {
             }
         }
     }
+
+    /* M2S14: 清单发现/解析在任何编译路径之前, CLI 与 GUI 走同一入口。
+     * 找不到清单时保持默认搜索路径, 与旧行为逐字兼容。 */
+    if (manifest_load_cli(manifest_opt, no_manifest,
+                          n_inputs ? input_files[0] : NULL)) return 1;
+    if (show_manifest) { manifest_show(); return 0; }
 
     Platform target = parse_target(target_str);
 
@@ -10738,6 +11070,7 @@ static void maz_cli_reset_state(void) {
     g_maz_force_c_backend = 0;
     g_target_wasm = 0; g_target_wasi = 0;
     g_nw_wasi_mode = 0;
+    manifest_reset();  /* M2S14: 清单/搜索路径状态不跨 GUI 调用残留 */
     g_nw_hbase = NW_IMPORTS;
     g_structs = NULL;
     arena_init(&g_arena);

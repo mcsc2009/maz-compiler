@@ -90,6 +90,8 @@
 | [E1094](#e1094) | 目标架构不支持或与输出格式冲突 | error |
 | [E1095](#e1095) | 产物文件头与目标格式不符 | error |
 | [E1096](#e1096) | 标准库/运行时能力目标不支持 | error |
+| [E1097](#e1097) | 项目清单语法错误 | error |
+| [E1098](#e1098) | 项目清单路径/语义错误 | error |
 | [E1099](#e1099) | 内部编译器错误 | error |
 | [E2001](#e2001) | 直译后端不支持该合法构造 (回退 C) | note |
 | [E3001](#e3001) | 源文件打不开 | error |
@@ -433,6 +435,22 @@
 - 文案含 `[行:列]` 与具体替代方案; 三态 (native / fallback-c / unsupported) 见 `mazc --list-stdlib`
 - JSON: `{"code":"E1096","title":"标准库/运行时能力目标不支持","doc":"docs/DIAGNOSTICS.md#e1096"}`
 - 查表: `mazc --list-error-codes | grep E1096`
+
+### <a id="e1097"></a>E1097 · 项目清单语法错误
+
+- 严重级: `error` (清单解析失败, 非 0 退出、不产产物)
+- 触发: `maz.toml` 出现不认识的节/键、缺 `=`、字符串未加双引号、`paths` 数组格式或尾逗号错误
+- 文案带 `[行:列]`; 未知节只报一次, 不在节内每行连锁误报
+- JSON: `{"code":"E1097","title":"项目清单语法错误","doc":"docs/DIAGNOSTICS.md#e1097"}`
+- 查表: `mazc --list-error-codes | grep E1097`
+
+### <a id="e1098"></a>E1098 · 项目清单路径/语义错误
+
+- 严重级: `error`
+- 触发: 清单搜索路径含 `..` 逃逸、空路径、控制字符、超过 16 项, 或 `--manifest` 指向不存在的清单
+- 相对路径按清单所在目录解析, 与 cwd 无关; 详细格式见 README §23
+- JSON: `{"code":"E1098","title":"项目清单路径/语义错误","doc":"docs/DIAGNOSTICS.md#e1098"}`
+- 查表: `mazc --list-error-codes | grep E1098`
 
 ### <a id="e1099"></a>E1099 · 内部编译器错误
 
