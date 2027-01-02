@@ -3,11 +3,11 @@
 [English version](release_notes.en.md) · [项目说明](README.md) · [语言语法参考](docs/LANGUAGE.md)
 
 > 本文为工作区随发布包附带的发布说明，按**当前仓库源码状态**编写。
-> **v1.2.0** 是本次发布的版本（M2「零依赖可用」里程碑）：解除规模上限、堆增长与字符串 builder、标准库三态、标准 WASI 目标、GUI/CLI 统一驱动、单命令 build 与离线锁全部落地；三份发布包按本次源码重建。
+> **v1.2.0** 是本次**主干交付**的版本（M2「零依赖可用」里程碑）：解除规模上限、堆增长与字符串 builder、标准库三态、标准 WASI 目标、GUI/CLI 统一驱动、单命令 build 与离线锁全部落地。**GitHub Release 自 v1.1.0 起停更**，编译产物随仓库 `release/` 目录交付，不再打 tag / 建 Release / 上传资产。
 
 ## v1.2.0 · M2「零依赖可用」
 
-本版把 M2 的 S7–S16 全部带入 Release：**不装 gcc/clang 的机器上，一条命令构建并运行**，出错给准确行列与类型信息，不会悄悄换后端或假报成功。
+本版把 M2 的 S7–S16 全部带入主干 `release/` 交付：**不装 gcc/clang 的机器上，一条命令构建并运行**，出错给准确行列与类型信息，不会悄悄换后端或假报成功。三份 zip 与本文双文说明均纳入 git 跟踪，随 `master` 推送即完成交付。
 
 ### 1. 解除零依赖路径的规模上限（S7）
 代码段从固定间距改成**两档布局**：紧凑档不变，超过间距就整体搬到堆之后的新段重生成一遍（ELF 新增第 2 个 `PT_LOAD`，PE 新增第 3 个 `.text2`），数据段与堆的绝对地址一律不动，helper blob 的机器码字节一个没改。PE 侧 31 项 IAT REL32 patch 由生成表重算，**全 IAT 桩动态执行**配合负向夹具真跑扩展档：1600 行大程序跳进入口，经 `CreatePipe`/`CreateProcessA` 往返输出 `7,8,3.5`。5000 行程序 ELF 直译真跑输出 99。超过 8MB 绝对保护上限才回退 C。
@@ -53,11 +53,13 @@ S15 没有包管理器、依赖版本解析与在线 registry；依赖以本地�
 | v1.0.4 | `master` | 已发布 | 图标全层接入与 GUI 重建 |
 | **已发布（随源码）** | `32560e2` | 合入主线 | M1「可信」实施：S1–S5 六个提交与全套复核 |
 | v1.1.0 | `master` | 已发布 | M1「可信」交付，两个 GUI 与三份包重建 |
-| **v1.2.0** | `master` | 本次发布 | M2「零依赖可用」交付，28 套复核 0 FAIL |
+| **v1.2.0** | `master` | 随主干 `release/` 交付 | M2「零依赖可用」交付（无 tag、无 Release），28 套复核 0 FAIL |
 
 **以 Linux 为主要平台、Windows 为次要平台**；GUI 仍为 Dear ImGui + GLFW，编译器为同一份 `mazc.c`。
 
-## 下载
+## 交付产物
+
+自 v1.2.0 起，以下三份包存放于仓库 **`release/`** 目录并纳入 git，随 `master` 推送即完成交付；GitHub Release 停更于 v1.1.0，不再上传资产。
 
 - **Linux 版（主）**：`maz-linux.zip` —— 含重新构建的 `build-linux/mazc_gui`，同目录附带 `libmaz.a`、`maz_runtime.h/.c`、`maz_cn.ttf`，以及完整源码、文档（中英双文）与 `build_linux.sh`。
 - **Windows 版（次）**：`maz-windows.zip` —— 含本次用 MinGW-w64 交叉重建的 `build/mazc_gui.exe`（内置版本串 1.2.0，含 S12 统一驱动与 `.rsrc` 图标），同目录配套文件同上，以及 `build_msys2.sh` / `build_windows.bat`。
@@ -176,6 +178,8 @@ python3 tools/ci_run.py --full              # CI 统一 runner (SKIP 显式汇�
 
 helper blob 现有 **37 个入口**，两侧 ORDER 一致、共用 `MH_IDX_*` 索引；回归脚本含「两份 blob 头与当前 helper 源码重生成结果逐字节一致」的防漏断言。
 ## 已知边界
+
+- **GitHub Release 停更**：v1.1.0 是最新、也是最后一个 GitHub Release；v1.2.0 及之后的编译产物一律走主干 `release/` 目录，不打 tag、不建 Release、不上传资产。CI 的 `prebuilt-smoke` 仍下载最新 Release 的预编译 `mazc` 作零工具链冒烟基线，该基线固定于 v1.1.0。
 
 
 - **零依赖是默认路径**：GUI 与 CLI 共用同一驱动与后端选择，GUI 也能产出直译 ELF/PE/WASM；只有 C 工具链 / IR / OBJ 备选模式需要同目录 `libmaz.a` / `maz_runtime.h` / `maz_cn.ttf`。

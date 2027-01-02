@@ -163,6 +163,13 @@ def main():
             cli = zget('maz-cli-linux.zip', 'mazc')
             check('P6f CLI zip 的 mazc 是 ELF 且 README 标注 v1.2.0',
                   cli[:4] == b'\x7fELF' and b'v1.2.0' in zget('maz-cli-linux.zip', 'README-cli.txt'), '')
+            cr_txt = zget('maz-cli-linux.zip', 'README-cli.txt')
+            ce_txt = zget('maz-cli-linux.zip', 'README-cli.en.txt')
+            check('P6f3 CLI README 遵守 Release 停更口径 (v1.2.0 走 release/ 主干)',
+                  b'v1.2.0' in cr_txt and b'\xe4\xb8\xbb\xe5\xb9\xb2 release/' in cr_txt
+                  and b'\xe6\x9c\x80\xe6\x96\xb0 Release: v1.2.0' not in cr_txt
+                  and b'v1.2.0' in ce_txt and b'mainline release/' in ce_txt
+                  and b'Latest release: v1.2.0' not in ce_txt, '')
             # CLI 包的 mazc 必须是当前 mazc.c 编出的版本, 防止发布包悄悄降级
             fresh = os.path.join(tmp, 'mazc_fresh')
             cr = run([HOST_CC, '-o', fresh, os.path.join(ROOT, 'mazc.c'),

@@ -4,7 +4,7 @@
 
 This project is **cross-platform**: on Windows you can build the graphical IDE `mazc_gui.exe` with **g++ (MinGW-w64) only** — no clang / CMake / vcpkg. GLFW and Dear ImGui sources are vendored under `deps/`, so no network access is needed. **Linux is the primary platform**; Windows is a secondary compatibility target.
 
-> Written against the current mainline source. **v1.2.0** is the latest GitHub Release (the M2 "zero-dependency usability" edition); the M1 baseline and all M2 steps (including the shared GUI/CLI driver, `wasm32-wasi` and the `mazc build` offline lock) are merged into `master` and shipped with this release.
+> Written against the current mainline source. **GitHub Releases are frozen at v1.1.0** (M1 "trustworthy"); the current source version **v1.2.0** (M2 "zero-dependency usability") ships its build artifacts in the mainline `release/` directory, with no new tag / Release. The M1 baseline and all M2 steps (including the shared GUI/CLI driver, `wasm32-wasi` and the `mazc build` offline lock) are merged into `master`.
 
 ## Contents
 

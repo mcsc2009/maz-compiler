@@ -11,7 +11,7 @@
 
 **maz** 是一门实验性的静态类型编译语言，配套一个用 Dear ImGui + GLFW 编写的图形界面 IDE（`mazc_gui`）。编译器前端完成词法/语法分析、作用域检查与类型推断；**主力后端是零依赖直译后端**，可直接生成 Linux ELF、Windows PE（`.exe`）与 WebAssembly（`.wasm`），生成过程不需要 gcc / clang / LLVM 参与；LLVM IR、目标文件与 C 代码转译作为备选路径保留。项目使用 **Apache-2.0** 许可，以 **Linux 为主要目标平台**、Windows 为次要兼容平台。
 
-> 本文按当前主线源码编写。**v1.2.0** 是最新 GitHub Release（M2「零依赖可用」版）；M1 可信基线与 M2 全部步骤（代码规模分档、堆复用与增长、标准库三态、`wasm32-wasi`、GUI/CLI 统一驱动、`maz.toml` 与 `mazc build` 离线锁）均已合入 `master` 并随发布交付。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
+> 本文按当前主线源码编写。**GitHub Release 自 v1.1.0（M1「可信」版）起停更**：自 v1.2.0 起，编译产物随主干 `release/` 目录交付（三份 zip + 中英双文交付说明 + 清单与 SHA-256），不再打新 tag、不建新 Release。当前源码版本 **v1.2.0**（M2「零依赖可用」版），M1 可信基线与 M2 全部步骤（代码规模分档、堆复用与增长、标准库三态、`wasm32-wasi`、GUI/CLI 统一驱动、`maz.toml` 与 `mazc build` 离线锁）均已合入 `master` 并随主干交付。旧版页面快照中提到的 `docx` 类型、`out ==> a ==> b.` 不带类型后置的写法均已废弃。
 
 ---
 
@@ -204,7 +204,7 @@ Release 页面提供三个压缩包，解压后直接使用（**Linux 为主力�
 >
 > 不要把 exe 单独拷走使用；请整体保留 `build/` 或 `build-linux/` 目录。
 >
-> **资产对应提交**：v1.2.0 Release 的三份压缩包按本次交付提交重建；v1.1.0 的 tag 指向 `b6c31cc`（M1 可信版），其旧资产曾由 `5ebc4b5`（M2S13）替换上传。
+> **资产对应提交**：v1.2.0 的三份压缩包现存放于仓库 `release/` 目录并纳入 git，随 `master` 一起推送即完成交付，不再上传 GitHub Release；v1.1.0 是最后一个 GitHub Release，其 tag 指向 `b6c31cc`（M1 可信版），旧资产曾由 `5ebc4b5`（M2S13）替换上传。
 
 ### 6.2 从源码构建
 
@@ -569,7 +569,7 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 | **已发布** | `ac97374` | 中英双文重写 README / LANGUAGE / Windows 说明，落 SVG 单源主视觉 |
 | v1.0.4 | `5a185ea` | 图标全层接入（`.rc`/`.ico`/GLFW 窗口图标/`.desktop`/README 顶图）与 GUI 重建 |
 | **v1.1.0** | `b6c31cc` | M1「可信」：独立语义分析 pass、稳定诊断契约、`--target` 精确分派与产物头兜底、CI 与预编译冒烟、中英双文文档三态矩阵、20 套回归复核 |
-| **v1.2.0** | `master` | M2「零依赖可用」：代码规模分档与 PE 扩展档全 IAT 桩动态执行、堆 freelist 复用与 mmap/VirtualAlloc 增长、字符串 builder、标准库三态与 core 层、`wasm32-wasi` 标准 WASI 目标、GUI/CLI 统一驱动、`maz.toml` 清单与 `mazc build` + `maz.lock` 离线锁、4 模块示例项目、28 套回归复核 |
+| **v1.2.0** | `master` | M2「零依赖可用」，随主干 `release/` 交付（无 tag、无 Release）：代码规模分档与 PE 扩展档全 IAT 桩动态执行、堆 freelist 复用与 mmap/VirtualAlloc 增长、字符串 builder、标准库三态与 core 层、`wasm32-wasi` 标准 WASI 目标、GUI/CLI 统一驱动、`maz.toml` 清单与 `mazc build` + `maz.lock` 离线锁、4 模块示例项目、28 套回归复核 |
 | **已发布（随源码）** | `35dc753` | `compile_cmd` 编译期挂点；`https_*` 禁长链后三目标原生直译 |
 | **已发布（随源码）** | `84528c2` | M1S1 独立、后端无关的语义分析 pass，堵住漏检与假回退 |
 | **已发布（随源码）** | `082c959` | M1S2 稳定诊断契约（JSON / E 码表 / `--version` / 完整 `--help`） |
@@ -578,7 +578,7 @@ python3 tools/test_kernel.py                              # 一键自包含回�
 | **已发布（随源码）** | `621973c` | M1S3 `--target` 精确分派、产物头字段兜底（`E1094` / `E1095`） |
 | **已发布（随源码）** | `b437e37` | M1S4 CI 工作流、SKIP 显式标记、预编译冒烟 |
 
-**状态口径**：项目按「主线提交即视为已发布」记录，`已发布（随源码）` 指已合入 `master` 主线并随源码交付；**v1.2.0 是最新 GitHub Release**（M2「零依赖可用」版），其 tag 指向本次交付提交；v1.1.0 的 tag 仍指向 `b6c31cc`。**资产提交**：v1.2.0 的三份 zip 按本次交付提交重建，与 tag 同源；v1.1.0 页面上的旧资产曾由 **`5ebc4b5`（M2S13）** 替换上传（资产对应 `5ebc4b5`、tag 对应 `b6c31cc`），该历史口径保留以便追溯。M2「零依赖可用」的 S7–S16 全部合入主线并按 S16 完成 28 套复核（0 FAIL，SKIP 显式列出）。文档不编造尚不存在的 Release。
+**状态口径**：项目按「主线提交即视为已发布」记录；自 v1.2.0 起这条口径直接落到主干 `release/` 目录——编译产物（GUI/CLI zip、中英双文交付说明、清单与 SHA-256）纳入 git 跟踪，随 `master` 一起推送即完成交付，不再打新 tag / 建 Release / 上传资产。**v1.1.0 是最新、也是最后一个 GitHub Release**（M1「可信」版，tag `b6c31cc`），**GitHub Release 自 v1.1.0 起停更**；当前源码版本 v1.2.0 对应 M2「零依赖可用」交付，其产物在 `release/` 而非 Release 页面。历史资产口径：v1.1.0 页面上的三份 zip 曾由 **`5ebc4b5`（M2S13）** 替换上传（资产对应 `5ebc4b5`、tag 对应 `b6c31cc`），保留以便追溯。M2 的 S7–S16 全部合入主线并按 S16 完成 28 套复核（0 FAIL，SKIP 显式列出）。文档不编造尚不存在的 Release。
 
 
 ---

@@ -11,7 +11,7 @@
 
 **maz** is an experimental statically typed compiled language, shipped with a graphical IDE (`mazc_gui`) built on Dear ImGui + GLFW. The compiler front end performs lexing, parsing, scope checking and type inference. The **primary back end is a zero-dependency direct code generator** that emits Linux ELF, Windows PE (`.exe`) and WebAssembly (`.wasm`) binaries directly, with no gcc / clang / LLVM involved in producing them. LLVM IR, object files and C transpilation remain as alternative paths. The project is licensed under **Apache-2.0**; **Linux is the primary target platform**, Windows a secondary compatibility target.
 
-> This document describes the current mainline source. **v1.2.0** is the latest GitHub Release (the M2 "zero-dependency usability" edition); the M1 baseline and all M2 steps (code-size tiers, heap reuse and growth, the stdlib three-state matrix, `wasm32-wasi`, the shared GUI/CLI driver, `maz.toml` and the `mazc build` offline lock) are merged into `master` and shipped with this release. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
+> This document describes the current mainline source. **GitHub Releases are frozen at v1.1.0** (the M1 "trustworthy" edition): since v1.2.0, build artifacts ship in the mainline `release/` directory (three archives + bilingual delivery notes + a manifest with SHA-256), with no new tags and no new Releases. The current source version is **v1.2.0** (the M2 "zero-dependency usability" edition); the M1 baseline and all M2 steps (code-size tiers, heap reuse and growth, the stdlib three-state matrix, `wasm32-wasi`, the shared GUI/CLI driver, `maz.toml` and the `mazc build` offline lock) are merged into `master` and shipped on the mainline. The `docx` type and the untyped `out ==> a ==> b.` form shown in older page snapshots are obsolete.
 
 ---
 
@@ -205,7 +205,7 @@ The Releases page provides three archives (Linux is the primary platform):
 >
 > Do not copy the exe out on its own; keep the whole `build/` or `build-linux/` directory.
 >
-> **Asset commit**: the three archives on the v1.2.0 Release were rebuilt from this delivery commit; the v1.1.0 tag still points to `b6c31cc` (M1 "trustworthy"), and its older assets were once replaced by `5ebc4b5` (M2S13).
+> **Asset commit**: the three v1.2.0 archives now live in the repository `release/` directory under git, so pushing `master` completes delivery; they are no longer uploaded to a GitHub Release. v1.1.0 is the last GitHub Release, its tag pointing to `b6c31cc` (M1 "trustworthy"), and its older assets were once replaced by `5ebc4b5` (M2S13).
 
 ### 6.2 Building from source
 
@@ -551,7 +551,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | v1.0.3 | `4a1d32f` | Use-site type separation, `mh_box_set` growth, WASM composite key, full PE spawn dynamic execution, Win64 stack alignment fix |
 | v1.0.4 | `5a185ea` | Full icon integration (`.rc`/`.ico`/GLFW window icon/`.desktop`/README header) and GUI rebuild |
 | **v1.1.0** | `b6c31cc` | M1 "trustworthy": independent semantic pass, stable diagnostics contract, exact `--target` dispatch with header verification, CI + prebuilt smoke, bilingual docs three-state matrix, 20-suite regression review |
-| **v1.2.0** | `master` | M2 "zero-dependency usability": code-size tiers with PE extended-tier full-IAT-stub dynamic execution, heap freelist reuse and mmap/VirtualAlloc growth, string builder, stdlib three-state matrix and core layer, the `wasm32-wasi` standard WASI target, shared GUI/CLI driver, `maz.toml` manifest with `mazc build` + `maz.lock` offline lock, a 4-module example project, 28-suite regression review |
+| **v1.2.0** | `master` | M2 "zero-dependency usability", shipped in mainline `release/` (no tag, no Release): code-size tiers with PE extended-tier full-IAT-stub dynamic execution, heap freelist reuse and mmap/VirtualAlloc growth, string builder, stdlib three-state matrix and core layer, the `wasm32-wasi` standard WASI target, shared GUI/CLI driver, `maz.toml` manifest with `mazc build` + `maz.lock` offline lock, a 4-module example project, 28-suite regression review |
 | **released** | `6f03240` | Removed `docx` alias, added `buf(N)` fixed-length inline character buffer |
 | **released** | `ac19dbc` | §8 `let` variable transforms and rounding strategy (equal on all four paths) |
 | **released** | `ac97374` | Bilingual rewrite of README / LANGUAGE / Windows notes, SVG master visual |
@@ -563,7 +563,7 @@ python3 tools/test_kernel.py                              # one-shot self-contai
 | **released (source)** | `621973c` | M1S3 exact `--target` dispatch with artifact-header verification (`E1094` / `E1095`) |
 | **released (source)** | `b437e37` | M1S4 CI workflow, explicit SKIP reporting, prebuilt smoke |
 
-**State convention**: the project records "a mainline commit is considered released"; `released (source)` means merged into `master` and shipped with the source. **v1.2.0 is the latest GitHub Release** (M2 "zero-dependency usability") and its tag points to this delivery commit; the v1.1.0 tag still points to `b6c31cc`. **Asset commit**: the three v1.2.0 archives were rebuilt from this delivery commit and share its source with the tag; the older assets on the v1.1.0 page were once replaced at **`5ebc4b5` (M2S13)** (assets `5ebc4b5`, tag `b6c31cc`), a historical convention kept for traceability. M2 "zero-dependency usability" steps S7-S16 have all landed on `master`, with the S16 review of 28 suites (0 FAIL, explicit SKIP list). The docs do not invent a Release that does not exist yet.
+**State convention**: the project records "a mainline commit is considered released"; since v1.2.0 this is implemented literally by the mainline `release/` directory — build artifacts (GUI/CLI archives, bilingual delivery notes, manifest and SHA-256) are tracked in git, so pushing `master` completes delivery, with no new tag / Release / asset upload. **v1.1.0 is the latest and last GitHub Release** (M1 "trustworthy", tag `b6c31cc`); **GitHub Releases are frozen at v1.1.0**. The current source version v1.2.0 corresponds to the M2 "zero-dependency usability" delivery, whose artifacts live in `release/` rather than on a Release page. Historical asset convention: the three archives on the v1.1.0 page were once replaced at **`5ebc4b5` (M2S13)** (assets `5ebc4b5`, tag `b6c31cc`), kept for traceability. M2 steps S7-S16 have all landed on `master`, with the S16 review of 28 suites (0 FAIL, explicit SKIP list). The docs do not invent a Release that does not exist yet.
 
 
 ---

@@ -91,18 +91,23 @@ def main():
                'c4e9f12', '621973c', 'b437e37')
     check('D01 版本历史中英双文补齐 M1 七个提交',
           all(c in rz for c in commits) and all(c in re_ for c in commits))
-    check('D02 状态口径段存在且 v1.2.0 是最新 GitHub Release',
-          '主线提交即视为已发布' in rz and 'v1.2.0 是最新' in rz
+    check('D02 状态口径段存在; Release 停更于 v1.1.0, 产物走 release/ 主干',
+          '主线提交即视为已发布' in rz and 'GitHub Release 自 v1.1.0 起停更' in rz
+          and 'v1.1.0 是最新、也是最后一个 GitHub Release' in rz and 'release/' in rz
           and 'a mainline commit is considered released' in re_
-          and 'v1.2.0 is the latest GitHub Release' in re_)
+          and 'GitHub Releases are frozen at v1.1.0' in re_
+          and 'the latest and last GitHub Release' in re_ and 'release/' in re_)
     check('D03 不出现「未发布 / unreleased / not yet released」字样',
           not re.search(r'未发布|unreleased|not yet released', '\n'.join([rz, re_, lz, le])))
-    # v1.2.0 已由本次交付真实发布; 防线收敛为: 双文版本历史必须记 v1.2.0,
-    # 且不把后续里程碑 (v1.3.0 / v2.0.0) 写成已发布/本次发布/最新 Release。
+    # GitHub Release 自 v1.1.0 起停更; v1.2.0 走 release/ 主干交付, 不是 Release。
+    # 防线: 双文版本历史必须记 v1.2.0, 且不把它或后续里程碑
+    # (v1.3.0 / v2.0.0) 写成 GitHub Release / 本次发布 / 最新 Release。
     # 规划性提及 (分步计划稿) 不在本断言范围内。
-    check('D04 v1.2.0 已发布口径成立; 不编造后续 v1.3.0 / v2.0.0 Release',
+    check('D04 v1.2.0 走 release/ 主干; 不编造 v1.2.0/v1.3.0/v2.0.0 的 Release',
           '| **v1.2.0** | `master` |' in rz and '| **v1.2.0** | `master` |' in re_
           and '`5ebc4b5`' in rz and '`5ebc4b5`' in re_  # 历史资产提交栏 (S13)
+          and not re.search(r'v1\.2\.0.{0,24}(是最新 GitHub Release|本次发布|已发布 Release)', rz)
+          and not re.search(r'v1\.2\.0.{0,48}(is the latest GitHub Release|this release|is released)', re_)
           and not re.search(r'v1\.3\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
           and not re.search(r'v2\.0\.0.{0,24}(已发布|本次发布|最新 GitHub Release)', rz)
           and not re.search(r'v1\.3\.0.{0,48}(is released|this release|the latest GitHub Release)', re_)

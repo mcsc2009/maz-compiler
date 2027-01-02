@@ -3,11 +3,11 @@
 [中文版](release_notes.md) · [Project README](README.en.md) · [Language Reference](docs/LANGUAGE.en.md)
 
 > These release notes ship with the archives in the workspace and are written against the **current repository source**.
-> **v1.2.0** is the version being released (the M2 "zero-dependency usability" milestone): the scale ceiling, heap growth and string builder, stdlib three-state matrix, standard WASI target, shared GUI/CLI driver, single-command build and offline lock all landed; all three archives were rebuilt from this source.
+> **v1.2.0** is this **mainline delivery** (the M2 "zero-dependency usability" milestone): the scale ceiling, heap growth and string builder, stdlib three-state matrix, standard WASI target, shared GUI/CLI driver, single-command build and offline lock all landed. **GitHub Releases are frozen at v1.1.0**; build artifacts ship in the repository `release/` directory, with no new tag / Release / asset upload.
 
 ## v1.2.0 · M2 "Zero-Dependency Usability"
 
-This release brings all M2 steps S7-S16 into the Release: **on a machine without gcc/clang, one command builds and runs**, errors carry exact line/column and type information, and the compiler never quietly switches back ends or reports false success.
+This delivery brings all M2 steps S7-S16 into the mainline `release/` directory: **on a machine without gcc/clang, one command builds and runs**, errors carry exact line/column and type information, and the compiler never quietly switches back ends or reports false success. The three archives and these bilingual notes are tracked in git, so pushing `master` completes delivery.
 
 ### 1. Removing the scale ceiling (S7)
 The code segment moved from a fixed gap to **two tiers**: the compact tier is unchanged; past the gap, code is moved past the heap and regenerated (a 2nd `PT_LOAD` for ELF, a 3rd `.text2` section for PE) while data and heap absolute addresses stay put, so helper machine bytes are untouched. On PE, 31 IAT REL32 patches are recomputed from a generated table, and the **full IAT stub** really executes the extended tier (with a negative fixture): a 1600-line program jumps to the entry and outputs `7,8,3.5` through `CreatePipe`/`CreateProcessA`. A 5000-line program runs natively on ELF and prints 99. Only the 8MB absolute guard falls back to C.
@@ -53,11 +53,13 @@ Full 28-suite review: **23 PASS / 5 explicit SKIP / 0 FAIL**, three critical sui
 | v1.0.4 | `master` | released | Full icon integration and GUI rebuild |
 | **released (source)** | `32560e2` | mainline | M1 implementation: six S1–S5 commits + full regression review |
 | v1.1.0 | `master` | released | M1 "trustworthy" delivery, both GUIs and three archives rebuilt |
-| **v1.2.0** | `master` | this release | M2 "zero-dependency usability" delivery, 28-suite review with 0 FAIL |
+| **v1.2.0** | `master` | mainline `release/` delivery | M2 "zero-dependency usability" delivery (no tag, no Release), 28-suite review with 0 FAIL |
 
 **Linux is the primary platform, Windows secondary**; the GUI remains Dear ImGui + GLFW, and the compiler is the same `mazc.c`.
 
-## Downloads
+## Delivered Artifacts
+
+Since v1.2.0 the three archives below live in the repository **`release/`** directory under git, so pushing `master` completes delivery; GitHub Releases are frozen at v1.1.0 and no assets are uploaded there any more.
 
 - **Linux (primary)**: `maz-linux.zip` — rebuilt `build-linux/mazc_gui` with `libmaz.a`, `maz_runtime.h/.c`, `maz_cn.ttf` in the same directory, plus full source, bilingual documentation and `build_linux.sh`.
 - **Windows (secondary)**: `maz-windows.zip` — `build/mazc_gui.exe`, cross-rebuilt with MinGW-w64 for this release (embedded version string 1.2.0, including the S12 shared driver and the `.rsrc` icon) with the same companion files, plus `build_msys2.sh` / `build_windows.bat`.
@@ -176,6 +178,8 @@ python3 tools/ci_run.py --full              # CI runner (explicit SKIP reporting
 
 The helper blob now has **37 entries**; both ORDER lists match and share `MH_IDX_*` indices; the regression suites include a "both blob headers byte-identical to a fresh regeneration from current helper source" anti-omission assertion.
 ## Known Boundaries
+
+- **GitHub Releases are frozen**: v1.1.0 is the latest and last GitHub Release; v1.2.0 and all later build artifacts go to the mainline `release/` directory, with no tag, no Release and no asset upload. The `prebuilt-smoke` CI job still downloads the prebuilt `mazc` from the latest Release as its zero-toolchain smoke baseline, which is now pinned at v1.1.0.
 
 
 - **Zero-dependency is the default path**: GUI and CLI share one driver and back-end selection, so the GUI also emits direct ELF/PE/WASM; only the C toolchain / IR / OBJ optional modes need `libmaz.a` / `maz_runtime.h` / `maz_cn.ttf` alongside the executable.

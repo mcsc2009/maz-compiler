@@ -4,7 +4,7 @@
 
 本项目已改造为**跨平台**，可在 Windows 上仅用 **g++（MinGW-w64）** 编译出图形界面 `mazc_gui.exe`，无需 clang / CMake / vcpkg；GLFW 与 Dear ImGui 源码内置于 `deps/`，无需联网。项目以 **Linux 为主要平台**，Windows 为次要兼容平台。
 
-> 本文按当前主线源码编写。**v1.2.0** 是最新 GitHub Release（M2「零依赖可用」版）；M1 可信基线与 M2 全部步骤（含 GUI/CLI 统一驱动、`wasm32-wasi`、`mazc build` 离线锁）均已合入 `master` 并随发布交付。
+> 本文按当前主线源码编写。**GitHub Release 自 v1.1.0（M1「可信」版）起停更**；当前源码版本 **v1.2.0**（M2「零依赖可用」版）的编译产物随主干 `release/` 目录交付，不再打新 tag / 建 Release。M1 可信基线与 M2 全部步骤（含 GUI/CLI 统一驱动、`wasm32-wasi`、`mazc build` 离线锁）均已合入 `master`。
 
 ## 目录
 
