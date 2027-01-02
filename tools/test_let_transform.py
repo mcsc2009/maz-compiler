@@ -238,7 +238,7 @@ def main():
         check('D02 四后端都有 let 变换生成分支',
               nh.count('case STMT_LET_TRANSFORM') >= 7
               and 'case STMT_LET_TRANSFORM' in mc
-              and 'MH_IDX_ROUND' in nh and 'NW_HBASE + WH_ROUND' in nh
+              and 'MH_IDX_ROUND' in nh and 'g_nw_hbase + WH_ROUND' in nh  # M2S11: helper 基址改为可变全局 (WASI 平移)
               and 'mh_round' in hs and 'LET8_NEG_DIAG' in nh, '')
         check('D03 直译 helper mh_round 两侧 blob 都登记',
               'MH_IDX_ROUND' in hh and 'MAZ_HELPER_WIN_COUNT 37' in wh
