@@ -703,4 +703,6 @@ Read the table as three states — **native / C fallback / unsupported**: ✅ is
 
 Relative manifest paths resolve against the manifest's own directory, so running `mazc proj/src/main.mz` from elsewhere still hits the same search paths. Manifest entries precede the defaults `./`, `std/`, `modules/`, `/workspace/`, and a missing trailing `/` is added. Syntax errors report `E1097`; path/semantic errors (`..` escape, empty path, over 16 entries) report `E1098`; both carry `[line:col]` and produce no artifact. The manifest does not change language semantics: a type error still reports `E1090`, which `--force-c` cannot bypass.
 
-S14 delivers manifest parsing and module search paths only; manifest-driven single-command builds, dependencies/versions/lockfiles belong to S15.
+Since S15, `mazc build` is a single-command build: the `[build]` section accepts `out` / `target` / `opt`, the entry comes from `[package].entry`, and a CLI-shaped argv runs the same driver; modules are inlined via `import` + `use`, so the direct backend needs no external linker. `maz.lock` records size and FNV-1a 64 hashes for the manifest, entry and recursively imported modules, with paths relative to the manifest directory; `--locked` verifies strictly and `--update-lock` refreshes, with mismatches reporting `E1098`. A 4-module example lives in `examples/demo-project/`.
+
+The manifest and lock do not change language semantics: a type error still reports `E1090`, which `--force-c` cannot bypass. S15 has no package manager or online registry; dependencies ship as local directories.

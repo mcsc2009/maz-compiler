@@ -1,0 +1,13 @@
+# maz 示例项目: 3–5 个模块 + 离线可复现锁
+[package]
+name = "demo-project"
+version = "0.1.0"
+entry = "src/main.mz"
+
+[modules]
+paths = ["lib/", "vendor/thirdparty/"]
+
+[build]
+out = "bin/demo"
+target = "linux-x86_64"
+opt = 2

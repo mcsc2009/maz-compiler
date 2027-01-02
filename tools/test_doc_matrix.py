@@ -125,6 +125,14 @@ def main():
           and 'E1097' in rz and 'E1098' in rz
           and 'id="e1097"' in diag and 'id="e1098"' in diag
           and 'test_manifest.py' in suite)
+    check('E07 S15 单命令 build / 离线锁 / 示例项目有文档与回归覆盖',
+          '### 单命令 build 与离线锁（S15）' in rz
+          and '### Single-command build and offline lock (S15)' in re_
+          and 'maz.lock' in rz and 'maz.lock' in re_
+          and 'mazc build --locked' in rz and 'mazc build --locked' in re_
+          and 'test_project_build.py' in suite
+          and os.path.exists(os.path.join(ROOT, 'examples', 'demo-project', 'maz.lock'))
+          and os.path.exists(os.path.join(ROOT, 'examples', 'demo-project', 'README.md')))
     check('E05 --target 支持清单口径中英一致 (E1094 / E1095)',
           'linux-x86_64` / `windows-x86_64` / `wasm32`' in rz
           and 'E1094' in rz and 'E1095' in rz

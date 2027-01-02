@@ -1,0 +1,13 @@
+# maz.lock — 离线可复现锁, 由 mazc build 生成; 请勿手改
+maz-lock 1
+compiler 1.1.0
+manifest maz.toml
+entry src/main.mz
+target linux-x86_64
+opt 2
+file maz.toml 237 2dea890554c5c753
+file src/main.mz 289 3faa23e71e8a4fb0
+file lib/math.txt 57 79d2f361cfc971d8
+file lib/format.txt 64 7a0e11a68b75d1bf
+file lib/strings.txt 21 63e3beee060c36ad
+file vendor/thirdparty/greeting.txt 25 f9827f355c55570c

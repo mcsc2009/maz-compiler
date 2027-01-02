@@ -375,7 +375,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **27 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **28 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -404,6 +404,7 @@ maz/
 | `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
 | `test_wasi_target.py` | M2S11 标准 WASI 目标（纯 preview1 import / ABI 版本 / Node WASI 运行器 / 四路径一致性 / 拒绝桩） |
 | `test_clang_build.py` | clang 直接编译编译器本体、前置声明/无隐式声明护栏（gcc 严格模式等价兜底） |
+| `test_project_build.py` | M2S15 单命令 build、`maz.lock` 生成/校验/刷新、跨目录复现、GUI/CLI 同源、4 模块示例 |
 | `test_manifest.py` | M2S14 项目清单解析、cwd 无关性、CLI 开关、E1097/E1098 诊断、默认路径兼容 |
 | `test_gui_cli_parity.py` | M2S12 GUI/CLI 同一驱动：13 组选项逐项比对退出码/诊断/产物字节，长驻进程状态不残留 |
 
@@ -652,15 +653,36 @@ entry = "src/main.mz"
 
 [modules]
 paths = ["lib/", "vendor"]    # 也可写 root = "src"
+
+[build]
+out = "bin/demo"
+target = "linux-x86_64"
+opt = 2
 ```
 
-- `[package]` 认 `name` / `version` / `entry`；`[modules]` 认 `paths`（字符串数组）与 `root`。
-- 只认这两个节，`#` 整行注释与空行忽略；语法错报 **`E1097`**，路径/语义错（含 `..` 逃逸、空路径、超过 16 项）报 **`E1098`**，都带 `[行:列]`、非 0 退出、不产产物。
+- `[package]` 认 `name` / `version` / `entry`；`[modules]` 认 `paths`（字符串数组）与 `root`；`[build]` 认 `out` / `target` / `opt`（0–3）。
+- 只认这三个节，`#` 整行注释与空行忽略；语法错报 **`E1097`**，路径/语义错（含 `..` 逃逸、空路径、超过 16 项、锁不一致）报 **`E1098`**，都带 `[行:列]`、非 0 退出、不产产物。
 - 清单路径**优先于**默认搜索路径 `./`、`std/`、`modules/`、`/workspace/`；找不到清单时行为与旧版逐字兼容。
 - 相对路径按**清单所在目录**解析，与当前工作目录无关；末尾缺 `/` 会自动补（`module_resolve_path` 用 `%s%s` 直接拼路径）。`--manifest maz.toml` 与自动发现的输出逐字一致。
 - 开关：`--manifest <file>` 指定清单、`--no-manifest` 忽略清单、`--show-manifest` 打印解析结果与搜索路径表后退出。GUI 与 CLI 共用同一入口，且长驻状态在每次编译前重置。
 
-S14 只做**清单解析 + 模块搜索路径**；项目清单驱动的单命令构建、依赖/版本/锁与离线复现属于 S15。逐项回归见 `tools/test_manifest.py`。
+### 单命令 build 与离线锁（S15）
+
+`mazc build` 读 `[package].entry` 与 `[build]`，构造与 CLI 完全同形的 argv（如 `--manifest maz.toml --target linux-x86_64 -O2 -o bin/demo src/main.mz`）走同一驱动：语义检查、诊断契约、目标分派、后端选择一字不差。多模块靠 `import` + `use` 经 `[modules].paths` **内联 AST**，直译后端仍零依赖，不经过外部链接器；`vendor/` 这类目录离线携带依赖，没有在线 registry。
+
+`maz.lock` 是**离线可复现锁**：记录清单、入口与递归 `import` 到的每个模块文件的 size 与 FNV-1a 64 哈希，外加编译器版本 / target / 优化档位；路径一律相对清单所在目录，故 `mazc build --manifest examples/demo-project/maz.toml --locked` 从别处也能复现。首次 `build` 自动生成锁，之后 `build` 与 `build --locked` 都先校验；任一参与文件被改动、锁条目增删或锁缺失（`--locked`）都报 `E1098` 并拒绝编译，确认刷新用 `mazc build --update-lock`。
+
+完整 4 模块示例在 [`examples/demo-project/`](examples/demo-project/)（含随仓库交付的 `maz.lock`）：
+
+```bash
+cd examples/demo-project
+mazc --show-manifest   # 清单解析 + 搜索路径表
+mazc build             # → bin/demo
+mazc build --locked    # 严格复现
+./bin/demo             # demo / 6 / 6
+```
+
+**范围边界**：S15 没有包管理器、依赖版本解析与在线 registry；依赖以本地目录离线携带，一致性由锁保证。逐项回归见 `tools/test_manifest.py` 与 `tools/test_project_build.py`。
 
 ---
 

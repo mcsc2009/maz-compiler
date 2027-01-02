@@ -1404,6 +1404,9 @@ static char g_manifest_file[512];
 static char g_manifest_name[128];
 static char g_manifest_version[64];
 static char g_manifest_entry[512];
+static char g_build_out[512];        /* M2S15: [build] out / target / opt */
+static char g_build_target[64];
+static char g_build_opt[16];
 static int g_manifest_loaded = 0;
 static const char *g_module_search_paths[MAX_MANIFEST_PATHS + 8];
 
@@ -1421,6 +1424,7 @@ static void manifest_reset(void) {
     g_manifest_dir[0] = '\0'; g_manifest_file[0] = '\0';
     g_manifest_name[0] = '\0'; g_manifest_version[0] = '\0';
     g_manifest_entry[0] = '\0';
+    g_build_out[0] = '\0'; g_build_target[0] = '\0'; g_build_opt[0] = '\0';
     g_manifest_loaded = 0;
     manifest_rebuild_paths();
 }
@@ -10463,6 +10467,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  --version      显示编译器版本\n");
     fprintf(stderr, "  -h, --help     显示本帮助\n");
     fprintf(stderr, "  --manifest <file> / --no-manifest / --show-manifest  项目清单 (M2S14)\n");
+    fprintf(stderr, "  build [--locked] [--update-lock]  单命令构建 + 离线锁 maz.lock (M2S15)\n");
     fprintf(stderr, "\n诊断格式 (默认 text, 保留 maz 特色文案):\n");
     fprintf(stderr, "  编译器小姐[error][E1090][3:20]: 类型不匹配: 'x' 期望 int, 实际 txt\n");
     fprintf(stderr, "  [severity] 三值: error / warning / note (严谨性底线, 恒定输出)\n");
@@ -10625,14 +10630,16 @@ static int manifest_parse_file(const char *path) {
             if (*ln == '[') {
                 char *end = strrchr(ln, ']');
                 if (!end || end[1] != '\0') {
-                    err_at(line, col, 1097, "清单节名格式不对, 要写成 [package] 或 [modules]");
+                    err_at(line, col, 1097, "清单节名格式不对, 要写成 [package] / [modules] / [build]");
                     bad = 1;
                 } else if (strncmp(ln, "[package]", 9) == 0 && end == ln + 8) {
                     section = 1;
                 } else if (strncmp(ln, "[modules]", 9) == 0 && end == ln + 8) {
                     section = 2;
+                } else if (strncmp(ln, "[build]", 7) == 0 && end == ln + 6) {
+                    section = 3;
                 } else {
-                    err_at(line, col, 1097, "不认识的清单节 '%s', 只认 [package] 与 [modules]", ln);
+                    err_at(line, col, 1097, "不认识的清单节 '%s', 只认 [package] / [modules] / [build]", ln);
                     bad = 1;
                     section = -1;  /* 无效节: 后续行不再连锁报「请先写节名」 */
                 }
@@ -10666,6 +10673,22 @@ static int manifest_parse_file(const char *path) {
                         if (manifest_quoted(val, qv, sizeof(qv)))
                             bad |= manifest_add_path(qv, line, col);
                         else { err_at(line, col, 1097, "modules.root 需要双引号字符串"); bad = 1; }
+                    } else if (section == 3 && strcmp(key, "out") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)) && manifest_path_ok(qv))
+                            snprintf(g_build_out, sizeof(g_build_out), "%s", qv);
+                        else { err_at(line, col, 1098, "build.out 路径不安全或格式不对"); bad = 1; }
+                    } else if (section == 3 && strcmp(key, "target") == 0) {
+                        if (manifest_quoted(val, qv, sizeof(qv)))
+                            snprintf(g_build_target, sizeof(g_build_target), "%s", qv);
+                        else { err_at(line, col, 1097, "build.target 需要双引号字符串"); bad = 1; }
+                    } else if (section == 3 && strcmp(key, "opt") == 0) {
+                        /* opt 允许不带引号的 0..3 数字, 也接受 "2" 形式 */
+                        char ov[16];
+                        int qok = manifest_quoted(val, ov, sizeof(ov));
+                        const char *o = qok ? ov : val;
+                        if (strlen(o) == 1 && o[0] >= '0' && o[0] <= '3')
+                            snprintf(g_build_opt, sizeof(g_build_opt), "%s", o);
+                        else { err_at(line, col, 1097, "build.opt 只认 0..3"); bad = 1; }
                     } else {
                         err_at(line, col, 1097, "清单里不认识的键 '%s', 编译器小姐查无此条", key);
                         bad = 1;
@@ -10762,6 +10785,282 @@ static void manifest_show(void) {
     int n = 0;
     while (g_module_search_paths[n]) n++;
     printf("  search=%d paths (manifest first, then defaults)\n", n);
+    printf("  build: out=%s target=%s opt=%s\n",
+           g_build_out[0] ? g_build_out : "(default)",
+           g_build_target[0] ? g_build_target : "(host)",
+           g_build_opt[0] ? g_build_opt : "1");
+}
+
+/* ========== M2S15: 单命令 build + 离线可复现锁 maz.lock ==========
+ * mazc build 读清单 → 构造与 CLI 完全同形的 argv → 走同一个 maz_cli_main
+ * (S12 同源驱动), 因此语义检查 / 诊断 / target 校验 / 后端选择一字不差。
+ * 多模块不靠外部链接器: import 经 [modules].paths 内联 AST, 直译后端仍零依赖。
+ * 锁记录清单 + 入口 + 递归 import 到的每个模块文件的 size 与 FNV-1a 64 哈希,
+ * 编译前校验、编译成功后生成; 全程只读本地文件, 不联网、不下载依赖。 */
+static int maz_cli_main(int argc, char **argv);
+static void maz_cli_reset_state(void);
+
+#define MAX_LOCK_FILES 64
+static char g_lock_files[MAX_LOCK_FILES][512];
+static int g_lock_nfiles = 0;
+
+static unsigned long long lock_hash(const unsigned char *p, size_t n) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+/* 锁里的条目一律是「相对清单所在目录」的路径, 与 cwd 无关;
+ * 读磁盘时再拼回 g_manifest_dir, 这样从别处 --manifest 指定项目也能复现。 */
+static void lock_relativize(const char *path, char *out, size_t cap) {
+    size_t d = strlen(g_manifest_dir);
+    if (d && strncmp(path, g_manifest_dir, d) == 0)
+        snprintf(out, cap, "%s", path + d);
+    else if (strncmp(path, "./", 2) == 0)
+        snprintf(out, cap, "%s", path + 2);
+    else
+        snprintf(out, cap, "%s", path);
+}
+
+static void lock_full(const char *rel, char *out, size_t cap) {
+    if (rel[0] == '/' || !g_manifest_dir[0])
+        snprintf(out, cap, "%s", rel);
+    else
+        snprintf(out, cap, "%s%s", g_manifest_dir, rel);
+}
+
+static int lock_add(const char *p) {
+    char rel[512];
+    lock_relativize(p, rel, sizeof(rel));
+    for (int i = 0; i < g_lock_nfiles; i++)
+        if (strcmp(g_lock_files[i], rel) == 0) return 0;
+    if (g_lock_nfiles >= MAX_LOCK_FILES) return 1;
+    snprintf(g_lock_files[g_lock_nfiles++], 512, "%s", rel);
+    return 0;
+}
+
+/* 与 module_resolve_path 同序: 直接路径 → 每个搜索路径的 原样/.txt/.mz */
+static int manifest_resolve_file(const char *rel, char *out, size_t cap) {
+    long sz;
+    char *t = read_file(rel, &sz);
+    if (t) { free(t); snprintf(out, cap, "%s", rel); return 1; }
+    for (int i = 0; g_module_search_paths[i]; i++) {
+        char full[512];
+        const char *suf[3] = {"", ".txt", ".mz"};
+        for (int k = 0; k < 3; k++) {
+            snprintf(full, sizeof(full), "%s%s%s", g_module_search_paths[i], rel, suf[k]);
+            t = read_file(full, &sz);
+            if (t) { free(t); snprintf(out, cap, "%s", full); return 1; }
+        }
+    }
+    return 0;
+}
+
+/* 把清单相对路径展开成相对 cwd 的路径 (与 g_manifest_dir 拼接) */
+static void manifest_abs(const char *rel, char *out, size_t cap) {
+    if (rel[0] == '/' || g_manifest_dir[0] == '\0')
+        snprintf(out, cap, "%s", rel);
+    else
+        snprintf(out, cap, "%s%s", g_manifest_dir, rel);
+}
+
+/* 递归扫描源码里的 import "xxx", 收集实际解析到的文件路径 */
+static int lock_collect_from(const char *path, int depth) {
+    if (depth > 8) return 0;
+    long sz;
+    char *src = read_file(path, &sz);
+    if (!src) return 0;
+    char *p = src;
+    while ((p = strstr(p, "import")) != NULL) {
+        char *q = p + 6;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == '"') {
+            char rel[512];
+            char *e = strchr(q + 1, '"');
+            if (e && (size_t)(e - q - 1) < sizeof(rel)) {
+                memcpy(rel, q + 1, (size_t)(e - q - 1));
+                rel[e - q - 1] = '\0';
+                char full[512];
+                if (manifest_resolve_file(rel, full, sizeof(full))) {
+                    int was = g_lock_nfiles;
+                    if (lock_add(full)) {
+                        free(src);
+                        err_at(1, 1, 1098, "锁文件条目超过 %d 项, 先把模块拆一拆", MAX_LOCK_FILES);
+                        return 1;
+                    }
+                    if (g_lock_nfiles != was && lock_collect_from(full, depth + 1)) {
+                        free(src); return 1;
+                    }
+                }
+                p = e + 1;
+                continue;
+            }
+        }
+        p = q > p ? q : p + 6;
+    }
+    free(src);
+    return 0;
+}
+
+static int lock_collect(char *lockpath, size_t cap) {
+    g_lock_nfiles = 0;
+    if (lock_add(g_manifest_file)) return 1;
+    char entry[512];
+    manifest_abs(g_manifest_entry, entry, sizeof(entry));
+    if (lock_add(entry)) return 1;
+    lock_full("maz.lock", lockpath, cap);
+    return lock_collect_from(entry, 0);
+}
+
+static int lock_read_hash(const char *path, long *size, unsigned long long *hash) {
+    long sz;
+    char *buf = read_file(path, &sz);
+    if (!buf) return 0;
+    *size = sz;
+    *hash = lock_hash((const unsigned char *)buf, (size_t)sz);
+    free(buf);
+    return 1;
+}
+
+/* 返回 0 = 一致, 1 = 不一致/损坏 (已发 E1098 诊断) */
+static int lock_check(const char *lockpath) {
+    long sz;
+    char *text = read_file(lockpath, &sz);
+    if (!text) {
+        err_at(1, 1, 1098, "锁文件 '%s' 不存在, 用 --update-lock 生成, 或去掉 --locked", lockpath);
+        return 1;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { free(text); return 1; }
+    memcpy(buf, text, (size_t)sz); buf[sz] = '\0'; free(text);
+
+    int seen = 0, bad = 0;
+    char *cur = buf;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        char *ln = manifest_trim(cur);
+        if (strncmp(ln, "file ", 5) == 0) {
+            char path[512], hs[64];
+            long fsz = -1;
+            unsigned long long hh = 0;
+            if (sscanf(ln + 5, "%511s %ld %63s", path, &fsz, hs) == 3) {
+                seen++;
+                int found = 0;
+                for (int i = 0; i < g_lock_nfiles; i++)
+                    if (strcmp(g_lock_files[i], path) == 0) found = 1;
+                long real_sz; unsigned long long real_h;
+                char full[512]; lock_full(path, full, sizeof(full));
+                if (!found || !lock_read_hash(full, &real_sz, &real_h)
+                    || real_sz != fsz || strtoull(hs, NULL, 16) != real_h) {
+                    err_at(1, 1, 1098, "锁文件与磁盘不一致: '%s' (内容变了或不在清单里), 用 --update-lock 刷新", path);
+                    bad = 1;
+                }
+            } else {
+                err_at(1, 1, 1098, "锁文件有一行看不懂: '%s', 编译器小姐拒绝猜", ln);
+                bad = 1;
+            }
+        } else if (strncmp(ln, "compiler ", 9) == 0 && strcmp(ln + 9, MAZC_VERSION) != 0) {
+            err_at(1, 1, 1098, "锁文件记录的编译器版本是 %s, 当前 %s, 用 --update-lock 刷新", ln + 9, MAZC_VERSION);
+            bad = 1;
+        }
+        if (!nl) break;
+        cur = nl + 1;
+    }
+    free(buf);
+    if (seen != g_lock_nfiles) {
+        err_at(1, 1, 1098, "锁文件有 %d 个条目, 项目实际需要 %d 个 (模块增删?), 用 --update-lock 刷新",
+               seen, g_lock_nfiles);
+        bad = 1;
+    }
+    return bad;
+}
+
+static int lock_write(const char *lockpath) {
+    FILE *f = fopen(lockpath, "w");
+    if (!f) {
+        err_at(1, 1, 1098, "锁文件 '%s' 写不开, 检查目录权限", lockpath);
+        return 1;
+    }
+    fprintf(f, "# maz.lock — 离线可复现锁, 由 mazc build 生成; 请勿手改\n");
+    fprintf(f, "maz-lock 1\ncompiler %s\nmanifest maz.toml\nentry %s\ntarget %s\nopt %s\n",
+            MAZC_VERSION, g_manifest_entry,
+            g_build_target[0] ? g_build_target : "(host)", g_build_opt[0] ? g_build_opt : "1");
+    for (int i = 0; i < g_lock_nfiles; i++) {
+        long sz; unsigned long long hh;
+        char full[512]; lock_full(g_lock_files[i], full, sizeof(full));
+        if (!lock_read_hash(full, &sz, &hh)) {
+            fclose(f);
+            err_at(1, 1, 1098, "锁文件要登记 '%s', 但这文件读不出来", g_lock_files[i]);
+            return 1;
+        }
+        fprintf(f, "file %s %ld %016llx\n", g_lock_files[i], sz, hh);
+    }
+    fclose(f);
+    return 0;
+}
+
+static int maz_build_command(int argc, char **argv) {
+    int locked = 0, update_lock = 0, no_manifest = 0;
+    const char *explicit_manifest = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--locked") == 0) locked = 1;
+        else if (strcmp(argv[i], "--update-lock") == 0) update_lock = 1;
+        else if (strcmp(argv[i], "--no-manifest") == 0) no_manifest = 1;
+        else if (strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) explicit_manifest = argv[++i];
+        else {
+            err_at(1, 1, 1097, "build 不认识 '%s' (只认 --locked / --update-lock / --manifest / --no-manifest)", argv[i]);
+            return 1;
+        }
+    }
+    if (manifest_load_cli(explicit_manifest, no_manifest, NULL)) return 1;
+    if (!g_manifest_loaded) {
+        err_at(1, 1, 1098, "mazc build 需要 maz.toml (当前目录向上最多 8 层没找到)");
+        return 1;
+    }
+    if (!g_manifest_entry[0]) {
+        err_at(1, 1, 1098, "mazc build 需要 [package].entry 指定入口");
+        return 1;
+    }
+
+    char lockpath[512];
+    if (lock_collect(lockpath, sizeof(lockpath))) return 1;
+    long lsz; char *probe = read_file(lockpath, &lsz);
+    int has_lock = probe != NULL;
+    free(probe);
+    if (has_lock && !update_lock && lock_check(lockpath)) return 1;
+    if (locked && !has_lock) {
+        err_at(1, 1, 1098, "--locked 要求锁文件存在: '%s' 不在, 先跑 mazc build --update-lock", lockpath);
+        return 1;
+    }
+
+    /* 构造与 CLI 完全同形的 argv, 走同一个 maz_cli_main。
+     * 所有字符串先复制到本函数栈上: 下面的 maz_cli_reset_state() 会
+     * manifest_reset() 清空 g_manifest_file / g_build_* 等全局缓冲,
+     * 若直接让 argv 指向它们, reset 后全变成空串 (S15 实测踩过)。 */
+    char mf[512], tgt[64], optbuf[8], entry[512], out[512];
+    int have_out = g_build_out[0] != 0, have_opt = g_build_opt[0] != 0;
+    snprintf(mf, sizeof(mf), "%s", g_manifest_file);
+    snprintf(tgt, sizeof(tgt), "%s", g_build_target);
+    snprintf(optbuf, sizeof(optbuf), "-O%s", g_build_opt[0] ? g_build_opt : "1");
+    manifest_abs(g_manifest_entry, entry, sizeof(entry));
+    if (g_build_out[0]) manifest_abs(g_build_out, out, sizeof(out));
+
+    maz_cli_reset_state();   /* 长驻进程 (GUI) 里 build 与普通编译同样不残留状态 */
+
+    char *nargv[24];
+    int n = 0;
+    nargv[n++] = argv[0];
+    nargv[n++] = (char *)"--manifest";
+    nargv[n++] = mf;
+    if (have_out) { nargv[n++] = (char *)"-o"; nargv[n++] = out; }
+    if (tgt[0]) { nargv[n++] = (char *)"--target"; nargv[n++] = tgt; }
+    if (have_opt) nargv[n++] = optbuf;
+    nargv[n++] = entry;
+    nargv[n] = NULL;
+    int rc = maz_cli_main(n, nargv);
+    if (rc == 0 && (update_lock || !has_lock)) rc = lock_write(lockpath);
+    return rc;
 }
 
 /* M2S12: maz_emit_c_source 定义在下方 (GUI 兼容接口区), 但 --emit-c-only
@@ -10774,6 +11073,8 @@ int maz_emit_c_source(const char *input_path, const char *output_path, int opt_l
  * 去掉入口 main, 但保留本函数, 由 mazc_gui_run_cli 原样调用同一套选项解析、
  * 语义检查、目标分派、后端选择与诊断输出 —— 不再有两套能力边界。 */
 static int maz_cli_main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "build") == 0)
+        return maz_build_command(argc, argv);
     const char *output = NULL;
     int compile_only = 0;
     int emit_ir = 0;

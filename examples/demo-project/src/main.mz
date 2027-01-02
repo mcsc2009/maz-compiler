@@ -1,0 +1,14 @@
+import "math.txt" as m.
+use m::triple.
+import "format.txt" as f.
+use f::scale.
+import "strings.txt" as s.
+import "greeting.txt" as v.
+main {
+  create a(int), b(int).
+  a(int) <== 2.
+  b(int) <== 3.
+  out ==> "demo" ==> next.
+  out ==> triple(a) ==> next.
+  out ==> scale(a, b) ==> next.
+}

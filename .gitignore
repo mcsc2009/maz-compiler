@@ -5,6 +5,9 @@ build-linux/
 *.a
 *.exe
 
+examples/demo-project/bin/*
+!examples/demo-project/bin/.gitkeep
+
 # 编辑器/系统
 .vscode/ipch/
 Thumbs.db

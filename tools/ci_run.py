@@ -29,6 +29,7 @@ TESTS = [
     'test_gui_cli_parity.py',  # M2S12 GUI/CLI 同一驱动、同选项同结果
     'test_clang_build.py',  # M2S12 bugfix: clang 构建编译器本体 / 无隐式声明护栏
     'test_manifest.py',  # M2S14 项目清单解析 / 模块搜索路径
+    'test_project_build.py',  # M2S15 单命令 build / 离线锁 / 多模块示例
 ]
 # 不允许 SKIP 的关键项: M1 的三条可信底线 (S1/S2/S3)
 CRITICAL = {'test_semantic_check.py', 'test_diagnostics.py', 'test_target_dispatch.py'}

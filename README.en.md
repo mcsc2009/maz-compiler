@@ -360,7 +360,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **27 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **28 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -389,6 +389,7 @@ The repository ships **27 self-contained regression suites** (they build `mazc` 
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
 | `test_wasi_target.py` | M2S11 standard WASI target (pure preview1 imports / ABI version / Node WASI runner / four-path equivalence / rejection stubs) |
 | `test_clang_build.py` | clang build of the compiler itself, forward-declaration / no-implicit-declaration guard (strict gcc equivalent fallback) |
+| `test_project_build.py` | M2S15 single-command build, `maz.lock` generation/check/refresh, cross-directory reproduction, GUI/CLI parity, 4-module example |
 | `test_manifest.py` | M2S14 manifest parsing, cwd independence, CLI switches, E1097/E1098 diagnostics, default-path compatibility |
 | `test_gui_cli_parity.py` | M2S12 one shared driver: 13 option sets compared on exit code / diagnostics / artifact bytes, no state leakage in the long-lived process |
 
@@ -637,15 +638,36 @@ entry = "src/main.mz"
 
 [modules]
 paths = ["lib/", "vendor"]    # root = "src" is also accepted
+
+[build]
+out = "bin/demo"
+target = "linux-x86_64"
+opt = 2
 ```
 
-- `[package]` accepts `name` / `version` / `entry`; `[modules]` accepts `paths` (string array) and `root`.
-- Only those two sections exist; `#` full-line comments and blank lines are ignored. Syntax errors report **`E1097`**; path/semantic errors (including `..` escapes, empty paths, more than 16 entries) report **`E1098`**. Both carry `[line:col]`, exit non-zero and produce no artifact.
+- `[package]` accepts `name` / `version` / `entry`; `[modules]` accepts `paths` (string array) and `root`; `[build]` accepts `out` / `target` / `opt` (0–3).
+- Only those three sections exist; `#` full-line comments and blank lines are ignored. Syntax errors report **`E1097`**; path/semantic errors (including `..` escapes, empty paths, more than 16 entries, lock mismatches) report **`E1098`**. Both carry `[line:col]`, exit non-zero and produce no artifact.
 - Manifest paths come **before** the defaults `./`, `std/`, `modules/`, `/workspace/`; with no manifest the behavior is byte-for-byte the old one.
 - Relative paths resolve against the **manifest's own directory**, independent of the working directory; a missing trailing `/` is added automatically. `--manifest maz.toml` and auto-discovery produce identical output.
 - Switches: `--manifest <file>`, `--no-manifest`, and `--show-manifest` (print the parsed result and search-path table, then exit). The GUI and CLI share this entry point, and the long-lived GUI state is reset before every compile.
 
-S14 covers **manifest parsing + module search paths** only; manifest-driven single-command builds, dependencies/versions/lockfiles and offline reproducibility belong to S15. See `tools/test_manifest.py` for the regression set.
+### Single-command build and offline lock (S15)
+
+`mazc build` reads `[package].entry` and `[build]`, then constructs a CLI-shaped argv (e.g. `--manifest maz.toml --target linux-x86_64 -O2 -o bin/demo src/main.mz`) and runs the same driver: semantic checks, diagnostics, target dispatch and backend selection are identical. Multiple modules are **inlined as AST** via `import` + `use` over `[modules].paths`, so the direct backend stays zero-dependency with no external linker; dependencies such as `vendor/` ship offline, with no online registry.
+
+`maz.lock` is the **offline reproducibility lock**: it records size and FNV-1a 64 hashes for the manifest, the entry and every recursively imported module, plus the compiler version / target / optimization level. Paths are always relative to the manifest's directory, so `mazc build --manifest examples/demo-project/maz.toml --locked` reproduces from elsewhere. The first `build` writes the lock; later `build` / `build --locked` verify it first. Any changed participating file, added/removed lock entry or missing lock (with `--locked`) reports `E1098` and refuses to compile; `mazc build --update-lock` refreshes it.
+
+The full 4-module example lives in [`examples/demo-project/`](examples/demo-project/) with its committed `maz.lock`:
+
+```bash
+cd examples/demo-project
+mazc --show-manifest   # parsed manifest + search paths
+mazc build             # -> bin/demo
+mazc build --locked    # strict reproduction
+./bin/demo             # demo / 6 / 6
+```
+
+**Scope**: S15 has no package manager, dependency version resolution or online registry; dependencies ship as local directories and the lock guarantees consistency. See `tools/test_manifest.py` and `tools/test_project_build.py` for the regressions.
 
 ---
 
