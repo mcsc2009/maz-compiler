@@ -27,6 +27,7 @@ TESTS = [
     'test_stdlib_matrix.py',  # M2S9 标准库三态标注与跨后端一致性
     'test_wasi_target.py',  # M2S11 标准 WASI 目标 / ABI 版本 / 运行器
     'test_gui_cli_parity.py',  # M2S12 GUI/CLI 同一驱动、同选项同结果
+    'test_clang_build.py',  # M2S12 bugfix: clang 构建编译器本体 / 无隐式声明护栏
 ]
 # 不允许 SKIP 的关键项: M1 的三条可信底线 (S1/S2/S3)
 CRITICAL = {'test_semantic_check.py', 'test_diagnostics.py', 'test_target_dispatch.py'}
@@ -108,6 +109,8 @@ def main():
            '--summary' in wfs and 'GITHUB_STEP_SUMMARY' in wfs)
         ck('WASM / Windows 矩阵 job 存在',
            'wasm:' in wfs and 'windows:' in wfs)
+        ck('clang 构建护栏在清单且 workflow 显式装 clang',
+           'test_clang_build.py' in TESTS and 'clang' in wfs)
         ck('runner 收集 SKIP 且 critical 不许 SKIP',
            'def collect_skips' in open(os.path.abspath(__file__), encoding='utf-8').read()
            and 'crit_bad' in open(os.path.abspath(__file__), encoding='utf-8').read())

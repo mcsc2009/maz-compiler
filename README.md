@@ -373,7 +373,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **25 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **26 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -401,6 +401,7 @@ maz/
 | `test_stdlib_matrix.py` | M2S9 标准库三态逐项断言、E1096 编译期拒绝；S10 的 sum/reverse/find 方法四路径一致性 |
 | `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
 | `test_wasi_target.py` | M2S11 标准 WASI 目标（纯 preview1 import / ABI 版本 / Node WASI 运行器 / 四路径一致性 / 拒绝桩） |
+| `test_clang_build.py` | clang 直接编译编译器本体、前置声明/无隐式声明护栏（gcc 严格模式等价兜底） |
 | `test_gui_cli_parity.py` | M2S12 GUI/CLI 同一驱动：13 组选项逐项比对退出码/诊断/产物字节，长驻进程状态不残留 |
 
 辅助工具：`tools/maz_wasi_run.js`（Node WASI 最小运行器，见下方「标准 WASI 目标」）、`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。

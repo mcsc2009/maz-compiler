@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc python3 nodejs npm \
+            gcc clang python3 nodejs npm \
             binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64 \
             libcurl4-openssl-dev zlib1g-dev
           python3 -m pip install --quiet unicorn || echo "SKIP: unicorn (pip 安装失败, test_kernel 相关项将显式 SKIP)"

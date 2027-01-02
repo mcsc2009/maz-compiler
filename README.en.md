@@ -359,7 +359,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **25 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **26 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -387,6 +387,7 @@ The repository ships **25 self-contained regression suites** (they build `mazc` 
 | `test_stdlib_matrix.py` | M2S9 three-state per-API assertions, E1096 rejection; S10 sum/reverse/find four-path equivalence |
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
 | `test_wasi_target.py` | M2S11 standard WASI target (pure preview1 imports / ABI version / Node WASI runner / four-path equivalence / rejection stubs) |
+| `test_clang_build.py` | clang build of the compiler itself, forward-declaration / no-implicit-declaration guard (strict gcc equivalent fallback) |
 | `test_gui_cli_parity.py` | M2S12 one shared driver: 13 option sets compared on exit code / diagnostics / artifact bytes, no state leakage in the long-lived process |
 
 Helpers: `tools/maz_wasi_run.js` (minimal Node WASI runner, see "Standard WASI target" below), `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).

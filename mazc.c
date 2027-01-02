@@ -10446,6 +10446,12 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  %s --freestanding -e _start examples/kernel.txt -o kernel.elf  # 编译迷你内核\n", prog);
 }
 
+/* M2S12: maz_emit_c_source 定义在下方 (GUI 兼容接口区), 但 --emit-c-only
+ * 在 maz_cli_main 内调用它。C99 隐式声明在 gcc 只是 warning, clang 16+
+ * 直接 error (ubuntu-latest 预装 clang, test_kernel.py 的 HOST_CC 也优先选它),
+ * 所以必须显式前置声明, 否则 CI 上编译器本体直接编不过。 */
+int maz_emit_c_source(const char *input_path, const char *output_path, int opt_level);
+
 /* M2S12: CLI 与 GUI 共用的唯一驱动。GUI 编 mazc.c 时带 -DMAZC_AS_LIBRARY
  * 去掉入口 main, 但保留本函数, 由 mazc_gui_run_cli 原样调用同一套选项解析、
  * 语义检查、目标分派、后端选择与诊断输出 —— 不再有两套能力边界。 */
