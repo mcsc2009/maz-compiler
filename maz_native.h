@@ -2787,7 +2787,9 @@ enum {
 #define NW_IMPORTS 13  /* 0..3 print; 4 scan_str, 5 scan_int, 6 readfile,
                         * 7 writefile, 8 itoa, 9 ftoa, 10 filesize,
                         * 11 https_get, 12 https_post */
-#define NW_HBASE   NW_IMPORTS
+/* M2S11: wasm32-wasi 时函数索引整体平移; helper 发射层没有 w 上下文, 用全局基址。 */
+static int g_nw_wasi_mode = 0;
+static uint32_t g_nw_hbase = NW_IMPORTS;
 #define NW_HEAP_LIMIT (8 * 1024 * 1024)  /* WASM 堆上限 8MB, 之上留给帧栈; 越界返回 0 */
 
 typedef struct {
@@ -2815,6 +2817,10 @@ typedef struct {
     int loop_depth;
     int depth;                   /* 当前 block/loop/if 嵌套深度 */
     int opt_level;               /* 优化档位 */
+    int wasi_mode;               /* M2S11: 1 = 只 import wasi_snapshot_preview1 */
+    uint32_t shim_base;         /* 13 个 shim 的起始函数索引 (env 模式为 0) */
+    uint32_t scratch;           /* WASI scratch 基址 */
+    uint32_t msg_addr, msg_len; /* 拒绝文案在 data 段中的地址与长度 */
     char errx[1];
 } NW;
 
@@ -3145,7 +3151,7 @@ static int nw_field_offset(NW *w, const char *var, const char *field, uint32_t *
 }
 
 /* ========== WASM 运行时 helper 字节码 ==========
- * 全部内部函数索引 NW_HBASE + WH_*, 指针/长度用 i64 表示, 线性内存地址用 i32.wrap_i64.
+ * 全部内部函数索引 g_nw_hbase + WH_*, 指针/长度用 i64 表示, 线性内存地址用 i32.wrap_i64.
  * global 0: heap_ptr (i32, mutable); global 1: last_len (i64, mutable) */
 static void nw_emit_body_begin(NCBuf *b, int n_i64, int n_i32) {
     int groups = (n_i64 > 0) + (n_i32 > 0);
@@ -3153,6 +3159,8 @@ static void nw_emit_body_begin(NCBuf *b, int n_i64, int n_i32) {
     if (n_i64 > 0) { w_u32(b, (uint32_t)n_i64); ncb_put8(b, 0x7E); }
     if (n_i32 > 0) { w_u32(b, (uint32_t)n_i32); ncb_put8(b, 0x7F); }
 }
+#include "maz_wasi_shim.h"  /* M2S11: WASI shim 字节码发射层 */
+
 /* 用户函数/main 的 locals: 声明的 i64 组在前, f64 组在后 (参数不计入) */
 static void nw_emit_user_locals(NCBuf *b, int n_i64, int n_f64) {
     int groups = (n_i64 > 0) + (n_f64 > 0);
@@ -3206,7 +3214,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
     }
     case WH_BOX_CREATE: { /* locals: 0=p */
         nw_emit_body_begin(&b, 1, 0);
-        wi_i64c(&b, 24); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 0);
+        wi_i64c(&b, 24); wi_call(&b, g_nw_hbase + WH_ALLOC); wi_set(&b, 0);
         wi_get(&b, 0); REP(0x50); REP(0x04); REP(0x40); wi_i64c(&b, 0); REP(0x0F); REP(0x0B);
         for (uint32_t off = 0; off <= 16; off += 8) {
             wi_get(&b, 0); wi_addr32(&b); wi_i64c(&b, 0); wi_i64store(&b, off);
@@ -3239,7 +3247,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
             REP(0x04); REP(0x7E); wi_i64c(&b, 8);
             REP(0x05); wi_get(&b, 3); wi_i64c(&b, 1); REP(0x86);
             REP(0x0B); wi_set(&b, 4);
-            wi_get(&b, 4); wi_i64c(&b, 3); REP(0x86); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
+            wi_get(&b, 4); wi_i64c(&b, 3); REP(0x86); wi_call(&b, g_nw_hbase + WH_ALLOC); wi_set(&b, 5);
             wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40); REP(0x0F); REP(0x0B); /* 堆耗尽: 放弃扩容 */
             wi_i64c(&b, 0); wi_set(&b, 6);
             REP(0x02); REP(0x40); REP(0x03); REP(0x40);
@@ -3276,7 +3284,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
     case WH_STR_CONCAT: { /* params 0=a 1=alen 2=b 3=blen; locals 4=total 5=p 6=i */
         nw_emit_body_begin(&b, 3, 0);
         wi_get(&b, 1); wi_get(&b, 3); REP(0x7C); wi_set(&b, 4);
-        wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
+        wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, g_nw_hbase + WH_ALLOC); wi_set(&b, 5);
         wi_get(&b, 4); wi_gset(&b, 1);
         /* 堆耗尽: p==0 时安全返回空串 (len 已置 0), 不写线性内存 0 地址 */
         wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40);
@@ -3331,7 +3339,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
             REP(0x04); REP(0x7E); wi_get(&b, 2); wi_i64c(&b, 1); REP(0x7C);
             REP(0x05); wi_get(&b, 1); REP(0x0B);
         REP(0x0B); wi_set(&b, 4);
-        wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, NW_HBASE + WH_ALLOC); wi_set(&b, 5);
+        wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_call(&b, g_nw_hbase + WH_ALLOC); wi_set(&b, 5);
         wi_get(&b, 4); wi_gset(&b, 1);
         /* 堆耗尽: p==0 时安全返回空串 (len 已置 0), 不写线性内存 0 地址 */
         wi_get(&b, 5); REP(0x50); REP(0x04); REP(0x40);
@@ -3482,7 +3490,7 @@ static void nw_emit_helper(NCBuf *sec, int idx) {
             REP(0x0D); w_u32(&b, 1);   /* i+blen>alen → 出 B */
             wi_get(&b, 0); wi_get(&b, 4); REP(0x7C); /* a+i */
             wi_get(&b, 3); wi_get(&b, 2); wi_get(&b, 3); /* blen, b, blen */
-            wi_call(&b, NW_HBASE + WH_STR_CMP);
+            wi_call(&b, g_nw_hbase + WH_STR_CMP);
             REP(0x50); /* 相等 → i32 1 */
             REP(0x04); REP(0x40); wi_get(&b, 4); REP(0x0F); REP(0x0B);
             wi_get(&b, 4); wi_i64c(&b, 1); REP(0x7C); wi_set(&b, 4);
@@ -3528,7 +3536,7 @@ static int nw_str_expr(NW *w, Expr *e, char *err, int errsz) {
     if (e->type == EXPR_BINARY && e->u.binary.op == TOK_PLUS) {
         if (nw_str_expr(w, e->u.binary.left, err, errsz)) return 1;
         if (nw_str_expr(w, e->u.binary.right, err, errsz)) return 1;
-        wi_call(&w->w, NW_HBASE + WH_STR_CONCAT); /* → ptr, global1 = len */
+        wi_call(&w->w, g_nw_hbase + WH_STR_CONCAT); /* → ptr, global1 = len */
         wi_gget(&w->w, 1);                        /* → len */
         return 0;
     }
@@ -3577,7 +3585,7 @@ static int nw_cond(NW *w, Expr *e, char *err, int errsz) {
         if (nw_is_str_expr(e->u.binary.left) || nw_is_str_expr(e->u.binary.right)) {
             if (nw_str_expr(w, e->u.binary.left, err, errsz)) return 1;
             if (nw_str_expr(w, e->u.binary.right, err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + WH_STR_CMP);
+            wi_call(&w->w, g_nw_hbase + WH_STR_CMP);
             wi_i64c(&w->w, 0);
             switch (op) {
             case TOK_EQ: wi_op(&w->w, 0x51); break; /* i64.eq */
@@ -3648,11 +3656,11 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
         if (bt == TYPE_BOX) {
             if (nw_expr(w, e->u.index.base, err, errsz)) return 1;
             if (nw_expr(w, e->u.index.index, err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + WH_BOX_AT);
+            wi_call(&w->w, g_nw_hbase + WH_BOX_AT);
         } else {
             if (nw_str_expr(w, e->u.index.base, err, errsz)) return 1;
             if (nw_expr(w, e->u.index.index, err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + WH_STR_AT);
+            wi_call(&w->w, g_nw_hbase + WH_STR_AT);
         }
         return 0;
     }
@@ -3666,7 +3674,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             wi_i64c(&w->w, w->locals[bi].buf_len);
         } else if (bt == TYPE_BOX) {
             if (nw_expr(w, e->u.len.expr, err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + WH_BOX_LEN);
+            wi_call(&w->w, g_nw_hbase + WH_BOX_LEN);
         } else {
             /* nw_str_expr 压 [ptr, len] (len 在栈顶), 借 global 2 暂存 len 后丢掉 ptr */
             if (nw_str_expr(w, e->u.len.expr, err, errsz)) return 1;
@@ -3734,7 +3742,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             }
             if (nw_str_expr(w, e->u.binary.left, err, errsz)) return 1;
             if (nw_str_expr(w, e->u.binary.right, err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + WH_STR_CMP);
+            wi_call(&w->w, g_nw_hbase + WH_STR_CMP);
             wi_i64c(&w->w, 0);
             switch (op) {
             case TOK_EQ: wi_op(&w->w, 0x51); break;
@@ -3851,7 +3859,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
                 if (e->u.call.argc != 2) { snprintf(err, errsz, "find 要 2 个参数"); return 1; }
                 if (nw_str_expr(w, e->u.call.args[0], err, errsz)) return 1;
                 if (nw_str_expr(w, e->u.call.args[1], err, errsz)) return 1;
-                wi_call(&w->w, NW_HBASE + WH_STR_FIND);
+                wi_call(&w->w, g_nw_hbase + WH_STR_FIND);
                 return 0;
             }
             int hidx = -1;
@@ -3862,7 +3870,7 @@ static int nw_expr(NW *w, Expr *e, char *err, int errsz) {
             else if (strcmp(e->u.call.name, "__maz_method_reverse") == 0) hidx = WH_BOX_REVERSE;
             for (int i = 0; i < e->u.call.argc; i++)
                 if (nw_expr(w, e->u.call.args[i], err, errsz)) return 1;
-            wi_call(&w->w, NW_HBASE + hidx);
+            wi_call(&w->w, g_nw_hbase + hidx);
             /* 只有 WH_BOX_REVERSE 的签名带 i64 返回 (为复用 box 指针),
              * 语句形式需丢弃; push/pop/clear 本来就是 (i64..)->()。 */
             if (hidx == WH_BOX_REVERSE) wi_op(&w->w, 0x1A);
@@ -3905,9 +3913,9 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
         if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
         wi_i64c(&w->w, w->str_off[si]);
         wi_i64c(&w->w, (int64_t)strlen(str));
-        ncb_put8(&w->w, 0x10); w_u32(&w->w, 1); /* print_str(i64,i64) = import 1 */
+        wi_call(&w->w, w->shim_base + 1); /* print_str(i64,i64) */
     } else if (kind == OUT_NEXT) {
-        ncb_put8(&w->w, 0x10); w_u32(&w->w, 2); /* newline = import 2 */
+        wi_call(&w->w, w->shim_base + 2); /* newline */
     } else {
         /* buf 整体输出: 扫描到 NUL 或容量, print_str(base+off, len) */
         if (ex && ex->value_type == TYPE_BUF) {
@@ -3934,24 +3942,24 @@ static int nw_out_item(NW *w, int kind, char *str, Expr *ex, char *err, int errs
             wi_op(&w->w, 0xAD);                          /* i64.extend_i32_u */
             wi_i64c(&w->w, (int64_t)off); wi_op(&w->w, 0x7C);
             wi_gget(&w->w, 2);                           /* len */
-            wi_call(&w->w, 1);
+            wi_call(&w->w, w->shim_base + 1);
             return 0;
         }
         /* 字符串表达式输出: nw_str_expr → ptr, len → print_str(i64,i64) */
         if (nw_is_str_expr(ex)) {
             if (nw_str_expr(w, ex, err, errsz)) return 1;
-            wi_call(&w->w, 1);
+            wi_call(&w->w, w->shim_base + 1);
             return 0;
         }
         if (nw_is_f64(ex)) {
             if (nw_expr(w, ex, err, errsz)) return 1;
-            wi_call(&w->w, 3);
+            wi_call(&w->w, w->shim_base + 3);
             return 0;
         }
         if (nw_expr(w, ex, err, errsz)) return 1;
         /* int 为 32 位: 直接输出整数也要截断, 与 C 回退 maz_print_int(int) 一致 */
         if (ex) nw_trunc_type(w, ex->value_type);
-        wi_call(&w->w, 0);
+        wi_call(&w->w, w->shim_base + 0);
     }
     return 0;
 }
@@ -3977,7 +3985,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                         nw_fstore(w, (uint32_t)(w->locals[idx].idx + k * 8));
                     }
                 } else if (vt == TYPE_BOX) {
-                    wi_call(&w->w, NW_HBASE + WH_BOX_CREATE);
+                    wi_call(&w->w, g_nw_hbase + WH_BOX_CREATE);
                     nw_vset(w, idx, 0);
                 } else if (nc_is_strtype(vt)) {
                     wi_i64c(&w->w, 0); nw_vset(w, idx, 0);
@@ -4005,7 +4013,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                                  ? s->u.let_transform.cmp_kind : 0);
                 wi_i64c(&w->w, s->u.let_transform.frac_digits);
                 wi_i64c(&w->w, s->u.let_transform.digit);
-                wi_call(&w->w, NW_HBASE + WH_ROUND);
+                wi_call(&w->w, g_nw_hbase + WH_ROUND);
                 /* 自定义进位遇负数由 WH_ROUND 内部 unreachable (等价 E1080),
                  * 生成层不再做哨兵检查, 以免消费掉栈上的 helper 结果。 */
                 nw_trunc_type(w, dvt);
@@ -4056,12 +4064,12 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 nw_vget(w, idx, 0);
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
-                wi_call(&w->w, NW_HBASE + WH_BOX_SET);
+                wi_call(&w->w, g_nw_hbase + WH_BOX_SET);
             } else if (nc_is_strtype(w->locals[idx].type)) {
                 nw_vget(w, idx, 0); nw_vget(w, idx, 1);
                 if (nw_expr(w, s->u.index_assign.index, err, errsz)) return 1;
                 if (nw_expr(w, s->u.index_assign.value, err, errsz)) return 1;
-                wi_call(&w->w, NW_HBASE + WH_STR_SET_AT);
+                wi_call(&w->w, g_nw_hbase + WH_STR_SET_AT);
                 wi_gget(&w->w, 1); nw_vset(w, idx, 1); nw_vset(w, idx, 0);
             } else {
                 snprintf(err, errsz, "这个类型不支持下标赋值 (编译器小姐耸了耸肩)");
@@ -4083,13 +4091,13 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                 }
                 if (nc_is_strtype(vt)) {
                     /* buf = WH_ALLOC(1024); len = scan_str(buf, 1024); g1=len,g2=buf → 变量 [ptr,len] */
-                    wi_i64c(&w->w, 1024); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
-                    wi_gget(&w->w, 2); wi_i64c(&w->w, 1024); wi_call(&w->w, 4); /* len */
+                    wi_i64c(&w->w, 1024); wi_call(&w->w, g_nw_hbase + WH_ALLOC); wi_gset(&w->w, 2);
+                    wi_gget(&w->w, 2); wi_i64c(&w->w, 1024); wi_call(&w->w, w->shim_base + 4); /* len */
                     wi_gset(&w->w, 1);
                     wi_gget(&w->w, 2); nw_vset(w, idx, 0);
                     wi_gget(&w->w, 1); nw_vset(w, idx, 1);
                 } else {
-                    wi_call(&w->w, 5); /* scan_int -> i64 */
+                    wi_call(&w->w, w->shim_base + 5); /* scan_int -> i64 */
                     nw_vset(w, idx, 0);
                 }
             }
@@ -4100,12 +4108,12 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             int si = nw_add_string(w, s->u.io.arg);
             if (si < 0) { snprintf(err, errsz, "字符串常量太多, 数据区的小纸条写不下了"); return 1; }
             /* buf = WH_ALLOC(64K); len = https_get/post(url,ulen,buf,cap); g1=len,g2=buf */
-            wi_i64c(&w->w, 65536); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+            wi_i64c(&w->w, 65536); wi_call(&w->w, g_nw_hbase + WH_ALLOC); wi_gset(&w->w, 2);
             wi_i64c(&w->w, w->str_off[si]);
             wi_i64c(&w->w, (int64_t)strlen(s->u.io.arg));
             wi_gget(&w->w, 2);
             wi_i64c(&w->w, 65536);
-            wi_call(&w->w, s->type == STMT_HTTPS_POST ? 12 : 11);
+            wi_call(&w->w, w->shim_base + (s->type == STMT_HTTPS_POST ? 12 : 11));
             wi_gset(&w->w, 1);
             IOItem *it = &s->u.io.items[0];
             int idx = nw_find_ex(w, it->str, TYPE_TXT);
@@ -4123,15 +4131,15 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             /* size = filesize(path,plen); buf = WH_ALLOC(size+1); len = readfile(...); g1=len,g2=buf */
             wi_i64c(&w->w, w->str_off[si]);
             wi_i64c(&w->w, (int64_t)strlen(s->u.io.arg));
-            wi_call(&w->w, 10);
+            wi_call(&w->w, w->shim_base + 10);
             wi_gset(&w->w, 1);
             wi_gget(&w->w, 1); wi_i64c(&w->w, 1); wi_op(&w->w, 0x7C); /* size+1 */
-            wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+            wi_call(&w->w, g_nw_hbase + WH_ALLOC); wi_gset(&w->w, 2);
             wi_i64c(&w->w, w->str_off[si]);
             wi_i64c(&w->w, (int64_t)strlen(s->u.io.arg));
             wi_gget(&w->w, 2);
             wi_gget(&w->w, 1);
-            wi_call(&w->w, 6);
+            wi_call(&w->w, w->shim_base + 6);
             wi_gset(&w->w, 1);
             /* 长链语义: 同一份读入内容依次赋给链上每个变量 */
             for (int i = 0; i < s->u.io.count; i++) {
@@ -4160,7 +4168,7 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
             wi_i64c(&w->w, (int64_t)strlen(s->u.io.arg));
             wi_i64c(&w->w, 0);
             wi_i64c(&w->w, -1);
-            wi_call(&w->w, 7);
+            wi_call(&w->w, w->shim_base + 7);
             /* 依次写入各项 (host 侧 append), 与 out 一致 */
             for (int i = 0; i < s->u.io.count; i++) {
                 IOItem *it = &s->u.io.items[i];
@@ -4184,14 +4192,14 @@ static int nw_stmt(NW *w, Stmt *s, char *err, int errsz) {
                     } else {
                         /* 数值: WH_ALLOC/itoa/ftoa 不改栈高, 转字符串写入 g2=ptr,g1=len */
                         if (nw_expr(w, ve, err, errsz)) return 1;
-                        wi_i64c(&w->w, 64); wi_call(&w->w, NW_HBASE + WH_ALLOC); wi_gset(&w->w, 2);
+                        wi_i64c(&w->w, 64); wi_call(&w->w, g_nw_hbase + WH_ALLOC); wi_gset(&w->w, 2);
                         wi_gget(&w->w, 2); wi_i64c(&w->w, 64);
-                        wi_call(&w->w, (nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int)) ? 9 : 8);
+                        wi_call(&w->w, w->shim_base + ((nc_is_f64(vt) || (ve->type == EXPR_NUMBER && !ve->u.num.is_int)) ? 9 : 8));
                         wi_gset(&w->w, 1);
                         wi_gget(&w->w, 2); wi_gget(&w->w, 1);
                     }
                 }
-                wi_call(&w->w, 7);
+                wi_call(&w->w, w->shim_base + 7);
             }
             break;
         }
@@ -4405,6 +4413,9 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     NW w; memset(&w, 0, sizeof(w));
     ncb_init(&w.w);
     w.opt_level = opt_level;
+    w.wasi_mode = g_nw_wasi_mode;
+    w.shim_base = w.wasi_mode ? NW_WASI_IMPORTS : 0;
+    g_nw_hbase = w.shim_base + NW_SHIM_COUNT;
     /* 统一空指针契约 (S11): 线性内存地址 0 保留为哨兵字节, 字符串常量从
      * 地址 1 起 (str_off[i] >= 1)。ELF/PE 的字符串常量区在 NC_STR_BASE =
      * 0x4040C0, ptr==0 同样是空指针; 因此三目标 helper 可以共用同一套
@@ -4435,7 +4446,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
             w.funcs[w.nfuncs].nparams = s->u.func.param_count;
             w.funcs[w.nfuncs].nparam_slots = slots;
             w.funcs[w.nfuncs].stmt = s;
-            w.funcs[w.nfuncs].fidx = NW_IMPORTS + WH_COUNT + w.nfuncs;
+            w.funcs[w.nfuncs].fidx = w.shim_base + NW_SHIM_COUNT + WH_COUNT + w.nfuncs;
             w.nfuncs++;
         }
     }
@@ -4445,6 +4456,17 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         else if (s->type == STMT_MAIN) nw_collect_strings(&w, s->u.mainn.body);
     }
 
+    /* wasi 模式: data 段末尾追加一条固定拒绝文案, 供 shim 写 stderr */
+    static const char WASI_REJECT_MSG[] =
+        "maz wasm32-wasi: 该能力在此目标暂不支持 (S11a); "
+        "改用 wasm32 + 宿主运行器, 或 C 回退路径.\n";
+    if (w.wasi_mode) {
+        w.msg_addr = (uint32_t)w.data_len;
+        w.msg_len = (uint32_t)(sizeof(WASI_REJECT_MSG) - 1);
+        w.data_len += (int)w.msg_len;
+    }
+    /* scratch 必须在字符串常量与拒绝文案都登记完之后计算, 否则会覆盖常量区 */
+    w.scratch = (uint32_t)((w.data_len + 15) & ~7);
     NCBuf *wasm = &w.w;
     ncb_write(wasm, "\0asm", 4);
     ncb_put32(wasm, 1); /* version */
@@ -4452,7 +4474,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     /* type section (id 1) */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec, 27 + w.nfuncs); /* 0..21 预定义 + 22..26 I/O + 每个用户函数一个类型 (27+fi) */
+        w_u32(&sec, 27 + w.nfuncs + (w.wasi_mode ? NW_WASI_NTYPES : 0));
         ncb_put8(&sec,0x60); w_u32(&sec,1); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 0 (i64)->() */
         ncb_put8(&sec,0x60); w_u32(&sec,2); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E); w_u32(&sec,0); /* 1 (i64,i64)->() print_str */
         ncb_put8(&sec,0x60); w_u32(&sec,0); w_u32(&sec,0); /* 2 ()->() */
@@ -4503,6 +4525,30 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
             }
             w_u32(&sec, 1); ncb_put8(&sec, nw_valtype(fs->u.func.ret_type.type));
         }
+        if (w.wasi_mode) {
+            /* W0 (i32^4)->i32 [fd_write/fd_read] */
+            ncb_put8(&sec,0x60); w_u32(&sec,4);
+            for (int j=0;j<4;j++) ncb_put8(&sec,0x7F);
+            w_u32(&sec,1); ncb_put8(&sec,0x7F);
+            /* W1 path_open: (i32,i32,i32,i32,i32,i64,i64,i32,i32)->i32 */
+            ncb_put8(&sec,0x60); w_u32(&sec,9);
+            for (int j=0;j<5;j++) ncb_put8(&sec,0x7F);
+            ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7E);
+            ncb_put8(&sec,0x7F); ncb_put8(&sec,0x7F);
+            w_u32(&sec,1); ncb_put8(&sec,0x7F);
+            /* W2 (i32)->i32 [fd_close] */
+            ncb_put8(&sec,0x60); w_u32(&sec,1); ncb_put8(&sec,0x7F); w_u32(&sec,1); ncb_put8(&sec,0x7F);
+            /* W3 fd_seek: (i32,i64,i32,i32)->i32 */
+            ncb_put8(&sec,0x60); w_u32(&sec,4);
+            ncb_put8(&sec,0x7F); ncb_put8(&sec,0x7E); ncb_put8(&sec,0x7F); ncb_put8(&sec,0x7F);
+            w_u32(&sec,1); ncb_put8(&sec,0x7F);
+            /* W4 path_filestat_get: (i32^5)->i32 */
+            ncb_put8(&sec,0x60); w_u32(&sec,5);
+            for (int j=0;j<5;j++) ncb_put8(&sec,0x7F);
+            w_u32(&sec,1); ncb_put8(&sec,0x7F);
+            /* W5 (i32)->() [proc_exit] */
+            ncb_put8(&sec,0x60); w_u32(&sec,1); ncb_put8(&sec,0x7F); w_u32(&sec,0);
+        }
         ncb_put8(wasm,1); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
@@ -4518,6 +4564,18 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     /* import section: 0..3 print; 4 scan_str, 5 scan_int, 6 readfile, 7 writefile, 8 itoa, 9 ftoa */
     {
         NCBuf sec; ncb_init(&sec);
+        /* M2S11: wasi 模式只 import 标准 preview1; env 模式保持仓库自带宿主 import */
+        if (w.wasi_mode) {
+            uint32_t wt = (uint32_t)(27 + w.nfuncs);
+            w_u32(&sec, NW_WASI_IMPORTS);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"fd_write");           ncb_put8(&sec,0); w_u32(&sec,wt+0);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"fd_read");            ncb_put8(&sec,0); w_u32(&sec,wt+0);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"path_open");          ncb_put8(&sec,0); w_u32(&sec,wt+1);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"fd_close");           ncb_put8(&sec,0); w_u32(&sec,wt+2);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"fd_seek");            ncb_put8(&sec,0); w_u32(&sec,wt+3);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"path_filestat_get");  ncb_put8(&sec,0); w_u32(&sec,wt+4);
+            w_name(&sec,"wasi_snapshot_preview1"); w_name(&sec,"proc_exit");          ncb_put8(&sec,0); w_u32(&sec,wt+5);
+        } else {
         w_u32(&sec,13);
         w_name(&sec,"env"); w_name(&sec,"print_i64"); ncb_put8(&sec,0x00); w_u32(&sec,0);
         w_name(&sec,"env"); w_name(&sec,"print_str"); ncb_put8(&sec,0x00); w_u32(&sec,1);
@@ -4532,13 +4590,20 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         w_name(&sec,"env"); w_name(&sec,"filesize");  ncb_put8(&sec,0x00); w_u32(&sec,23); /* (path,plen)->size */
         w_name(&sec,"env"); w_name(&sec,"https_get"); ncb_put8(&sec,0x00); w_u32(&sec,24); /* (url,ulen,buf,cap)->len */
         w_name(&sec,"env"); w_name(&sec,"https_post");ncb_put8(&sec,0x00); w_u32(&sec,24); /* 同上, body 为空 */
+        }
         ncb_put8(wasm,2); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
     /* function section: helpers + 用户函数 + main + wrapper */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec,(uint32_t)(WH_COUNT + w.nfuncs + 2));
+        /* M2S11: wasi 模式先声明 13 个 shim (类型沿用原 env import 的 type 条目) */
+        static const uint32_t shtype[NW_SHIM_COUNT] = {
+            0, 1, 2, 11, 23, 15, 24, 22, 25, 26, 23, 24, 24
+        };
+        w_u32(&sec,(uint32_t)((w.wasi_mode ? NW_SHIM_COUNT : 0) + WH_COUNT + w.nfuncs + 2));
+        if (w.wasi_mode)
+            for (int i = 0; i < NW_SHIM_COUNT; i++) w_u32(&sec, shtype[i]);
         for (int i = 0; i < WH_COUNT; i++) w_u32(&sec, htype[i]);
         for (int i = 0; i < w.nfuncs; i++) w_u32(&sec, (uint32_t)(27 + i));
         w_u32(&sec, 15); /* main: ()->i64 */
@@ -4563,7 +4628,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         w_u32(&sec, 4);
         ncb_put8(&sec, 0x7F); ncb_put8(&sec, 0x01); /* i32 mutable */
         /* 堆起点: 字符串常量区之后, 8 字节对齐且至少为 8 (避免与空串 ptr=0 冲突) */
-        ncb_put8(&sec, 0x41); w_s64(&sec, (int64_t)(((w.data_len + 15) & ~7)));
+        ncb_put8(&sec, 0x41); w_s64(&sec, (int64_t)(((w.data_len + (w.wasi_mode ? NW_WASI_SCRATCH : 0) + 15) & ~7)));
         ncb_put8(&sec, 0x0B);
         ncb_put8(&sec, 0x7E); ncb_put8(&sec, 0x01); /* i64 mutable */
         wi_i64c(&sec, 0); ncb_put8(&sec, 0x0B);
@@ -4578,7 +4643,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     {
         NCBuf sec; ncb_init(&sec);
         w_u32(&sec,2);
-        w_name(&sec,"main"); ncb_put8(&sec,0x00); w_u32(&sec,(uint32_t)(NW_IMPORTS + WH_COUNT + w.nfuncs + 1));
+        w_name(&sec,"main"); ncb_put8(&sec,0x00); w_u32(&sec,(uint32_t)(w.shim_base + NW_SHIM_COUNT + WH_COUNT + w.nfuncs + 1));
         w_name(&sec,"memory"); ncb_put8(&sec,0x02); w_u32(&sec,0);
         ncb_put8(wasm,7); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
@@ -4586,7 +4651,11 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
     /* code section */
     {
         NCBuf sec; ncb_init(&sec);
-        w_u32(&sec,(uint32_t)(WH_COUNT + w.nfuncs + 2));
+        w_u32(&sec,(uint32_t)((w.wasi_mode ? NW_SHIM_COUNT : 0) + WH_COUNT + w.nfuncs + 2));
+        /* M2S11: 13 个 WASI shim 必须排在 helper 之前 (函数索引连续) */
+        if (w.wasi_mode)
+            for (int i = 0; i < NW_SHIM_COUNT; i++)
+                nw_emit_wasi_shim(&sec, i, w.scratch, w.shim_base, w.msg_addr, w.msg_len);
         /* 运行时 helper */
         for (int i = 0; i < WH_COUNT; i++) nw_emit_helper(&sec, i);
         /* 用户函数 */
@@ -4675,7 +4744,7 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         {
             NCBuf body; ncb_init(&body);
             w_u32(&body, 0); /* no locals */
-            wi_call(&body, NW_IMPORTS + WH_COUNT + w.nfuncs);
+            wi_call(&body, w.shim_base + NW_SHIM_COUNT + WH_COUNT + w.nfuncs);
             wi_op(&body, 0xA7); /* i32.wrap_i64 */
             wi_op(&body, 0x0B);
             w_u32(&sec,(uint32_t)body.len); ncb_write(&sec,body.buf,body.len);
@@ -4693,7 +4762,18 @@ static int nc_write_wasm(Stmt *prog, const char *out_path, int opt_level, char *
         w_u32(&sec,(uint32_t)w.data_len);
         ncb_put8(&sec,0); /* 地址 0 的哨兵字节: 永不作为合法字符串指针 */
         for (int i = 0; i < w.nstrs; i++) ncb_write(&sec,w.strs[i],strlen(w.strs[i]));
+        if (w.wasi_mode) ncb_write(&sec, WASI_REJECT_MSG, w.msg_len);
         ncb_put8(wasm,11); w_u32(wasm,(uint32_t)sec.len);
+        ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
+    }
+    /* custom section "maz_abi": ABI 版本号 + 模式, 供运行器校验 */
+    {
+        NCBuf sec; ncb_init(&sec);
+        w_name(&sec, "maz_abi");
+        ncb_put8(&sec, (unsigned char)NW_WASI_ABI_VERSION);
+        const char *abi = w.wasi_mode ? "wasi_snapshot_preview1" : "env";
+        ncb_write(&sec, abi, strlen(abi));
+        ncb_put8(wasm,0); w_u32(wasm,(uint32_t)sec.len);
         ncb_write(wasm,sec.buf,sec.len); free(sec.buf);
     }
 

@@ -371,7 +371,7 @@ maz/
 
 ## 11. 回归与验证
 
-仓库自带 **23 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
+仓库自带 **24 套回归脚本**，均为自包含（临时目录内编译 `mazc` / `libmaz.a`，真跑产物），可直接 `python3 tools/xxx.py`：
 
 | 脚本 | 覆盖 |
 |------|------|
@@ -398,8 +398,13 @@ maz/
 | `test_code_size_limit.py` | M2S7 代码规模分档（5k 行 ELF 真跑、PE 三节与 IAT REL32 patch、紧凑档不回归） |
 | `test_stdlib_matrix.py` | M2S9 标准库三态逐项断言、E1096 编译期拒绝；S10 的 sum/reverse/find 方法四路径一致性 |
 | `test_heap_builder.py` | M2S8+ 堆复用与增长（free/切分/double free/mmap 映射段/归还）与 builder 摊销、长 out 链三路径一致 |
+| `test_wasi_target.py` | M2S11 标准 WASI 目标（纯 preview1 import / ABI 版本 / Node WASI 运行器 / 四路径一致性 / 拒绝桩） |
 
-辅助工具：`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
+辅助工具：`tools/maz_wasi_run.js`（Node WASI 最小运行器，见下方「标准 WASI 目标」）、`tools/run_wasm.js`（WASM 宿主）、`tools/run_kernel.py`（Unicorn 模拟内核 ELF，拦截 COM1 端口）、`tools/gen_icon_assets.py`（由 SVG 主视觉重新生成图标派生文件，见 §22）。
+
+### 标准 WASI 目标（M2S11）
+
+`--target wasm32-wasi`（别名 `wasi`）让产物**只导入标准 `wasi_snapshot_preview1`**：7 个 WASI import + 13 个模块内部 shim，不再依赖仓库自带的 `env` 宿主 import。产物带 custom section `maz_abi`（版本号 1 + 模式名），可由 `tools/maz_wasi_run.js`、wasmtime / wasmer 直接运行。输出、输入（行缓冲）、数字格式化与 S10 的 `sum`/`reverse`/`find` helper 在 WASI 目标上原生可用且与 `wasm32` 逐字一致；文件 I/O、`filesize`、`https_*` 由拒绝桩给出明确替代方案，不假装成功（S11b 待补）。完整的 import ABI、线性内存布局与 ELF/PE/WASM 语义差异清单见 [docs/WASI.md](docs/WASI.md) / [WASI.en.md](docs/WASI.en.md)。
 
 ### CI 与可信回归基线
 

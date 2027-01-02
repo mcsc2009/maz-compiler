@@ -7627,6 +7627,8 @@ static const MazTargetEnt g_targets[] = {
     {"mingw", MAZ_TGT_PE, "windows-x86_64"},
     {"windows", MAZ_TGT_PE, "windows-x86_64"},
     {"wasm32", MAZ_TGT_WASM, "wasm32"},
+    {"wasm32-wasi", MAZ_TGT_WASM, "wasm32-wasi"},
+    {"wasi", MAZ_TGT_WASM, "wasm32-wasi"},
     {"wasm", MAZ_TGT_WASM, "wasm32"}
 };
 static const int g_ntargets = (int)(sizeof(g_targets) / sizeof(g_targets[0]));
@@ -7645,7 +7647,7 @@ static int maz_target_resolve(const char *raw, const char *output,
             }
         if (!found) {
             diag_summary(1094, "目标 '%s' 不是直译后端支持的架构, 不会假装成功 (支持: "
-                         "linux-x86_64 / windows-x86_64 / wasm32)", raw);
+                         "linux-x86_64 / windows-x86_64 / wasm32 / wasm32-wasi)", raw);
             return 0;
         }
     } else {
@@ -9937,6 +9939,7 @@ static int compile_native_mode(const char *input, const char *output, MazNativeK
 
 static int g_maz_force_c_backend = 0; /* GUI 备选模式: 强制走 C 工具链 */
 static int g_target_wasm = 0;         /* 显式指定 WASM 目标, 输出名不必带 .wasm 后缀 */
+static int g_target_wasi = 0;         /* M2S11: 标准 WASI 目标 (纯 preview1 import) */
 
 /* 产物文件头校验兜底: 不看「编译成功」文案, 直接读魔数/架构字段。
  * 失败报 E1095 + 删除产物 + 非 0 退出, 绝不回退 C 掩盖。 */
@@ -10475,7 +10478,8 @@ int main(int argc, char **argv) {
             } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
                 target_str = argv[++i];
                 target_raw = target_str;
-                if (strcmp(target_str, "wasm") == 0 || strcmp(target_str, "wasm32") == 0) {
+                if (strcmp(target_str, "wasm") == 0 || strcmp(target_str, "wasm32") == 0 ||
+                    strcmp(target_str, "wasm32-wasi") == 0 || strcmp(target_str, "wasi") == 0) {
                     g_target_wasm = 1;
                     target_str = NULL; /* WASM 不是 C 工具链宿主平台, 不向下传 --target */
                 }
@@ -10547,7 +10551,9 @@ int main(int argc, char **argv) {
         MazTargetKind tk;
         const char *canon = NULL;
         if (!maz_target_resolve(target_raw, output, &tk, &canon)) return 1;
-        (void)tk; (void)canon;
+        (void)tk;
+        g_target_wasi = (canon && strcmp(canon, "wasm32-wasi") == 0);
+        g_nw_wasi_mode = g_target_wasi;
     }
 
     /* WASM 是沙箱字节码, 没有端口 I/O / 控制寄存器 / cli·hlt 等特权指令;

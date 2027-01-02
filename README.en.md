@@ -357,7 +357,7 @@ maz/
 
 ## 11. Regression and Verification
 
-The repository ships **23 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
+The repository ships **24 self-contained regression suites** (they build `mazc` / `libmaz.a` in a temp directory and actually run the artifacts); invoke with `python3 tools/xxx.py`:
 
 | Script | Coverage |
 |--------|----------|
@@ -384,8 +384,13 @@ The repository ships **23 self-contained regression suites** (they build `mazc` 
 | `test_code_size_limit.py` | M2S7 code-size tiers (5k-line ELF real run, PE 3 sections + IAT REL32 patch, compact tier non-regression) |
 | `test_stdlib_matrix.py` | M2S9 three-state per-API assertions, E1096 rejection; S10 sum/reverse/find four-path equivalence |
 | `test_heap_builder.py` | M2S8+ heap reuse and growth (free/split/double free/mmap mappings/release) + builder amortization, long out chain on three paths |
+| `test_wasi_target.py` | M2S11 standard WASI target (pure preview1 imports / ABI version / Node WASI runner / four-path equivalence / rejection stubs) |
 
-Helpers: `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
+Helpers: `tools/maz_wasi_run.js` (minimal Node WASI runner, see "Standard WASI target" below), `tools/run_wasm.js` (WASM host), `tools/run_kernel.py` (Unicorn-emulated kernel ELF, intercepting the COM1 port), `tools/gen_icon_assets.py` (regenerates icon derivatives from the SVG master, see §22).
+
+### Standard WASI target (M2S11)
+
+`--target wasm32-wasi` (alias `wasi`) emits an artifact that imports **only the standard `wasi_snapshot_preview1`** interface: 7 WASI imports plus 13 internal shims, with no dependency on the repository's custom `env` host imports. Each module carries a `maz_abi` custom section (version 1 + mode name) and runs directly under `tools/maz_wasi_run.js`, wasmtime or wasmer. Output, input (line-buffered), number formatting and the S10 `sum`/`reverse`/`find` helpers are native on this target and byte-for-byte identical to `wasm32`. File I/O, `filesize` and `https_*` are explicit rejection stubs with a documented alternative — no fake success (S11b). See [docs/WASI.md](docs/WASI.md) / [WASI.en.md](docs/WASI.en.md) for the import ABI, linear-memory layout and the full ELF/PE/WASM semantic-difference list.
 
 ### CI and trustworthy regression baseline
 

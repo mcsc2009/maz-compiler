@@ -17,6 +17,8 @@ This is the authoritative **three-state standard-library annotation**, exported 
 
 - **Entry layers**: `native` means the capability is implemented by a language-level entry (six I/O statements / box / let transforms / embedded helpers); the `maz_*` names in §16 are C interfaces, **not maz language-level APIs**. Calling them directly also yields `E1096` with `via` as the alternative; the `fallback-c` entry (`maz_sprintf`) still uses `E2001` with the construct stated before falling back to C.
 
+**WASI target**: output, input and the core helpers are native on `wasm32-wasi`; file I/O, `filesize` and `https_*` use runtime rejection stubs with a documented alternative (S11b pending). See [WASI.en.md](WASI.en.md).
+
 ## API list
 
 | API | Layer | ELF | PE | WASM | E-code | Carrier / alternative | Bound suite |

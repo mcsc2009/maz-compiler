@@ -17,6 +17,8 @@
 
 - **入口层次**：能力表的 `native` 表示该能力在直译后端经语言层入口（六类 I/O 语句 / box / let 变换 / 内嵌 helper）原生实现；§16 的 `maz_*` 是 C 接口名，**不是 maz 语言层 API**。直接调用这些名字时，编译期同样报 `E1096`，文案把 `via` 作为替代方案；`fallback-c` 项（`maz_sprintf`）仍按 `E2001` 写明构造后回退 C。
 
+**WASI 目标口径**：`wasm32-wasi` 的输出/输入与 core 层 helper 原生可用；文件 I/O、`filesize`、`https_*` 由运行期拒绝桩给出替代方案（S11b 待补），详见 [WASI.md](WASI.md)。
+
 ## API 清单
 
 | API | 层 | ELF | PE | WASM | E 码 | 载体 / 替代方案 | 绑定测试 |

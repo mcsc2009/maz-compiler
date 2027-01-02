@@ -644,7 +644,7 @@ Compile and run:
 
 maz **imposes no file extension and requires no magic number**: content over extension and magic; any conforming maz syntax compiles. The recommended extension is `.txt`, openable anywhere with the best cross-device compatibility.
 
-This holds in the implementation too: whether an input is source or an already-compiled object is decided by content sniffing (ELF/PE/COFF/Mach-O/ar/WASM), not by `.o`/`.obj`; a UTF-8 BOM is skipped; artifact format (ELF/PE/WASM) is chosen by the `-o` extension or an explicit `--target wasm`, independent of input extension. Both `./mazc hello.anything -o hello` and `./mazc hello.txt --target wasm -o hello.bin` are valid. Verify with `python3 tools/test_no_suffix_magic.py`.
+Besides `linux-x86_64` / `windows-x86_64` / `wasm32`, **`wasm32-wasi`** (alias `wasi`) is a supported target: it imports only standard `wasi_snapshot_preview1`, carries a `maz_abi` version section and runs via `tools/maz_wasi_run.js`; see [WASI.en.md](WASI.en.md) for the semantic-difference list.\n\nThis holds in the implementation too: whether an input is source or an already-compiled object is decided by content sniffing (ELF/PE/COFF/Mach-O/ar/WASM), not by `.o`/`.obj`; a UTF-8 BOM is skipped; artifact format (ELF/PE/WASM) is chosen by the `-o` extension or an explicit `--target wasm`, independent of input extension. Both `./mazc hello.anything -o hello` and `./mazc hello.txt --target wasm -o hello.bin` are valid. Verify with `python3 tools/test_no_suffix_magic.py`.
 
 Direct back ends (ELF / PE / WASM) and the C fallback agree on:
 
